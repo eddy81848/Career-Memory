@@ -13,3 +13,10 @@ CANONICAL_HOST = "career-memory.site"
 # Encrypted secrets (never stored in Git; managed via `wrangler secret put`):
 # - CF_UPSTREAM_WEB_ORIGIN
 # - CF_EDGE_AUTH_SECRET
+#
+# Optional Cloudflare Zero Trust Access edge-verification bindings for `/dev*`,
+# `/api/dev*`, and `/bff/v1/dev*` (set via `wrangler secret put` or dashboard vars;
+# never commit real values to Git):
+# - CF_ACCESS_TEAM_DOMAIN (e.g. `<team>.cloudflareaccess.com`)
+# - CF_ACCESS_AUD (comma-separated Access Application AUD tags)
+# - CF_ACCESS_ALLOWED_EMAILS (optional comma-separated pre-registered developer emails)

@@ -262,7 +262,10 @@ describe("Live career_memory_api FastAPI + PG18 <-> FetchEventReviewHttpTranspor
     render(<EventInboxApp adapter={transport} />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("detail-version-badge")).toHaveTextContent("v1");
+      expect(screen.getByTestId("event-detail-panel")).toHaveAttribute(
+        "data-event-version",
+        "1"
+      );
     });
 
     // Bump both seeded events on server to trigger a real 409 on whichever item is selected first
@@ -271,14 +274,20 @@ describe("Live career_memory_api FastAPI + PG18 <-> FetchEventReviewHttpTranspor
 
     await user.click(screen.getByTestId("action-keep-button"));
     const banner = await screen.findByTestId("version-conflict-banner");
-    expect(banner).toHaveTextContent("409 EVENT_VERSION_CONFLICT");
+    expect(banner).toHaveAttribute("data-error-code", "EVENT_VERSION_CONFLICT");
+    expect(banner).toHaveTextContent("동시 수정 충돌");
     expect(screen.getByTestId("conflict-latest-meta")).toHaveTextContent(
       "최신 버전: v2"
     );
 
     await user.click(screen.getByTestId("reload-latest-after-conflict-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("detail-version-badge")).toHaveTextContent("v2");
+      expect(screen.getByTestId("event-detail-panel")).toHaveAttribute(
+        "data-event-version",
+        "2"
+      );
     });
+    await user.click(screen.getByTestId("event-technical-details-trigger"));
+    expect(screen.getByTestId("detail-version-badge")).toHaveTextContent("v2");
   }, 30_000);
 });

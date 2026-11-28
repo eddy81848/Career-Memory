@@ -26,6 +26,7 @@ import type {
 import type { BootstrapPayload } from "@/domain/state-machine";
 import type {
   GitHubConnectionViewModel,
+  ImportRunProgressSnapshot,
   ImportRunViewModel,
   PublicRepositoryOption,
   ServiceAuthViewModel,
@@ -331,7 +332,7 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
       return {
         status: "signed_out",
         account: null,
-        sessionNote: "Hosted Supabase Auth 세션이 로그아웃되었습니다.",
+        sessionNote: "서비스에서 로그아웃되었습니다.",
         lastCheckedAt: now,
       };
     }
@@ -342,7 +343,7 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
         displayName: this.session.user_display_name,
         email: this.session.user_email,
       },
-      sessionNote: `OD-010 HttpOnly Cookie BFF 인증 완료 (Workspace: ${this.session.workspace_name})`,
+      sessionNote: `${this.session.workspace_name} 워크스페이스에 로그인되어 있습니다.`,
       lastCheckedAt: now,
     };
   }
@@ -354,7 +355,7 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
         accountHandle: null,
         connectionRef: null,
         scopeSummary:
-          'GitHub 저장소 읽기 전용 연결 (OD-011 · 서비스 로그인과 분리된 수집 경계)',
+          "공개 저장소 활동만 읽기 전용으로 확인하며 코드 원문은 저장하지 않습니다.",
         revocationReason: null,
         connectedAt: null,
       };
@@ -364,7 +365,7 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
       accountHandle: `@${this.session.github_login}`,
       connectionRef: this.session.connected_account_id,
       scopeSummary:
-        'Hosted BFF 공개 저장소 읽기 전용 연결 (scope="read:user" · Allowlist 전용)',
+        "선택한 공개 저장소의 최근 12개월 활동만 읽기 전용으로 불러옵니다.",
       revocationReason: null,
       connectedAt: new Date().toISOString(),
     };
@@ -602,6 +603,12 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
         pendingRetry: res.data.pendingRetry,
       },
     };
+  }
+
+  public async getImportRunProgress(
+    runId: string
+  ): Promise<ImportRunProgressSnapshot | null> {
+    return this.syncClient.getImportProgress({ runId });
   }
 
   public async recoverRepositoryRun(

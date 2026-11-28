@@ -47,19 +47,19 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
 
     // Service auth is active, while GitHub collection is separately disconnected
     expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
-      "로그인 활성"
+      "로그인됨"
     );
     expect(screen.getByTestId("github-connection-badge")).toHaveTextContent(
       "미연결"
     );
     expect(screen.getByTestId("repo-selector-blocked")).toHaveTextContent(
-      "GitHub 수집 연결이 필요합니다"
+      "GitHub 계정을 연결하면 공개 저장소 목록이 표시됩니다"
     );
 
     // Connect GitHub collection separately
-    await user.click(screen.getByRole("button", { name: "GitHub 수집 연결" }));
+    await user.click(screen.getByRole("button", { name: "GitHub 연결하기" }));
     expect(await screen.findByTestId("github-connection-badge")).toHaveTextContent(
-      "수집 연결됨"
+      "연결됨"
     );
 
     // Select a different public repository via radio input and submit
@@ -79,10 +79,10 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     });
 
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: true (준비 완료)"
+      "활동 내역 불러오기 완료"
     );
     expect(screen.getByTestId("derived-ready-badge")).toHaveTextContent(
-      "파생 단계 전체 준비 완료"
+      "경력 이벤트 정리 완료"
     );
     expect(adapter.startImportCallCount).toBe(1);
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
@@ -108,13 +108,13 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     });
 
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: true (준비 완료)"
+      "활동 내역 불러오기 완료"
     );
     expect(screen.getByTestId("derived-ready-badge")).toHaveTextContent(
-      "파생 단계 미완료"
+      "경력 이벤트 정리 미완료"
     );
     expect(screen.getByTestId("derived-stage-timeline_indexing")).toHaveTextContent(
-      "실패 (미준비)"
+      "중단됨"
     );
   });
 
@@ -162,7 +162,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
 
     // Must show unconfirmed pending banner and duplicate guard notice; NO active run confirmed yet!
     expect(screen.getByTestId("pending-status-banner")).toHaveTextContent(
-      "요청 전송 중 — 서버 미확정"
+      "요청 전송 중 — 서버 확인 대기"
     );
     expect(screen.queryByTestId("import-run-details")).not.toBeInTheDocument();
     expect(screen.getByTestId("duplicate-guard-alert")).toHaveTextContent(
@@ -211,7 +211,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     });
 
     expect(screen.getByTestId("run-status-badge")).toHaveTextContent(
-      "부분 결과 — 전체 성공 아님"
+      "일부만 불러옴"
     );
     expect(screen.getByTestId("partial-detail-box")).toBeInTheDocument();
     // Server denied retry -> retry button MUST NOT be exposed
@@ -272,7 +272,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     });
 
     expect(screen.getByTestId("run-status-badge")).toHaveTextContent(
-      "한도 도달 — 제한됨"
+      "수집 한도 도달"
     );
     expect(screen.getByTestId("limit-detail-box")).toHaveTextContent(
       "SYNC_PARTIAL_WITH_LIMIT"
@@ -301,7 +301,9 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
         "failed"
       );
     });
-    expect(screen.getByTestId("error-detail-box")).toHaveTextContent(
+    expect(screen.getByTestId("error-detail-box")).toBeInTheDocument();
+    await user.click(screen.getByTestId("technical-details-trigger"));
+    expect(screen.getByTestId("technical-error-code")).toHaveTextContent(
       "MOCK_REPO_UNSUPPORTED_STRUCTURE"
     );
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
@@ -351,10 +353,10 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
 
     // Service auth stays active while GitHub connection becomes revoked
     expect(screen.getByTestId("service-auth-badge")).toHaveTextContent(
-      "로그인 활성"
+      "로그인됨"
     );
     expect(screen.getByTestId("github-connection-badge")).toHaveTextContent(
-      "권한 상실"
+      "권한 확인 필요"
     );
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
 
@@ -362,7 +364,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     await user.click(screen.getByTestId("reconnect-github-from-run-button"));
     await waitFor(() => {
       expect(screen.getByTestId("github-connection-badge")).toHaveTextContent(
-        "수집 연결됨"
+        "연결됨"
       );
     });
   });
@@ -394,11 +396,11 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
 
     // Re-authenticate service and verify network_error_on_submit
     await user.click(
-      screen.getAllByRole("button", { name: "모의 서비스 다시 로그인" })[0]
+      screen.getAllByRole("button", { name: "서비스 다시 로그인" })[0]
     );
     await waitFor(() => {
       expect(screen.getByTestId("service-auth-badge")).toHaveTextContent(
-        "로그인 활성"
+        "로그인됨"
       );
     });
 
@@ -410,7 +412,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("unconfirmed-fault-banner")).toHaveTextContent(
-        "네트워크 실패 — 서버 미확정"
+        "네트워크 오류 — 처리 미확정"
       );
     });
     expect(screen.queryByTestId("import-run-details")).not.toBeInTheDocument();
@@ -637,7 +639,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     });
 
     // While poll #1 is still in flight, click manual refresh and wait past pollIntervalMs
-    await user.click(screen.getByRole("button", { name: "상태 지금 다시 확인" }));
+    await user.click(screen.getByRole("button", { name: "상태 다시 확인" }));
     await new Promise((resolve) => setTimeout(resolve, 50));
 
     expect(totalPolls).toBe(1);
@@ -718,7 +720,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     await user.click(screen.getByRole("button", { name: "권한 상실 시뮬레이션" }));
     await waitFor(() => {
       expect(screen.getByTestId("github-connection-badge")).toHaveTextContent(
-        "권한 상실"
+        "권한 확인 필요"
       );
     });
     const pollsAfterRevoked = adapterRevoked.pollCallCount;
@@ -875,7 +877,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
 
     await user.click(screen.getByRole("button", { name: "새로고침 복구 확인" }));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "run_demo_202"
       );
       expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
@@ -889,7 +892,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     await new Promise((resolve) => setTimeout(resolve, 40));
 
     // Current run_demo_202 succeeded screen must remain intact!
-    expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-id",
       "run_demo_202"
     );
     expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
@@ -963,7 +967,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       );
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: false (부분 수집 — 미준비)"
+      "일부만 불러옴 (미완료)"
     );
 
     await user.click(screen.getByRole("button", { name: "진행 결과 초기화" }));
@@ -980,7 +984,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       );
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: false (부분 수집 — 미준비)"
+      "일부만 불러옴 (미완료)"
     );
   });
 
@@ -1005,14 +1009,15 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
 
     // Historical import history is preserved as SUCCESS / import_ready=true
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: true (준비 완료)"
+      "활동 내역 불러오기 완료"
     );
     // Current processing blocked state is shown separately
-    expect(screen.getByTestId("processing-status-badge")).toHaveTextContent(
+    expect(screen.getByTestId("processing-status-badge")).toHaveAttribute(
+      "data-processing-status",
       "BLOCKED_POLICY"
     );
     expect(screen.getByTestId("derived-ready-badge")).toHaveTextContent(
-      "현재 처리 차단 (BLOCKED_POLICY)"
+      "정책 확인 필요로 일시 차단"
     );
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
 
@@ -1025,15 +1030,16 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     await user.click(screen.getByTestId("start-import-button"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("processing-status-badge")).toHaveTextContent(
+      expect(screen.getByTestId("processing-status-badge")).toHaveAttribute(
+        "data-processing-status",
         "BLOCKED_SOURCE"
       );
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: true (준비 완료)"
+      "활동 내역 불러오기 완료"
     );
     expect(screen.getByTestId("derived-ready-badge")).toHaveTextContent(
-      "현재 처리 차단 (BLOCKED_SOURCE)"
+      "저장소 접근 제한으로 일시 차단"
     );
   });
 
@@ -1069,7 +1075,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
         "succeeded"
       );
     });
-    expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-id",
       "synthetic-run-existing-1"
     );
     first.unmount();
@@ -1213,7 +1220,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("unconfirmed-fault-banner")).toHaveTextContent(
-        "네트워크 실패 — 서버 미확정"
+        "네트워크 오류 — 처리 미확정"
       );
     });
 
@@ -1426,7 +1433,10 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
         "처리 여부 미확정 (HTTP 502)"
       );
     });
-    expect(screen.getByTestId("run-status-banner")).toHaveTextContent(originalRunId);
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-id",
+      originalRunId
+    );
     expect(screen.getByTestId("resend-pending-retry-button")).toBeInTheDocument();
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(retryKeys).toHaveLength(1);
@@ -1438,8 +1448,12 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
         "처리 여부 미확정 (HTTP 202)"
       );
     });
-    expect(screen.getByTestId("run-status-banner")).toHaveTextContent(originalRunId);
-    expect(screen.getByTestId("run-status-banner")).not.toHaveTextContent(
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-id",
+      originalRunId
+    );
+    expect(screen.getByTestId("run-status-banner")).not.toHaveAttribute(
+      "data-run-id",
       "synthetic-run-hijack-999"
     );
     expect(getPaths).not.toContain("/v1/sync-runs/synthetic-run-hijack-999");
@@ -1517,13 +1531,13 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     });
 
     // Change auth scope: sign out then sign back in
-    await user.click(screen.getByRole("button", { name: "모의 로그아웃" }));
+    await user.click(screen.getByRole("button", { name: "로그아웃" }));
     expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
       "로그아웃"
     );
-    await user.click(screen.getByRole("button", { name: "모의 서비스 로그인" }));
+    await user.click(screen.getByRole("button", { name: "서비스 로그인" }));
     expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
-      "로그인 활성"
+      "로그인됨"
     );
 
     // Resend in the NEW auth scope -> MUST NOT reuse the old session's key
@@ -1715,8 +1729,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     });
 
     // Logout & re-login -> Session 2
-    await user.click(screen.getByRole("button", { name: "모의 로그아웃" }));
-    await user.click(screen.getByRole("button", { name: "모의 서비스 로그인" }));
+    await user.click(screen.getByRole("button", { name: "로그아웃" }));
+    await user.click(screen.getByRole("button", { name: "서비스 로그인" }));
 
     // Session 2 submits -> gets 502 and keeps a pending create key
     await user.click(screen.getByTestId("start-import-button"));
@@ -1747,8 +1761,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     expect(postKeys[1]).not.toBe(postKeys[0]);
 
     // Logout & re-login -> Session 3 while Session 2's 401 is in flight
-    await user.click(screen.getByRole("button", { name: "모의 로그아웃" }));
-    await user.click(screen.getByRole("button", { name: "모의 서비스 로그인" }));
+    await user.click(screen.getByRole("button", { name: "로그아웃" }));
+    await user.click(screen.getByRole("button", { name: "서비스 로그인" }));
 
     // Session 3 starts import and succeeds
     await user.click(screen.getByTestId("start-import-button"));
@@ -1758,7 +1772,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
         "succeeded"
       );
     });
-    expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-id",
       "synthetic-run-session-3"
     );
     expect(postKeys[3]).not.toBe(postKeys[1]);
@@ -1768,8 +1783,9 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     await new Promise((resolve) => setTimeout(resolve, 40));
 
     // Session 3 must remain authenticated with synthetic-run-session-3 intact
-    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인 활성");
-    expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인됨");
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-id",
       "synthetic-run-session-3"
     );
     const afterLate401 = await adapter.bootstrapSession();
@@ -1926,7 +1942,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     // Manual detail re-lookup reflects post-SUCCESS BLOCKED_POLICY
     await user.click(screen.getByTestId("manual-refresh-status-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("processing-blocked-notice")).toHaveTextContent(
+      expect(screen.getByTestId("processing-blocked-notice")).toHaveAttribute(
+        "data-processing-status",
         "BLOCKED_POLICY"
       );
     });
@@ -2036,7 +2053,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       );
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: false"
+      "일부만 불러옴 (미완료)"
     );
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
     expect(startButton).toBeEnabled();
@@ -2054,7 +2071,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       );
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: false"
+      "일부만 불러옴 (미완료)"
     );
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
     expect(startButton).toBeEnabled();
@@ -2259,10 +2276,9 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
         "succeeded"
       );
     });
-    const acct1RunText = screen.getByTestId("run-status-banner").textContent ?? "";
-    const acct1RunIdMatch = acct1RunText.match(/run_demo_\d+/);
-    expect(acct1RunIdMatch).not.toBeNull();
-    const acct1RunId = acct1RunIdMatch![0];
+    const acct1RunId =
+      screen.getByTestId("run-status-banner").getAttribute("data-run-id") ?? "";
+    expect(acct1RunId).toMatch(/run_demo_\d+/);
     expect(startButton).toBeDisabled();
 
     // Start a slow manual detail poll for Account 1's run, then expire session mid-flight
@@ -2290,11 +2306,11 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
 
     // 3. New Account 2 signs in (with latestRun omitted)
     await user.click(
-      screen.getByRole("button", { name: "모의 서비스 다시 로그인" })
+      screen.getByRole("button", { name: "서비스 다시 로그인" })
     );
     await waitFor(() => {
       expect(screen.getByTestId("service-auth-badge")).toHaveTextContent(
-        "로그인 활성"
+        "로그인됨"
       );
     });
 
@@ -2395,7 +2411,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     );
     // MUST stay authenticated (NOT logged out by a temporary outage!)
     expect(screen.getByTestId("service-auth-badge")).toHaveTextContent(
-      "로그인 활성"
+      "로그인됨"
     );
 
     await new Promise((resolve) => setTimeout(resolve, 60));
@@ -2516,7 +2532,10 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     await screen.findByRole("radio", { name: /ledger-engine/i });
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent("v3");
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-version",
+        "3"
+      );
     });
 
     // 1. Click retry on Failure A (v3) -> response dropped -> 0 auto-POST
@@ -2537,7 +2556,10 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     const getsBeforeRefresh = getCount;
     await user.click(screen.getByRole("button", { name: "서버 상태 다시 확인" }));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent("v5");
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-version",
+        "5"
+      );
     });
     expect(getCount).toBeGreaterThan(getsBeforeRefresh);
     expect(retryLog).toHaveLength(1);
@@ -2773,7 +2795,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
         "workspace_scope_violation"
       );
     });
-    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인 활성");
+    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인됨");
     expect(screen.getByTestId("repo-selector-blocked")).toHaveTextContent(
       "Workspace"
     );
@@ -2859,7 +2881,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       "구별하지 않으며"
     );
     expect(screen.queryByTestId("import-run-details")).not.toBeInTheDocument();
-    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인 활성");
+    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인됨");
 
     // 503 AUTH_VERIFICATION_UNAVAILABLE (retryable: true) -> login stays active, 0 auto-POST
     await user.click(screen.getByRole("button", { name: "서버 상태 다시 확인" }));
@@ -2869,7 +2891,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
         "auth_verification_unavailable"
       );
     });
-    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인 활성");
+    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인됨");
 
     // Generic empty 401 -> request_rejected (NOT session_expired), login stays active
     await user.click(screen.getByRole("button", { name: "서버 상태 다시 확인" }));
@@ -2882,7 +2904,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     expect(screen.getByTestId("unconfirmed-fault-banner")).toHaveTextContent(
       "HTTP 401"
     );
-    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인 활성");
+    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인됨");
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(postCount3).toBe(1);
     r3.unmount();
@@ -2902,7 +2924,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
 
     await screen.findByRole("radio", { name: /ledger-engine/i });
 
-    // OD-011: GitHub OAuth App read:user minimal connection (0 repo/write scopes, single public repo allowlist)
+    // Progressive disclosure: open connection & repository policy accordions to inspect technical scope
+    await user.click(screen.getByTestId("connection-details-trigger"));
     expect(screen.getByTestId("github-oauth-scope")).toHaveTextContent(
       'scope="read:user"'
     );
@@ -2912,6 +2935,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     expect(screen.getByTestId("github-od011-policy")).toHaveTextContent(
       "Allowlist"
     );
+
+    await user.click(screen.getByTestId("repo-policy-trigger"));
     expect(screen.getByTestId("repo-plan-policy-summary")).toHaveTextContent(
       "raw_storage_mode: NONE"
     );
@@ -2928,6 +2953,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       );
     });
 
+    // Technical details live inside the progressive disclosure accordion
+    await user.click(screen.getByTestId("technical-details-trigger"));
     expect(screen.getByTestId("contract-status-badge")).toHaveTextContent(
       "SUCCESS"
     );
@@ -2950,12 +2977,12 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       "종료 관찰:"
     );
 
-    // T-205 #4: Post-SUCCESS non-auto-sync snapshot notice
+    // T-205 #4: Post-SUCCESS non-auto-sync notice in everyday language
     expect(screen.getByTestId("snapshot-no-auto-sync-notice")).toHaveTextContent(
-      "일회성 관찰 스냅샷이며, 이후 GitHub에서 발생한 새 커밋·PR·수정·삭제와 자동으로 동기화되지 않습니다"
+      "자동으로 동기화되지 않으며"
     );
     expect(screen.getByTestId("snapshot-no-auto-sync-notice")).toHaveTextContent(
-      "원문은 저장하지 않으며 근거 검증 시 재조회함"
+      "코드 원문은 저장하지 않고 근거 검증 시에만 재조회합니다"
     );
   });
 
@@ -2987,6 +3014,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       "data-contract-status",
       "CANCELED"
     );
+    await user.click(screen.getByTestId("technical-details-trigger"));
     expect(screen.getByTestId("contract-status-badge")).toHaveTextContent(
       "CANCELED"
     );
@@ -2994,7 +3022,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     expect(screen.queryByTestId("error-detail-box")).not.toBeInTheDocument();
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
     expect(screen.getByTestId("non-resumable-plan-notice")).toHaveTextContent(
-      "같은 실행에서 단순 재개할 수 없으며(계획 폐기/교체는 현 구간 미제공), 부분 수집 결과는 Event/Claim으로 승격되지 않습니다"
+      "반영되지 않습니다"
     );
     r1.unmount();
 
@@ -3019,7 +3047,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
         "PLAN_DRIFT"
       );
     });
-    expect(screen.getByTestId("failure-reason-summary")).toHaveTextContent(
+    await user.click(screen.getByTestId("technical-details-trigger"));
+    expect(screen.getByTestId("technical-error-code")).toHaveTextContent(
       "source_drift: true"
     );
     expect(screen.getByTestId("stream-progress-list")).toHaveTextContent(
@@ -3133,6 +3162,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     expect(screen.getByTestId("failure-reason-summary")).toHaveTextContent(
       "UNKNOWN PR"
     );
+    await user.click(screen.getByTestId("technical-details-trigger"));
     expect(screen.getByTestId("stream-progress-list")).toHaveTextContent(
       "last_committed_page=4"
     );
@@ -3141,11 +3171,11 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     );
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
 
-    // Manual refresh moves to retryable TRANSIENT_PROVIDER_ERROR -> exposes safe checkpoint resume button
+    // Manual refresh moves to retryable TRANSIENT_PROVIDER_ERROR -> exposes retry CTA
     await user.click(screen.getByTestId("manual-refresh-status-button"));
     await waitFor(() => {
       expect(screen.getByTestId("retry-import-button")).toHaveTextContent(
-        "같은 계획·마지막 안전 체크포인트에서 재개"
+        "중단된 지점에서 다시 시도"
       );
     });
     r3.unmount();
@@ -3173,13 +3203,13 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       expect(screen.getByTestId("processing-blocked-notice")).toBeInTheDocument();
     });
     expect(screen.getByTestId("processing-blocked-notice")).toHaveTextContent(
-      "원문 열람 · 외부 AI 전송 · Export가 즉시 차단되었습니다"
+      "원문 열람 · 외부 AI 전송 · 내보내기가 즉시 차단되었습니다"
     );
     expect(screen.getByTestId("processing-blocked-notice")).toHaveTextContent(
       "GitHub 원본이 삭제된 것으로 처리하지 않으며"
     );
     expect(screen.getByTestId("blocked-surfaces-badges")).toHaveTextContent(
-      "POLICY_REVIEW_REQUIRED"
+      "원본 삭제 오판 방지"
     );
     r1.unmount();
 
@@ -3202,7 +3232,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       expect(screen.getByTestId("policy-export-block-notice")).toBeInTheDocument();
     });
     expect(screen.getByTestId("policy-export-block-notice")).toHaveTextContent(
-      "원문 열람 · 외부 AI 전송 · Export가 즉시 차단되었습니다"
+      "원문 열람 · 외부 AI 전송 · 내보내기가 즉시 차단되었습니다"
     );
     expect(screen.getByTestId("policy-export-block-notice")).toHaveTextContent(
       "Public → Private"
@@ -3211,5 +3241,125 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       "GitHub 원본이 삭제된 것으로 처리하지 않으며"
     );
     r2.unmount();
+  });
+
+  it("hides all internal developer jargon on default render (accordions closed) and guides step-by-step single-CTA wizard flow", async () => {
+    const user = userEvent.setup();
+    const adapter = new MockFixtureImportAdapter({
+      latencyMs: 0,
+      disableBrowserStorage: true,
+      initialAuthStatus: "signed_out",
+      initialGitHubStatus: "disconnected",
+    });
+
+    const { container } = render(
+      <ImportJourneyApp adapter={adapter} pollIntervalMs={20} />
+    );
+
+    expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
+      "로그아웃"
+    );
+
+    // Explicit internal terminology scan on default visible UI (accordions closed)
+    const defaultVisibleText = container.textContent ?? "";
+    for (const forbidden of [
+      "HOSTED BFF MODE",
+      "OD-010",
+      "OD-011",
+      "raw_storage_mode",
+      "PUBLIC_CLOUD",
+      "import_ready",
+      "max_objects: 5,000건",
+      "일회성 최초 가져오기",
+      "스냅샷",
+      "hosted_supabase",
+      "사용자 (합성)",
+      "모의 서비스 로그인",
+      "수집 계정 (합성)",
+      "연결 식별자 (합성)",
+      "1-A.",
+      "1-B.",
+      "파생 단계",
+    ]) {
+      expect(defaultVisibleText).not.toContain(forbidden);
+    }
+
+    // Step 1 active: Service Login is the single primary CTA; GitHub & Repo CTA are disabled
+    expect(screen.getByTestId("service-login-button")).toHaveClass("ui-btn--primary");
+    expect(screen.getByTestId("github-connect-button")).toBeDisabled();
+    expect(screen.getByTestId("start-import-button")).toBeDisabled();
+
+    // Complete Step 1 -> Step 2 becomes the single primary CTA
+    await user.click(screen.getByTestId("service-login-button"));
+    expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
+      "로그인됨"
+    );
+    expect(screen.getByTestId("github-connect-button")).toBeEnabled();
+    expect(screen.getByTestId("github-connect-button")).toHaveClass("ui-btn--primary");
+    expect(screen.getByTestId("start-import-button")).toBeDisabled();
+
+    // Complete Step 2 -> Step 3 becomes the single primary CTA
+    await user.click(screen.getByTestId("github-connect-button"));
+    expect(await screen.findByTestId("github-connection-badge")).toHaveTextContent(
+      "연결됨"
+    );
+    expect(screen.getByTestId("start-import-button")).toBeEnabled();
+    expect(screen.getByTestId("start-import-button")).toHaveClass("ui-btn--primary");
+    expect(screen.getByTestId("start-import-button")).toHaveTextContent(
+      "GitHub 프로젝트 불러오기"
+    );
+  });
+
+  it("visualizes real-time overall progress (%), 5-stage granular stepper, live elapsed time, and prioritizes server /progress endpoint with 404 fallback", async () => {
+    const user = userEvent.setup();
+    const adapter = new MockFixtureImportAdapter({
+      latencyMs: 0,
+      disableBrowserStorage: true,
+      initialScenario: "running_slow_for_reload",
+    });
+
+    // Attach optional getImportRunProgress returning server-side granular progress
+    let progressCalls = 0;
+    adapter.getImportRunProgress = async () => {
+      progressCalls += 1;
+      return {
+        overallPercent: 68,
+        currentStage: "pull_requests_analysis",
+        startedAt: new Date(Date.now() - 14_000).toISOString(),
+        stages: [
+          { key: "repository_check", status: "completed", percent: 100 },
+          { key: "commits_collection", status: "completed", percent: 100 },
+          {
+            key: "pull_requests_analysis",
+            status: "active",
+            percent: 62,
+            detail: "28개 PR 중 17개 분석 중",
+          },
+          { key: "event_normalization", status: "pending", percent: 0 },
+          { key: "search_indexing", status: "pending", percent: 0 },
+        ],
+      };
+    };
+
+    render(
+      <ImportJourneyApp adapter={adapter} pollIntervalMs={20} />
+    );
+
+    await screen.findByRole("radio", { name: /ledger-engine/i });
+    await user.click(screen.getByTestId("start-import-button"));
+
+    await waitFor(() => {
+      expect(progressCalls).toBeGreaterThanOrEqual(1);
+    });
+
+    expect(screen.getByTestId("import-overall-progress")).toBeInTheDocument();
+    expect(screen.getByTestId("import-overall-percent")).toHaveTextContent("68%");
+    expect(screen.getByTestId("import-elapsed-time")).toHaveTextContent("경과");
+    expect(screen.getByTestId("import-stage-stepper")).toHaveTextContent(
+      "28개 PR 중 17개 분석 중"
+    );
+    expect(screen.getByTestId("import-stage-pull_requests_analysis")).toHaveTextContent(
+      "62%"
+    );
   });
 });

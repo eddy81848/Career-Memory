@@ -4,6 +4,7 @@ import {
 } from "@/domain/state-machine";
 import type {
   GitHubConnectionViewModel,
+  ImportRunProgressSnapshot,
   ImportRunViewModel,
   PrototypeScenarioId,
   PublicRepositoryOption,
@@ -174,6 +175,10 @@ export class MockFixtureImportAdapter
   public retryImportCallCount = 0;
   public pollCallCount = 0;
   public recoveryLookupCallCount = 0;
+  /** Optional real-time progress provider override for tests (unset by default so deterministic fallback is used). */
+  public getImportRunProgress?: (
+    runId: string
+  ) => Promise<ImportRunProgressSnapshot | null>;
 
   constructor(options: MockFixtureAdapterOptions = {}) {
     this.latencyMs = options.latencyMs ?? 180;

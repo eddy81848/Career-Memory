@@ -16,6 +16,7 @@ export interface HttpDevLogsAdapterOptions {
   accessToken?: string | null;
   hostedBasePath?: string;
   hostedFallbackBasePath?: string;
+  liveBaseUrl?: string;
 }
 
 interface ParsedErrorEnvelope {
@@ -96,7 +97,26 @@ function buildAccessDeniedMessage(code: string, fallbackMessage?: string): strin
 
 function mapHttpError(status: number, rawBody: string): DevLogsAdapterError {
   const envelope = parseErrorEnvelope(rawBody);
-  if (status === 401 || status === 403) {
+  if (
+    status === 401 &&
+    (envelope?.code === "SESSION_TERMINATED" ||
+      envelope?.code === "WORKSPACE_SESSION_REQUIRED")
+  ) {
+    return {
+      kind: "workspace_auth_required",
+      status,
+      code: envelope.code,
+      message:
+        envelope.message ??
+        "Career Memory 워크스페이스 세션이 만료되었거나 연결되지 않았습니다. 로그인 후 /dev/logs로 복귀해 주세요.",
+    };
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    (status === 503 && envelope?.code === "DEV_ACCESS_NOT_CONFIGURED")
+  ) {
     const code =
       envelope?.code ??
       (status === 401
@@ -149,6 +169,7 @@ export class HttpDevLogsAdapter implements DevLogsAdapter {
   private readonly fetchImpl: typeof fetch;
   private readonly hostedBasePath: string;
   private readonly hostedFallbackBasePath: string;
+  private readonly liveBaseUrl: string;
   private cachedWorkspaceId: string | null;
   private cachedAccessToken: string | null;
   private sessionResolved = false;
@@ -163,6 +184,7 @@ export class HttpDevLogsAdapter implements DevLogsAdapter {
     this.hostedFallbackBasePath = (
       options.hostedFallbackBasePath ?? "/api/dev"
     ).replace(/\/+$/, "");
+    this.liveBaseUrl = (options.liveBaseUrl ?? "").replace(/\/+$/, "");
     this.cachedWorkspaceId = options.workspaceId ?? null;
     this.cachedAccessToken = options.accessToken ?? null;
     if (this.cachedWorkspaceId && (this.mode === "hosted" || this.cachedAccessToken)) {
@@ -170,9 +192,11 @@ export class HttpDevLogsAdapter implements DevLogsAdapter {
     }
   }
 
-  private async ensureAuthHeaders(): Promise<Record<string, string>> {
+  private async ensureAuthHeaders(): Promise<
+    | { ok: true; headers: Record<string, string> }
+    | { ok: false; error: DevLogsAdapterError }
+  > {
     if (!this.sessionResolved) {
-      this.sessionResolved = true;
       if (this.mode === "hosted") {
         try {
           const res = await this.fetchImpl("/auth/session", {
@@ -184,19 +208,37 @@ export class HttpDevLogsAdapter implements DevLogsAdapter {
           if (res.ok) {
             const payload = (await res.json()) as {
               authenticated?: boolean;
+              reason?: string;
               session?: { workspace_id?: string | null } | null;
             };
+            if (payload.authenticated === false) {
+              return {
+                ok: false,
+                error: {
+                  kind: "workspace_auth_required",
+                  status: 401,
+                  code: payload.reason || "WORKSPACE_SESSION_REQUIRED",
+                  message:
+                    "Cloudflare Access 이메일 인증은 통과했으나 Career Memory 워크스페이스 세션이 아직 연결되지 않았습니다. 아래 버튼으로 로그인하면 /dev/logs 콘솔로 자동 복귀합니다.",
+                },
+              };
+            }
+            this.sessionResolved = true;
             if (payload.authenticated && payload.session?.workspace_id) {
               this.cachedWorkspaceId = payload.session.workspace_id;
             }
+          } else {
+            this.sessionResolved = true;
           }
         } catch {
+          this.sessionResolved = true;
           // Proceed without workspace binding; server-side Cloudflare Access gate enforces auth.
         }
       } else {
+        this.sessionResolved = true;
         for (const bootstrapPath of [
-          "/local-dev/bootstrap",
-          "/v1/local-dev/bootstrap",
+          `${this.liveBaseUrl}/local-dev/bootstrap`,
+          `${this.liveBaseUrl}/v1/local-dev/bootstrap`,
         ]) {
           try {
             const res = await this.fetchImpl(bootstrapPath, {
@@ -233,24 +275,27 @@ export class HttpDevLogsAdapter implements DevLogsAdapter {
     if (this.mode === "live" && this.cachedAccessToken) {
       headers.Authorization = `Bearer ${this.cachedAccessToken}`;
     }
-    return headers;
+    return { ok: true, headers };
   }
 
   private async fetchJsonWithModeRouting<T>(
     subPath: string
   ): Promise<DevLogsResult<T>> {
-    const headers = await this.ensureAuthHeaders();
+    const authRes = await this.ensureAuthHeaders();
+    if (!authRes.ok) {
+      return authRes;
+    }
     const requestInit: RequestInit = {
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
-      headers,
+      headers: authRes.headers,
     };
 
     const primaryUrl =
       this.mode === "hosted"
         ? `${this.hostedBasePath}${subPath}`
-        : `/v1/dev${subPath}`;
+        : `${this.liveBaseUrl}/v1/dev${subPath}`;
 
     try {
       let res = await this.fetchImpl(primaryUrl, requestInit);
@@ -269,9 +314,13 @@ export class HttpDevLogsAdapter implements DevLogsAdapter {
       }
 
       if (!res.ok) {
+        const mapped = mapHttpError(res.status, rawBody);
+        if (mapped.kind === "workspace_auth_required") {
+          this.sessionResolved = false;
+        }
         return {
           ok: false,
-          error: mapHttpError(res.status, rawBody),
+          error: mapped,
         };
       }
 

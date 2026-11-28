@@ -25,6 +25,11 @@ import {
 } from "@/server/bff/handlers";
 import { ConsumedPkceStateStore } from "@/server/bff/pkce";
 import { SingleFlightRefreshCoordinator } from "@/server/bff/refresh-coordinator";
+import {
+  CF_ACCESS_JWT_HEADER,
+  createInMemoryJwksCache,
+  type JsonWebKeyWithKid,
+} from "@/server/dev-access";
 
 const TEST_CONFIG: BffConfig = loadBffConfig({
   SUPABASE_URL: "https://supabase.test.example",
@@ -922,6 +927,215 @@ describe("OD-010 / OD-013 Next.js BFF Security & Proxy Handlers", () => {
       );
       expect(getSetCookies(postRes)).toHaveLength(0);
       expect(postAttempts).toBe(1);
+    });
+  });
+
+  describe("Cloudflare Zero Trust Access defense-in-depth on /bff/v1/dev/*", () => {
+    const CF_TEAM = "career-memory";
+    const CF_ISSUER = `https://${CF_TEAM}.cloudflareaccess.com`;
+    const CF_CERTS_URL = `${CF_ISSUER}/cdn-cgi/access/certs`;
+    const CF_AUD = "aud-tag-bff-dev-01";
+    const CF_NOW = 1_750_000_000;
+
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+    });
+    const publicJwk: JsonWebKeyWithKid = {
+      ...(publicKey.export({ format: "jwk" }) as JsonWebKey),
+      kid: "bff-cf-key-v1",
+      alg: "RS256",
+      use: "sig",
+    };
+
+    function signCfAccessJwt(email: string): string {
+      const header = Buffer.from(
+        JSON.stringify({ alg: "RS256", typ: "JWT", kid: "bff-cf-key-v1" }),
+        "utf8"
+      ).toString("base64url");
+      const payload = Buffer.from(
+        JSON.stringify({
+          iss: CF_ISSUER,
+          aud: [CF_AUD],
+          sub: "cf-bff-dev-user-01",
+          email,
+          iat: CF_NOW - 60,
+          nbf: CF_NOW - 60,
+          exp: CF_NOW + 3600,
+        }),
+        "utf8"
+      ).toString("base64url");
+      const signingInput = `${header}.${payload}`;
+      const sig = crypto
+        .sign("rsa-sha256", Buffer.from(signingInput, "utf8"), privateKey)
+        .toString("base64url");
+      return `${signingInput}.${sig}`;
+    }
+
+    const DEV_ACCESS_ENV: Record<string, string> = {
+      NODE_ENV: "production",
+      NEXT_PUBLIC_API_MODE: "hosted",
+      CAREER_MEMORY_CF_ACCESS_TEAM_DOMAIN: CF_TEAM,
+      CAREER_MEMORY_CF_ACCESS_AUD: CF_AUD,
+      CAREER_MEMORY_DEV_ALLOWED_EMAILS: "leaddev@example.com",
+    };
+
+    it("rejects /bff/v1/dev/jobs without Cloudflare Access JWT (401) or non-allowlisted email (403) before reaching backend", async () => {
+      let backendCalls = 0;
+      const devAccessFetch: typeof fetch = async (input) => {
+        expect(String(input)).toBe(CF_CERTS_URL);
+        return jsonResponse({ keys: [publicJwk] }, 200);
+      };
+
+      const session: SessionEnvelope = {
+        access_token: "valid-workspace-access-token",
+        refresh_token: "valid-workspace-refresh-token",
+        expires_at: CF_NOW + 3600,
+        user_sub: SAMPLE_BACKEND_SESSION.user_id,
+        session_id: "sess-dev-001",
+        issued_at: CF_NOW,
+      };
+      const { cookieHeader } = buildSignedSessionCookie(session);
+
+      const deps = buildDeps({
+        env: DEV_ACCESS_ENV,
+        nowSeconds: () => CF_NOW,
+        devAccessFetchImpl: devAccessFetch,
+        devAccessJwksCache: createInMemoryJwksCache(),
+        fetchImpl: (async () => {
+          backendCalls += 1;
+          return jsonResponse({ items: [] }, 200);
+        }) as typeof fetch,
+      });
+
+      // 1. Missing CF Access token -> 401 DEV_ACCESS_TOKEN_MISSING (even with valid session cookie!)
+      const missingRes = await handleBffProxy(
+        new Request("https://app.career-memory.example/bff/v1/dev/jobs", {
+          headers: { Cookie: cookieHeader },
+        }),
+        ["dev", "jobs"],
+        deps
+      );
+      expect(missingRes.status).toBe(401);
+      expect(missingRes.headers.get("cache-control")).toBe(
+        PRIVATE_NO_STORE_CACHE_CONTROL
+      );
+      const missingBody = (await missingRes.json()) as {
+        error: { code: string };
+      };
+      expect(missingBody.error.code).toBe("DEV_ACCESS_TOKEN_MISSING");
+      expect(backendCalls).toBe(0);
+
+      // 2. Non-allowlisted email -> 403 DEV_EMAIL_NOT_ALLOWLISTED
+      const outsiderRes = await handleBffProxy(
+        new Request("https://app.career-memory.example/bff/v1/dev/jobs", {
+          headers: {
+            Cookie: cookieHeader,
+            [CF_ACCESS_JWT_HEADER]: signCfAccessJwt("outsider@example.com"),
+          },
+        }),
+        ["dev", "jobs"],
+        deps
+      );
+      expect(outsiderRes.status).toBe(403);
+      const outsiderBody = (await outsiderRes.json()) as {
+        error: { code: string };
+      };
+      expect(outsiderBody.error.code).toBe("DEV_EMAIL_NOT_ALLOWLISTED");
+      expect(backendCalls).toBe(0);
+
+      // 3. Unconfigured CF Access env -> 503 DEV_ACCESS_NOT_CONFIGURED
+      const unconfiguredRes = await handleBffProxy(
+        new Request("https://app.career-memory.example/bff/v1/dev/jobs", {
+          headers: { Cookie: cookieHeader },
+        }),
+        ["dev", "jobs"],
+        buildDeps({
+          env: { NODE_ENV: "production", NEXT_PUBLIC_API_MODE: "hosted" },
+          nowSeconds: () => CF_NOW,
+        })
+      );
+      expect(unconfiguredRes.status).toBe(503);
+      const unconfiguredBody = (await unconfiguredRes.json()) as {
+        error: { code: string };
+      };
+      expect(unconfiguredBody.error.code).toBe("DEV_ACCESS_NOT_CONFIGURED");
+    });
+
+    it("proxies /bff/v1/dev/jobs to backend only when both Cloudflare Access JWT and workspace session are valid", async () => {
+      let capturedUrl = "";
+      let capturedAuth = "";
+      let capturedOriginAuth = "";
+
+      const devAccessFetch: typeof fetch = async (input) => {
+        expect(String(input)).toBe(CF_CERTS_URL);
+        return jsonResponse({ keys: [publicJwk] }, 200);
+      };
+
+      const deps = buildDeps({
+        env: DEV_ACCESS_ENV,
+        nowSeconds: () => CF_NOW,
+        devAccessFetchImpl: devAccessFetch,
+        devAccessJwksCache: createInMemoryJwksCache(),
+        fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          capturedUrl = String(input);
+          const hdrs = new Headers(init?.headers);
+          capturedAuth = hdrs.get("authorization") ?? "";
+          capturedOriginAuth = hdrs.get(ORIGIN_AUTH_HEADER) ?? "";
+          return jsonResponse(
+            { items: [], total_count: 0, generated_at: "2026-11-29T00:00:00Z" },
+            200
+          );
+        }) as typeof fetch,
+      });
+
+      const validCfJwt = signCfAccessJwt("LeadDev@Example.com");
+
+      // 1. Valid CF Access JWT without workspace session cookie -> 401 SESSION_TERMINATED
+      const noSessionRes = await handleBffProxy(
+        new Request("https://app.career-memory.example/bff/v1/dev/jobs", {
+          headers: { [CF_ACCESS_JWT_HEADER]: validCfJwt },
+        }),
+        ["dev", "jobs"],
+        deps
+      );
+      expect(noSessionRes.status).toBe(401);
+      const noSessionBody = (await noSessionRes.json()) as {
+        error: { code: string };
+      };
+      expect(noSessionBody.error.code).toBe("SESSION_TERMINATED");
+      expect(capturedUrl).toBe("");
+
+      // 2. Valid CF Access JWT + valid workspace session cookie -> 200 proxied to /v1/dev/jobs
+      const session: SessionEnvelope = {
+        access_token: "valid-dev-session-token",
+        refresh_token: "valid-dev-refresh-token",
+        expires_at: CF_NOW + 3600,
+        user_sub: SAMPLE_BACKEND_SESSION.user_id,
+        session_id: "sess-dev-002",
+        issued_at: CF_NOW,
+      };
+      const { cookieHeader } = buildSignedSessionCookie(session);
+
+      const okRes = await handleBffProxy(
+        new Request(
+          "https://app.career-memory.example/bff/v1/dev/jobs?status=FAIL",
+          {
+            headers: {
+              Cookie: cookieHeader,
+              "X-Workspace-ID": SAMPLE_BACKEND_SESSION.workspace_id,
+              [CF_ACCESS_JWT_HEADER]: validCfJwt,
+            },
+          }
+        ),
+        ["dev", "jobs"],
+        deps
+      );
+      expect(okRes.status).toBe(200);
+      expect(capturedUrl).toBe(
+        "https://api.internal.example/v1/dev/jobs?status=FAIL"
+      );
+      expect(capturedAuth).toBe("Bearer valid-dev-session-token");
+      expect(capturedOriginAuth).toMatch(/^t=\d+,sig=[0-9a-f]{64}$/);
     });
   });
 });

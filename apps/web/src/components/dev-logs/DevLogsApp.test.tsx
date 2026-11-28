@@ -256,4 +256,52 @@ describe("DevLogsApp (/dev/logs isolated developer console)", () => {
     expect(headers.get("X-Workspace-ID")).toBe("ws-hosted-01");
     expect(headers.get("Authorization")).toBeNull();
   });
+
+  it("shows workspace session connect CTA (/auth/login?next=%2Fdev%2Flogs) when Cloudflare Access passed but /auth/session is unauthenticated", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/auth/session") {
+        return new Response(
+          JSON.stringify({
+            authenticated: false,
+            csrf_token: null,
+            session: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("Unexpected call", { status: 500 });
+    });
+
+    const httpAdapter = new HttpDevLogsAdapter({
+      mode: "hosted",
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    render(
+      <DevLogsApp
+        adapter={httpAdapter}
+        authenticatedDeveloperEmail="leaddev@example.com"
+        referenceNowIso={REF_NOW_ISO}
+      />
+    );
+
+    const authCard = await screen.findByTestId(
+      "dev-logs-workspace-auth-required"
+    );
+    expect(authCard).toHaveTextContent("워크스페이스 세션 연결 필요");
+    expect(authCard).toHaveTextContent("leaddev@example.com");
+
+    const loginCta = screen.getByTestId("dev-logs-workspace-login-cta");
+    expect(loginCta).toHaveAttribute("href", "/auth/login?next=%2Fdev%2Flogs");
+
+    // Did not leak job filters or hit /bff/v1/dev/jobs before workspace session exists
+    expect(
+      screen.queryByTestId("dev-logs-search-input")
+    ).not.toBeInTheDocument();
+    const bffCalls = fetchMock.mock.calls.filter(([u]) =>
+      String(u).startsWith("/bff/v1/dev")
+    );
+    expect(bffCalls).toHaveLength(0);
+  });
 });

@@ -106,6 +106,8 @@ export function DevLogsApp({
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
   const [accessDeniedError, setAccessDeniedError] =
     useState<DevLogsAdapterError | null>(null);
+  const [workspaceAuthError, setWorkspaceAuthError] =
+    useState<DevLogsAdapterError | null>(null);
   const [loadError, setLoadError] = useState<DevLogsAdapterError | null>(null);
 
   const [expandedStepIds, setExpandedStepIds] = useState<Set<string>>(
@@ -137,8 +139,15 @@ export function DevLogsApp({
       setLoadingDetail(false);
 
       if (!res.ok) {
+        if (res.error.kind === "workspace_auth_required") {
+          setWorkspaceAuthError(res.error);
+          setAccessDeniedError(null);
+          setJobDetail(null);
+          return;
+        }
         if (res.error.kind === "access_denied") {
           setAccessDeniedError(res.error);
+          setWorkspaceAuthError(null);
           setJobDetail(null);
           return;
         }
@@ -147,6 +156,7 @@ export function DevLogsApp({
         return;
       }
 
+      setWorkspaceAuthError(null);
       setLoadError(null);
       setJobDetail(res.data);
 
@@ -188,8 +198,17 @@ export function DevLogsApp({
       setLoadingList(false);
 
       if (!res.ok) {
+        if (res.error.kind === "workspace_auth_required") {
+          setWorkspaceAuthError(res.error);
+          setAccessDeniedError(null);
+          setJobs([]);
+          setTotalCount(0);
+          setJobDetail(null);
+          return;
+        }
         if (res.error.kind === "access_denied") {
           setAccessDeniedError(res.error);
+          setWorkspaceAuthError(null);
           setJobs([]);
           setTotalCount(0);
           setJobDetail(null);
@@ -201,6 +220,7 @@ export function DevLogsApp({
         return;
       }
 
+      setWorkspaceAuthError(null);
       setAccessDeniedError(null);
       const filteredItems = filterDevJobs(res.data.items, currentFilter, now);
       setJobs(filteredItems);
@@ -362,7 +382,58 @@ export function DevLogsApp({
       </header>
 
       <main className={styles.mainContainer}>
-        {accessDeniedError ? (
+        {workspaceAuthError ? (
+          <section
+            className={styles.workspaceAuthCard}
+            role="status"
+            data-testid="dev-logs-workspace-auth-required"
+          >
+            <div className={styles.workspaceAuthHeader}>
+              <svg
+                width="20"
+                height="20"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
+                <polyline points="10 17 15 12 10 7" />
+                <line x1="15" y1="12" x2="3" y2="12" />
+              </svg>
+              <h2 className={styles.accessDeniedTitle}>
+                워크스페이스 세션 연결 필요
+              </h2>
+            </div>
+            <p className={styles.accessDeniedMessage}>
+              {workspaceAuthError.message}
+            </p>
+            <div className={styles.accessDeniedMeta}>
+              <span>verified_developer: {resolvedEmailLabel}</span>
+              <span>session_status: {workspaceAuthError.code}</span>
+              <span>return_to: /dev/logs</span>
+            </div>
+            <div className={styles.workspaceAuthActions}>
+              <a
+                href="/auth/login?next=%2Fdev%2Flogs"
+                className={styles.primaryButton}
+                data-testid="dev-logs-workspace-login-cta"
+              >
+                워크스페이스 로그인으로 연결
+              </a>
+              <button
+                type="button"
+                className={styles.secondaryButton}
+                onClick={handleRefresh}
+              >
+                세션 상태 다시 확인
+              </button>
+            </div>
+          </section>
+        ) : accessDeniedError ? (
           <section
             className={styles.accessDeniedCard}
             role="alert"

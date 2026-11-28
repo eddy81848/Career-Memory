@@ -161,6 +161,7 @@ export interface StructuredStepLogJson {
 
 export type DevLogsErrorKind =
   | "access_denied"
+  | "workspace_auth_required"
   | "not_found"
   | "network_error"
   | "server_error";

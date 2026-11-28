@@ -22,8 +22,8 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -56,8 +56,15 @@ from career_memory_api.resolver.service import RefetchResolverService
 from career_memory_api.schema_contracts.enums import ResourceVisibility, SourceObjectType
 from career_memory_api.schema_contracts.metadata_guard import assert_no_forbidden_raw_keys
 from career_memory_api.sync_runs.models import ProcessingStatus, SyncRunStatus
+from career_memory_api.telemetry.models import StageCategory
+from career_memory_api.telemetry.recorder import get_current_telemetry_recorder
 
 ConnectionFactory = Callable[[], AbstractContextManager[psycopg.Connection]]
+
+
+@contextmanager
+def _noop_ctx() -> Iterator[None]:
+    yield
 
 _OBJECT_TYPE_TO_SOURCE_KIND: dict[SourceObjectType, SourceObjectKind] = {
     SourceObjectType.PR: SourceObjectKind.PR_BODY,
@@ -376,204 +383,283 @@ class DerivedUnitIngestionProcessor:
         revisions_processed = 0
         units_inserted = 0
         operation_id = f"derived-units:{run_uuid}"
+        recorder = get_current_telemetry_recorder()
+        parse_total_ms = 0.0
+        persist_total_ms = 0.0
+        loop_started_at = self._clock()
 
-        for rev_id, obj_type, provider_object_id, provider_revision_id, expected_hash, norm_meta in revisions:
-            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                return DerivedUnitIngestionResult(
-                    executed=True,
-                    sync_run_id=run_uuid,
-                    sync_run_status=SyncRunStatus.SUCCESS,
-                    processing_status=ProcessingStatus.RUNNING,
-                    revisions_processed=revisions_processed,
-                    content_units_inserted=units_inserted,
-                    reason_code="SLICE_BUDGET_PAUSED",
+        def _flush_derived_sub_spans(*, status: str = "SUCCESS", error_code: str | None = None) -> None:
+            if recorder is None:
+                return
+            ended_at = self._clock()
+            if revisions_processed > 0 or parse_total_ms > 0:
+                recorder.record_span(
+                    stage_category=StageCategory.CANONICALIZE_PARSE,
+                    span_name="derived_units.canonicalize_and_parse",
+                    started_at=loop_started_at,
+                    ended_at=ended_at,
+                    latency_ms=max(0, int(round(parse_total_ms))),
+                    status=status,
+                    error_code=error_code,
+                    attributes={
+                        "revisions_processed": revisions_processed,
+                        "content_units_inserted": units_inserted,
+                    },
                 )
-            source_kind = _OBJECT_TYPE_TO_SOURCE_KIND.get(obj_type)
-            if source_kind is None:
-                continue
-
-            endpoint_url = _build_revision_endpoint_url(
-                provider_resource_id=provider_resource_id,
-                object_type=obj_type,
-                provider_object_id=provider_object_id,
-                normalized_metadata=norm_meta,
-            )
-            endpoint_check = self._security_policy.validate_endpoint_url(endpoint_url)
-            if not endpoint_check.allowed or endpoint_check.normalized_url is None:
-                return self._block_run_processing(
-                    ws_uuid=ws_uuid,
-                    run_uuid=run_uuid,
-                    resource_id=resource_id,
-                    processing_status=ProcessingStatus.BLOCKED_POLICY,
-                    reason_code=endpoint_check.reason_code or "ENDPOINT_POLICY_BLOCKED",
-                    blocked_revision_id=rev_id,
-                    revisions_processed=revisions_processed,
-                    units_inserted=units_inserted,
-                    observed_visibility=None,
-                    ts=self._clock(),
+            if units_inserted > 0 or persist_total_ms > 0:
+                recorder.record_span(
+                    stage_category=StageCategory.DB_PERSIST,
+                    span_name="derived_units.persist_content_units",
+                    started_at=loop_started_at,
+                    ended_at=ended_at,
+                    latency_ms=max(0, int(round(persist_total_ms))),
+                    status=status,
+                    error_code=error_code,
+                    attributes={
+                        "revisions_processed": revisions_processed,
+                        "content_units_inserted": units_inserted,
+                    },
                 )
 
-            current_url = endpoint_check.normalized_url
-            fetch_resp = None
-            redirects = 0
-            while True:
-                fetch_resp = self._content_fetcher.fetch(
-                    ProviderFetchRequest(
-                        provider=provider_name,
-                        endpoint_url=current_url,
-                        provider_resource_id=provider_resource_id,
-                        resource_name=resource_name,
-                        object_type=obj_type.value,
-                        provider_object_id=provider_object_id,
-                        provider_revision_id=provider_revision_id,
-                        token_secret_ref=token_secret_ref,
-                        operation_id=operation_id,
-                        max_bytes=self._budget.max_unit_bytes,
-                        timeout_seconds=self._budget.timeout_seconds,
-                        source_object_revision_id=rev_id,
-                        expected_revision_hash=expected_hash,
-                        is_diff=False,
+        with (
+            recorder.wire_spans_suppressed()
+            if recorder is not None
+            else _noop_ctx()
+        ):
+            for rev_id, obj_type, provider_object_id, provider_revision_id, expected_hash, norm_meta in revisions:
+                if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                    _flush_derived_sub_spans(status="SUCCESS")
+                    return DerivedUnitIngestionResult(
+                        executed=True,
+                        sync_run_id=run_uuid,
+                        sync_run_status=SyncRunStatus.SUCCESS,
+                        processing_status=ProcessingStatus.RUNNING,
+                        revisions_processed=revisions_processed,
+                        content_units_inserted=units_inserted,
+                        reason_code="SLICE_BUDGET_PAUSED",
                     )
-                )
-                if fetch_resp.kind is ProviderFetchOutcomeKind.REDIRECT:
-                    redirects += 1
-                    if redirects > self._budget.max_redirects:
-                        return self._block_run_processing(
-                            ws_uuid=ws_uuid,
-                            run_uuid=run_uuid,
-                            resource_id=resource_id,
-                            processing_status=ProcessingStatus.BLOCKED_POLICY,
-                            reason_code="REDIRECT_LIMIT_EXCEEDED",
-                            blocked_revision_id=rev_id,
-                            revisions_processed=revisions_processed,
-                            units_inserted=units_inserted,
-                            observed_visibility=None,
-                            ts=self._clock(),
-                        )
-                    redir_check = self._security_policy.validate_redirect_target(
-                        current_url, fetch_resp.redirect_location
-                    )
-                    if not redir_check.allowed or redir_check.normalized_url is None:
-                        return self._block_run_processing(
-                            ws_uuid=ws_uuid,
-                            run_uuid=run_uuid,
-                            resource_id=resource_id,
-                            processing_status=ProcessingStatus.BLOCKED_POLICY,
-                            reason_code="REDIRECT_BLOCKED",
-                            blocked_revision_id=rev_id,
-                            revisions_processed=revisions_processed,
-                            units_inserted=units_inserted,
-                            observed_visibility=None,
-                            ts=self._clock(),
-                        )
-                    current_url = redir_check.normalized_url
+                source_kind = _OBJECT_TYPE_TO_SOURCE_KIND.get(obj_type)
+                if source_kind is None:
                     continue
-                break
 
-            assert fetch_resp is not None
-
-            # Check provider visibility flip or policy denial -> BLOCKED_POLICY
-            if (
-                fetch_resp.provider_visibility is not None
-                and fetch_resp.provider_visibility.strip().upper() != ResourceVisibility.PUBLIC.value
-            ):
-                return self._block_run_processing(
-                    ws_uuid=ws_uuid,
-                    run_uuid=run_uuid,
-                    resource_id=resource_id,
-                    processing_status=ProcessingStatus.BLOCKED_POLICY,
-                    reason_code="REPOSITORY_VISIBILITY_CHANGED",
-                    blocked_revision_id=rev_id,
-                    revisions_processed=revisions_processed,
-                    units_inserted=units_inserted,
-                    observed_visibility=fetch_resp.provider_visibility.strip().upper(),
-                    ts=self._clock(),
+                endpoint_url = _build_revision_endpoint_url(
+                    provider_resource_id=provider_resource_id,
+                    object_type=obj_type,
+                    provider_object_id=provider_object_id,
+                    normalized_metadata=norm_meta,
                 )
+                endpoint_check = self._security_policy.validate_endpoint_url(endpoint_url)
+                if not endpoint_check.allowed or endpoint_check.normalized_url is None:
+                    _flush_derived_sub_spans(
+                        status="FAIL",
+                        error_code=endpoint_check.reason_code or "ENDPOINT_POLICY_BLOCKED",
+                    )
+                    return self._block_run_processing(
+                        ws_uuid=ws_uuid,
+                        run_uuid=run_uuid,
+                        resource_id=resource_id,
+                        processing_status=ProcessingStatus.BLOCKED_POLICY,
+                        reason_code=endpoint_check.reason_code or "ENDPOINT_POLICY_BLOCKED",
+                        blocked_revision_id=rev_id,
+                        revisions_processed=revisions_processed,
+                        units_inserted=units_inserted,
+                        observed_visibility=None,
+                        ts=self._clock(),
+                    )
 
-            if fetch_resp.kind is ProviderFetchOutcomeKind.POLICY_DENIED:
-                return self._block_run_processing(
-                    ws_uuid=ws_uuid,
-                    run_uuid=run_uuid,
-                    resource_id=resource_id,
-                    processing_status=ProcessingStatus.BLOCKED_POLICY,
-                    reason_code=fetch_resp.reason_code or "SOURCE_POLICY_BLOCKED",
-                    blocked_revision_id=rev_id,
-                    revisions_processed=revisions_processed,
-                    units_inserted=units_inserted,
-                    observed_visibility=None,
-                    ts=self._clock(),
+                current_url = endpoint_check.normalized_url
+                fetch_resp = None
+                redirects = 0
+                while True:
+                    fetch_resp = self._content_fetcher.fetch(
+                        ProviderFetchRequest(
+                            provider=provider_name,
+                            endpoint_url=current_url,
+                            provider_resource_id=provider_resource_id,
+                            resource_name=resource_name,
+                            object_type=obj_type.value,
+                            provider_object_id=provider_object_id,
+                            provider_revision_id=provider_revision_id,
+                            token_secret_ref=token_secret_ref,
+                            operation_id=operation_id,
+                            max_bytes=self._budget.max_unit_bytes,
+                            timeout_seconds=self._budget.timeout_seconds,
+                            source_object_revision_id=rev_id,
+                            expected_revision_hash=expected_hash,
+                            is_diff=False,
+                        )
+                    )
+                    if fetch_resp.kind is ProviderFetchOutcomeKind.REDIRECT:
+                        redirects += 1
+                        if redirects > self._budget.max_redirects:
+                            _flush_derived_sub_spans(
+                                status="FAIL", error_code="REDIRECT_LIMIT_EXCEEDED"
+                            )
+                            return self._block_run_processing(
+                                ws_uuid=ws_uuid,
+                                run_uuid=run_uuid,
+                                resource_id=resource_id,
+                                processing_status=ProcessingStatus.BLOCKED_POLICY,
+                                reason_code="REDIRECT_LIMIT_EXCEEDED",
+                                blocked_revision_id=rev_id,
+                                revisions_processed=revisions_processed,
+                                units_inserted=units_inserted,
+                                observed_visibility=None,
+                                ts=self._clock(),
+                            )
+                        redir_check = self._security_policy.validate_redirect_target(
+                            current_url, fetch_resp.redirect_location
+                        )
+                        if not redir_check.allowed or redir_check.normalized_url is None:
+                            _flush_derived_sub_spans(
+                                status="FAIL", error_code="REDIRECT_BLOCKED"
+                            )
+                            return self._block_run_processing(
+                                ws_uuid=ws_uuid,
+                                run_uuid=run_uuid,
+                                resource_id=resource_id,
+                                processing_status=ProcessingStatus.BLOCKED_POLICY,
+                                reason_code="REDIRECT_BLOCKED",
+                                blocked_revision_id=rev_id,
+                                revisions_processed=revisions_processed,
+                                units_inserted=units_inserted,
+                                observed_visibility=None,
+                                ts=self._clock(),
+                            )
+                        current_url = redir_check.normalized_url
+                        continue
+                    break
+
+                assert fetch_resp is not None
+
+                # Check provider visibility flip or policy denial -> BLOCKED_POLICY
+                if (
+                    fetch_resp.provider_visibility is not None
+                    and fetch_resp.provider_visibility.strip().upper() != ResourceVisibility.PUBLIC.value
+                ):
+                    _flush_derived_sub_spans(
+                        status="FAIL", error_code="REPOSITORY_VISIBILITY_CHANGED"
+                    )
+                    return self._block_run_processing(
+                        ws_uuid=ws_uuid,
+                        run_uuid=run_uuid,
+                        resource_id=resource_id,
+                        processing_status=ProcessingStatus.BLOCKED_POLICY,
+                        reason_code="REPOSITORY_VISIBILITY_CHANGED",
+                        blocked_revision_id=rev_id,
+                        revisions_processed=revisions_processed,
+                        units_inserted=units_inserted,
+                        observed_visibility=fetch_resp.provider_visibility.strip().upper(),
+                        ts=self._clock(),
+                    )
+
+                if fetch_resp.kind is ProviderFetchOutcomeKind.POLICY_DENIED:
+                    _flush_derived_sub_spans(
+                        status="FAIL",
+                        error_code=fetch_resp.reason_code or "SOURCE_POLICY_BLOCKED",
+                    )
+                    return self._block_run_processing(
+                        ws_uuid=ws_uuid,
+                        run_uuid=run_uuid,
+                        resource_id=resource_id,
+                        processing_status=ProcessingStatus.BLOCKED_POLICY,
+                        reason_code=fetch_resp.reason_code or "SOURCE_POLICY_BLOCKED",
+                        blocked_revision_id=rev_id,
+                        revisions_processed=revisions_processed,
+                        units_inserted=units_inserted,
+                        observed_visibility=None,
+                        ts=self._clock(),
+                    )
+
+                if fetch_resp.kind is not ProviderFetchOutcomeKind.OK or fetch_resp.raw_bytes is None:
+                    _flush_derived_sub_spans(
+                        status="FAIL",
+                        error_code=fetch_resp.reason_code or f"SOURCE_{fetch_resp.kind.value}",
+                    )
+                    return self._block_run_processing(
+                        ws_uuid=ws_uuid,
+                        run_uuid=run_uuid,
+                        resource_id=resource_id,
+                        processing_status=ProcessingStatus.BLOCKED_SOURCE,
+                        reason_code=fetch_resp.reason_code or f"SOURCE_{fetch_resp.kind.value}",
+                        blocked_revision_id=rev_id,
+                        revisions_processed=revisions_processed,
+                        units_inserted=units_inserted,
+                        observed_visibility=None,
+                        ts=self._clock(),
+                    )
+
+                parse_t0 = time.perf_counter()
+                canon = canonicalize_source_bytes(
+                    fetch_resp.raw_bytes,
+                    mime_type=fetch_resp.mime_type or "text/markdown",
+                    is_diff=False,
                 )
+                if canon.status != "CANONICALIZED" or canon.document is None:
+                    parse_total_ms += (time.perf_counter() - parse_t0) * 1000.0
+                    revisions_processed += 1
+                    continue
 
-            if fetch_resp.kind is not ProviderFetchOutcomeKind.OK or fetch_resp.raw_bytes is None:
-                return self._block_run_processing(
-                    ws_uuid=ws_uuid,
-                    run_uuid=run_uuid,
-                    resource_id=resource_id,
-                    processing_status=ProcessingStatus.BLOCKED_SOURCE,
-                    reason_code=fetch_resp.reason_code or f"SOURCE_{fetch_resp.kind.value}",
-                    blocked_revision_id=rev_id,
-                    revisions_processed=revisions_processed,
-                    units_inserted=units_inserted,
-                    observed_visibility=None,
-                    ts=self._clock(),
+                observed_hash = normalize_sha256_hash(
+                    canon.document.metadata.content_sha256,
+                    field_name="observed_revision_hash",
                 )
+                normalized_expected_hash = normalize_sha256_hash(
+                    expected_hash,
+                    field_name="expected_revision_hash",
+                )
+                if observed_hash != normalized_expected_hash:
+                    parse_total_ms += (time.perf_counter() - parse_t0) * 1000.0
+                    _flush_derived_sub_spans(
+                        status="FAIL", error_code="SOURCE_REVISION_MISMATCH"
+                    )
+                    return self._block_run_processing(
+                        ws_uuid=ws_uuid,
+                        run_uuid=run_uuid,
+                        resource_id=resource_id,
+                        processing_status=ProcessingStatus.BLOCKED_SOURCE,
+                        reason_code="SOURCE_REVISION_MISMATCH",
+                        blocked_revision_id=rev_id,
+                        revisions_processed=revisions_processed,
+                        units_inserted=units_inserted,
+                        observed_visibility=None,
+                        ts=self._clock(),
+                    )
 
-            canon = canonicalize_source_bytes(
-                fetch_resp.raw_bytes,
-                mime_type=fetch_resp.mime_type or "text/markdown",
-                is_diff=False,
-            )
-            if canon.status != "CANONICALIZED" or canon.document is None:
+                parsed = parse_content_units(canon.document, source_kind)
+                parse_total_ms += (time.perf_counter() - parse_t0) * 1000.0
+                # Ephemeral raw text is dropped right after parsing; persist ONLY metadata (Plan C!)
+                persist_t0 = time.perf_counter()
+                try:
+                    inserted_for_rev = self._persist_content_units_metadata(
+                        ws_uuid=ws_uuid,
+                        resource_id=resource_id,
+                        revision_id=rev_id,
+                        persisted_metadata=parsed.persisted_metadata,
+                        ts=self._clock(),
+                    )
+                except DeletionFenceActiveError:
+                    persist_total_ms += (time.perf_counter() - persist_t0) * 1000.0
+                    _flush_derived_sub_spans(
+                        status="FAIL", error_code="DELETION_FENCE_ACTIVE"
+                    )
+                    return self._block_run_processing(
+                        ws_uuid=ws_uuid,
+                        run_uuid=run_uuid,
+                        resource_id=resource_id,
+                        processing_status=ProcessingStatus.BLOCKED_POLICY,
+                        reason_code="DELETION_FENCE_ACTIVE",
+                        blocked_revision_id=rev_id,
+                        revisions_processed=revisions_processed,
+                        units_inserted=units_inserted,
+                        observed_visibility=None,
+                        ts=self._clock(),
+                    )
+                persist_total_ms += (time.perf_counter() - persist_t0) * 1000.0
+                units_inserted += inserted_for_rev
                 revisions_processed += 1
-                continue
 
-            observed_hash = normalize_sha256_hash(
-                canon.document.metadata.content_sha256,
-                field_name="observed_revision_hash",
-            )
-            normalized_expected_hash = normalize_sha256_hash(
-                expected_hash,
-                field_name="expected_revision_hash",
-            )
-            if observed_hash != normalized_expected_hash:
-                return self._block_run_processing(
-                    ws_uuid=ws_uuid,
-                    run_uuid=run_uuid,
-                    resource_id=resource_id,
-                    processing_status=ProcessingStatus.BLOCKED_SOURCE,
-                    reason_code="SOURCE_REVISION_MISMATCH",
-                    blocked_revision_id=rev_id,
-                    revisions_processed=revisions_processed,
-                    units_inserted=units_inserted,
-                    observed_visibility=None,
-                    ts=self._clock(),
-                )
-
-            parsed = parse_content_units(canon.document, source_kind)
-            # Ephemeral raw text is dropped right after parsing; persist ONLY metadata (Plan C!)
-            try:
-                inserted_for_rev = self._persist_content_units_metadata(
-                    ws_uuid=ws_uuid,
-                    resource_id=resource_id,
-                    revision_id=rev_id,
-                    persisted_metadata=parsed.persisted_metadata,
-                    ts=self._clock(),
-                )
-            except DeletionFenceActiveError:
-                return self._block_run_processing(
-                    ws_uuid=ws_uuid,
-                    run_uuid=run_uuid,
-                    resource_id=resource_id,
-                    processing_status=ProcessingStatus.BLOCKED_POLICY,
-                    reason_code="DELETION_FENCE_ACTIVE",
-                    blocked_revision_id=rev_id,
-                    revisions_processed=revisions_processed,
-                    units_inserted=units_inserted,
-                    observed_visibility=None,
-                    ts=self._clock(),
-                )
-            units_inserted += inserted_for_rev
-            revisions_processed += 1
+        _flush_derived_sub_spans(status="SUCCESS")
 
         # All revisions verified & parsed -> project processing_status = COMPLETE (status stays SUCCESS)
         with self._worker_connection_factory() as conn:

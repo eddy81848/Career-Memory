@@ -57,6 +57,12 @@ from career_memory_api.resolver import (
     OperationBudgetConfig,
     RefetchResolverService,
 )
+from career_memory_api.telemetry.models import StageCategory
+from career_memory_api.telemetry.recorder import (
+    JobTelemetryRecorder,
+    PostgresTelemetryStore,
+    telemetry_scope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +162,7 @@ class HostedWorkerRuntime:
         )
 
         self.job_runtime = PostgresJobRuntime(connection_factory=worker_factory)
+        self.telemetry_store = PostgresTelemetryStore(connection_factory=worker_factory)
         page_committer = PostgresBackfillPageCommitter(worker_connection_factory=worker_factory)
         self.backfill_orchestrator = InitialBackfillOrchestrator(
             worker_connection_factory=worker_factory,
@@ -178,6 +185,7 @@ class HostedWorkerRuntime:
             orchestrator=self.backfill_orchestrator,
             derived_unit_processor=self.derived_unit_processor,
             event_candidate_builder=self.event_candidate_builder,
+            telemetry_store=self.telemetry_store,
         )
         # Worker connects ONLY as cm_worker_app (NOBYPASSRLS).
         self.deletion_service = PostgresDeletionService(
@@ -318,11 +326,41 @@ class HostedWorkerRuntime:
             for del_job_id in pending_del_ids:
                 if self.shutdown_event.is_set() or time.monotonic() >= deadline:
                     break
+                del_recorder = JobTelemetryRecorder(
+                    store=self.telemetry_store,
+                    workspace_id=ws_uuid,
+                    job_id=del_job_id,
+                )
                 try:
-                    del_res = self.deletion_service.execute_deletion_job(
-                        ws_uuid,
-                        del_job_id,
-                    )
+                    with telemetry_scope(del_recorder):
+                        with del_recorder.measure_span(
+                            StageCategory.DELETION,
+                            "deletion.execute_5_component_purge",
+                            attributes={"deletion_job_id": del_job_id},
+                        ) as span_attrs:
+                            del_res = self.deletion_service.execute_deletion_job(
+                                ws_uuid,
+                                del_job_id,
+                            )
+                            span_attrs["deletion_status"] = del_res.status.value
+                            span_attrs["fence_active"] = del_res.fence_active
+                        del_ok = del_res.status.value == "SUCCEEDED"
+                        del_recorder.record_step_log(
+                            step_name="DELETION_FENCE_EXECUTE",
+                            status="SUCCESS" if del_ok else "FAIL",
+                            progress_percent=100 if del_ok else 50,
+                            stage_progress_percent=100 if del_ok else 50,
+                            error_code=None if del_ok else f"DELETION_{del_res.status.value}",
+                            error_detail=(
+                                None
+                                if del_ok
+                                else f"Deletion job ended in {del_res.status.value}."
+                            ),
+                            metrics={
+                                "deletion_status": del_res.status.value,
+                                "fence_active": del_res.fence_active,
+                            },
+                        )
                     processed_slices += 1
                     deletion_jobs_processed += 1
                     if del_res.status.value == "PARTIAL":
@@ -335,6 +373,12 @@ class HostedWorkerRuntime:
                         }
                     )
                 except Exception as exc:  # noqa: BLE001
+                    del_recorder.record_step_log(
+                        step_name="DELETION_FENCE_EXECUTE",
+                        status="FAIL",
+                        error_code=type(exc).__name__,
+                        error_detail=redact_text(str(exc)),
+                    )
                     logger.warning(
                         "Worker deletion job %s encountered error: %s",
                         del_job_id,

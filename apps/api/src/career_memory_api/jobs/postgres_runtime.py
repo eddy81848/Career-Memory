@@ -289,6 +289,11 @@ class PostgresJobRuntime:
         self._connection_factory = connection_factory
         self._default_backoff = default_backoff or BackoffPolicy()
 
+    @property
+    def connection_factory(self) -> ConnectionFactory:
+        """Return the worker PostgreSQL connection factory."""
+        return self._connection_factory
+
     def claim_next_job(
         self,
         workspace_id: str,

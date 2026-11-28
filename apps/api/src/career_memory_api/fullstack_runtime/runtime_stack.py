@@ -156,6 +156,14 @@ from career_memory_api.sync_runs import (
     create_sync_runs_router,
     install_sync_runs_error_handlers,
 )
+from career_memory_api.telemetry import (
+    JobTelemetryRecorder,
+    PostgresDevTelemetryQueryService,
+    PostgresTelemetryStore,
+    StageCategory,
+    create_dev_telemetry_router,
+    telemetry_scope,
+)
 from career_memory_api.work_events import (
     ConfirmWorkEventRequest,
     EditWorkEventRequest,
@@ -816,6 +824,8 @@ class FullstackPostgresRuntime:
         self.deletion_service: PostgresDeletionService | None = None
         self.budget_service: PostgresQuotaBudgetService | None = None
         self.contracts_service: PostgresContractBoundaryService | None = None
+        self.dev_telemetry_service: PostgresDevTelemetryQueryService | None = None
+        self.worker_telemetry_store: PostgresTelemetryStore | None = None
 
     def start(self) -> FullstackPostgresRuntime:
         if self._started:
@@ -955,6 +965,7 @@ class FullstackPostgresRuntime:
             wake_notifier=_EventWakeNotifier(self.wake_event),
         )
         self.job_runtime = PostgresJobRuntime(connection_factory=worker_factory)
+        self.worker_telemetry_store = PostgresTelemetryStore(connection_factory=worker_factory)
         page_committer = PostgresBackfillPageCommitter(
             worker_connection_factory=worker_factory
         )
@@ -978,6 +989,7 @@ class FullstackPostgresRuntime:
             orchestrator=self.backfill_orchestrator,
             derived_unit_processor=self.derived_unit_processor,
             event_candidate_builder=self.event_candidate_builder,
+            telemetry_store=self.worker_telemetry_store,
         )
 
         self.search_indexer = PostgresSearchIndexer(connection_factory=api_factory)
@@ -1047,6 +1059,9 @@ class FullstackPostgresRuntime:
             claims_service=self.claim_service,
             search_service=self.search_service,
             deletion_service=self.deletion_service,
+        )
+        self.dev_telemetry_service = PostgresDevTelemetryQueryService(
+            api_connection_factory=api_factory
         )
 
     def _seed_workspace_and_identity(self) -> None:
@@ -1600,11 +1615,50 @@ class FullstackPostgresRuntime:
                         pending_deletion_ids = [str(r[0]) for r in cur.fetchall()]
 
             for del_job_id in pending_deletion_ids:
-                self.deletion_service.execute_deletion_job(
-                    self.workspace_id,
-                    del_job_id,
-                    access=self.access,
+                del_recorder = JobTelemetryRecorder(
+                    store=self.worker_telemetry_store,
+                    workspace_id=self.workspace_id,
+                    job_id=del_job_id,
                 )
+                try:
+                    with telemetry_scope(del_recorder):
+                        with del_recorder.measure_span(
+                            StageCategory.DELETION,
+                            "deletion.execute_5_component_purge",
+                            attributes={"deletion_job_id": del_job_id},
+                        ) as span_attrs:
+                            del_res = self.deletion_service.execute_deletion_job(
+                                self.workspace_id,
+                                del_job_id,
+                                access=self.access,
+                            )
+                            span_attrs["deletion_status"] = del_res.status.value
+                            span_attrs["fence_active"] = del_res.fence_active
+                        del_ok = del_res.status.value == "SUCCEEDED"
+                        del_recorder.record_step_log(
+                            step_name="DELETION_FENCE_EXECUTE",
+                            status="SUCCESS" if del_ok else "FAIL",
+                            progress_percent=100 if del_ok else 50,
+                            stage_progress_percent=100 if del_ok else 50,
+                            error_code=None if del_ok else f"DELETION_{del_res.status.value}",
+                            error_detail=(
+                                None
+                                if del_ok
+                                else f"Deletion job ended in {del_res.status.value}."
+                            ),
+                            metrics={
+                                "deletion_status": del_res.status.value,
+                                "fence_active": del_res.fence_active,
+                            },
+                        )
+                except Exception as exc:
+                    del_recorder.record_step_log(
+                        step_name="DELETION_FENCE_EXECUTE",
+                        status="FAIL",
+                        error_code=type(exc).__name__,
+                        error_detail=str(exc),
+                    )
+                    raise
                 did_work = True
 
         return did_work
@@ -1705,13 +1759,24 @@ class FullstackPostgresRuntime:
 
 
 def _guard_access_resolver(request: Request) -> WorkspaceAccessContext:
+    auth_started_at = datetime.now(UTC)
+    t0 = time.perf_counter()
     guard = get_workspace_access_guard(request)
     credentials = get_auth_credentials(authorization=request.headers.get("Authorization"))
     target_ws = (request.headers.get("X-Workspace-ID") or "").strip()
-    return guard.require_workspace_access(
+    access = guard.require_workspace_access(
         credentials=credentials,
         target_workspace_id=target_ws,
     )
+    request.state.auth_telemetry = {
+        "started_at": auth_started_at,
+        "ended_at": datetime.now(UTC),
+        "latency_ms": max(0, int(round((time.perf_counter() - t0) * 1000.0))),
+        "workspace_id": access.workspace_id,
+        "user_id": access.user_id,
+        "path": request.url.path,
+    }
+    return access
 
 
 def create_local_dev_fullstack_app(runtime: FullstackPostgresRuntime) -> FastAPI:
@@ -1735,6 +1800,7 @@ def create_local_dev_fullstack_app(runtime: FullstackPostgresRuntime) -> FastAPI
     assert runtime.deletion_service is not None
     assert runtime.budget_service is not None
     assert runtime.contracts_service is not None
+    assert runtime.dev_telemetry_service is not None
 
     app = create_app(
         access_provider=runtime.access_provider,
@@ -1791,6 +1857,12 @@ def create_local_dev_fullstack_app(runtime: FullstackPostgresRuntime) -> FastAPI
         install_budgets_handlers=True,
     )
     install_sync_runs_error_handlers(app)
+    app.include_router(
+        create_dev_telemetry_router(
+            service=runtime.dev_telemetry_service,
+            resolve_access=_guard_access_resolver,
+        )
+    )
     app.state.fullstack_runtime = runtime
 
     # Wake background deletion worker immediately after POST /deletion-confirm commits

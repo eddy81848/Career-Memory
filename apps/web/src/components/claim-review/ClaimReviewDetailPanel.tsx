@@ -1,13 +1,21 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { Check, Pencil, RefreshCw, XCircle } from "lucide-react";
 import type { ClaimReviewAdapter } from "@/adapters/claim-review-adapter";
+import {
+  Badge,
+  Button,
+  DisclosureAccordion,
+  InfoTooltip,
+} from "@/components/ui";
 import type {
   ClaimDetailResponse,
   ClaimSupportsResponse,
 } from "@/domain/claim-review-models";
 import {
   evaluateClaimApprovalGate,
+  formatClaimAtomCountsSummary,
   formatClaimStatusBadge,
   formatComputedVerificationBadge,
 } from "@/domain/claim-review-presenter";
@@ -69,7 +77,7 @@ export function ClaimReviewDetailPanel({
   if (isLoadingDetail && !claim) {
     return (
       <div className="subcard" role="status" data-testid="claim-detail-loading">
-        Claim 상세 정보를 불러오는 중입니다...
+        성과 문장 상세 정보를 불러오는 중입니다...
       </div>
     );
   }
@@ -77,11 +85,10 @@ export function ClaimReviewDetailPanel({
   if (!claim) {
     return (
       <div className="empty-state" data-testid="claim-detail-empty">
-        <p className="empty-state__title">검토할 Claim을 선택하세요</p>
+        <p className="empty-state__title">검토할 성과 문장을 선택해 주세요</p>
         <p className="empty-state__body">
-          좌측 목록에서 Claim을 선택하면 워크플로 상태(status)와 읽기 전용
-          검증 수준(computed_verification), Atom 근거 드릴다운 및 승인 게이트를
-          확인할 수 있습니다.
+          왼쪽 목록에서 문장을 선택하면 검토 상태, 자동 검증 등급, 연결된 원문
+          근거를 확인하고 승인할 수 있습니다.
         </p>
       </div>
     );
@@ -113,10 +120,16 @@ export function ClaimReviewDetailPanel({
     claim.status !== "SUPERSEDED" &&
     claim.status !== "REJECTED";
 
+  // Single Primary CTA rule:
+  // - If revalidation is needed -> Primary CTA is "원문 근거 다시 확인" in callout banner
+  // - Else if claim is reviewable (not yet APPROVED) -> Primary CTA is "문장 승인"
+  // - All secondary actions (edit, revalidate, reject) use outline / ghost hierarchy
+  const approveIsPrimary = !gate.needsRevalidation && claim.status !== "APPROVED";
+
   return (
     <article
       className="card claim-detail-panel"
-      aria-label="선택된 Claim 상세 검토 패널"
+      aria-label="선택된 성과 문장 상세 검토 패널"
       data-testid="claim-detail-panel"
       data-claim-id={claim.claim_id}
       data-claim-version={claim.version}
@@ -124,70 +137,116 @@ export function ClaimReviewDetailPanel({
       data-computed-verification={claim.computed_verification}
       data-approvable={String(claim.approvable)}
     >
-      {/* Strict Separation: Workflow Status vs Read-Only Computed Verification */}
-      <div className="claim-status-split" data-testid="claim-status-verification-split">
+      {/* Strict Separation: Workflow Status vs Read-Only Automatic Verification Grade */}
+      <div
+        className="claim-status-split"
+        data-testid="claim-status-verification-split"
+      >
         <div className="subcard" data-testid="claim-workflow-status-box">
-          <span className="step-kicker">WORKFLOW STATUS (진행 상태)</span>
+          <div className="section-header__title-wrap">
+            <span className="step-kicker">검토 상태</span>
+            <InfoTooltip
+              label="검토 상태 안내"
+              content="사용자가 문장을 편집·승인·제외하는 진행 단계입니다. 자동 검증 등급과는 별도로 관리됩니다."
+            />
+          </div>
           <div className="status-banner__badges">
-            <span
-              className={`badge ${workflowBadge.badgeClass}`}
+            <Badge
+              tone={workflowBadge.tone}
               data-testid="claim-workflow-status-badge"
             >
               {workflowBadge.label}
-            </span>
-            <span
-              className="badge badge--neutral mono"
-              data-testid="claim-version-badge"
-            >
-              v{claim.version} · {claim.claim_id}
-            </span>
+            </Badge>
+            <Badge tone="neutral" data-testid="claim-version-badge">
+              v{claim.version}
+            </Badge>
             {claim.supersedes_claim_id && (
-              <span className="badge badge--info mono">
-                supersedes: {claim.supersedes_claim_id}
-              </span>
+              <Badge tone="info">수정 버전</Badge>
             )}
           </div>
           <p className="field-help">{workflowBadge.description}</p>
         </div>
 
         <div className="subcard" data-testid="claim-computed-verification-box">
-          <span className="step-kicker">
-            COMPUTED VERIFICATION (서버 계산 · 읽기 전용)
-          </span>
+          <div className="section-header__title-wrap">
+            <span className="step-kicker">자동 검증 등급 · 읽기 전용</span>
+            <InfoTooltip
+              label="자동 검증 등급 안내"
+              content="서버가 저장소 원문과 대조해 자동으로 계산하는 등급입니다. 사용자가 임의로 변경할 수 없으며 문장 승인 여부와 독립적으로 표시됩니다."
+            />
+          </div>
           <div className="status-banner__badges">
-            <span
-              className={`badge ${verificationBadge.badgeClass}`}
+            <Badge
+              tone={verificationBadge.tone}
               data-testid="claim-computed-verification-badge"
             >
               {verificationBadge.label}
-            </span>
+            </Badge>
           </div>
           <p className="field-help">{verificationBadge.description}</p>
-          <p className="field-help mono">
-            Atoms: 총 {claim.atom_count} · SUPPORTED {claim.supported_atom_count} ·
-            USER_CONFIRMED {claim.user_confirmed_atom_count} · UNSUPPORTED{" "}
-            {claim.unsupported_atom_count} · STALE {claim.stale_atom_count}
-          </p>
+          <p className="field-help">{formatClaimAtomCountsSummary(claim)}</p>
         </div>
       </div>
 
-      {/* Claim Statement */}
+      {/* Claim Statement + Progressive Disclosure Technical Details */}
       <div className="subcard" data-testid="claim-text-card">
-        <span className="step-kicker">CLAIM STATEMENT</span>
+        <span className="step-kicker">성과 문장</span>
         <p className="claim-statement-text" data-testid="claim-detail-text">
           {claim.claim_text}
         </p>
-        <p className="field-help mono">
-          event_id: {claim.event_id} · support_graph_epoch: #
-          {claim.support_graph_epoch}
-          {claim.last_verified_at
-            ? ` · last_verified_at: ${claim.last_verified_at}`
-            : ""}
-          {claim.approved_at ? ` · approved_at: ${claim.approved_at}` : ""}
-        </p>
+
+        <DisclosureAccordion
+          title="검증 기준 및 기술 정보 자세히 보기"
+          testId="claim-tech-details-accordion"
+          triggerTestId="claim-tech-details-trigger"
+        >
+          <dl className="plan-meta-grid mono">
+            <div>
+              <dt>문장 ID / 버전</dt>
+              <dd>
+                {claim.claim_id} (v{claim.version})
+                {claim.supersedes_claim_id
+                  ? ` · supersedes ${claim.supersedes_claim_id}`
+                  : ""}
+              </dd>
+            </div>
+            <div>
+              <dt>내부 상태 / 검증 코드</dt>
+              <dd>
+                status={claim.status}
+                <br />
+                verification={claim.computed_verification} (read-only)
+              </dd>
+            </div>
+            <div>
+              <dt>근거 그래프 / 이벤트</dt>
+              <dd>
+                event_id={claim.event_id}
+                <br />
+                epoch=#{String(claim.support_graph_epoch)}
+              </dd>
+            </div>
+            <div>
+              <dt>검증 및 승인 시각</dt>
+              <dd>
+                최근 검증: {claim.last_verified_at ?? "미검증"}
+                {claim.approved_at ? (
+                  <>
+                    <br />
+                    승인 시각: {claim.approved_at}
+                  </>
+                ) : null}
+              </dd>
+            </div>
+          </dl>
+          <p className="field-help" style={{ margin: 0 }}>
+            원문 코드는 서버에 영구 저장하지 않으며, 외부 AI 모델로 코드를
+            전송하지 않는 규칙 기반 검증 정책이 적용됩니다.
+          </p>
+        </DisclosureAccordion>
       </div>
 
-      {/* Non-Optimistic Edit Revalidation Callout */}
+      {/* Non-Optimistic Edit Revalidation Callout (Primary CTA when revalidation needed) */}
       {gate.needsRevalidation && (
         <div
           className="status-banner status-banner--warning"
@@ -195,32 +254,28 @@ export function ClaimReviewDetailPanel({
           data-testid="claim-needs-revalidation-banner"
         >
           <div className="status-banner__top">
-            <span className="badge badge--warning mono">
-              Needs Revalidation · approvable=false
-            </span>
+            <Badge tone="warning">근거 재확인 필요</Badge>
           </div>
           <p className="status-banner__headline">
-            재검증 필요 (Needs Revalidation) — 편집된 Claim은 이전 승인·원본
-            검증 상태를 유지하지 않습니다
+            수정된 문장은 원문 근거를 다시 확인한 뒤 승인할 수 있습니다
           </p>
           <p className="status-banner__detail">
-            새 초안 버전(v{claim.version} · DRAFT ·{" "}
-            {claim.computed_verification})이 생성되었습니다. 아래{" "}
-            <strong>Run Atomization &amp; Support Validation</strong>을 실행하여
-            서버에서 근거를 다시 검증한 뒤 승인할 수 있습니다.
+            새 초안(v{claim.version})은 이전 승인 상태를 자동으로 이어받지
+            않습니다. 아래 버튼을 눌러 저장소 근거와 다시 대조해 주세요.
           </p>
           <div className="action-row">
-            <button
-              type="button"
-              className="btn btn--primary btn--sm"
+            <Button
+              variant="primary"
+              size="sm"
               data-testid="run-revalidation-button"
               disabled={!canRevalidate}
               onClick={() => onRevalidateClaim(claim)}
             >
+              <RefreshCw className="ui-icon-xs" aria-hidden="true" />
               {inFlightAction === "revalidate"
-                ? "Atomization & Support Validation 실행 중..."
-                : "Run Atomization & Support Validation"}
-            </button>
+                ? "원문 근거 확인 중..."
+                : "원문 근거 다시 확인"}
+            </Button>
           </div>
         </div>
       )}
@@ -233,13 +288,10 @@ export function ClaimReviewDetailPanel({
           data-testid="claim-approval-blocked-banner"
         >
           <div className="status-banner__top">
-            <span className="badge badge--danger mono">
-              APPROVAL BLOCKED (approvable=false)
-            </span>
+            <Badge tone="danger">승인 보류</Badge>
           </div>
           <p className="status-banner__headline">
-            승인 차단: 미근거·만료 Atom 또는 미검증 상태가 해소되기 전까지 승인할
-            수 없습니다
+            근거가 부족하거나 원문이 변경되어 아직 승인할 수 없습니다
           </p>
           <ul
             className="bullet-list"
@@ -249,6 +301,18 @@ export function ClaimReviewDetailPanel({
               <li key={idx}>{reason}</li>
             ))}
           </ul>
+          {gate.technicalBlockReasons.length > 0 && (
+            <DisclosureAccordion
+              title="차단 상세 기술 사유 보기"
+              testId="claim-block-tech-accordion"
+            >
+              <ul className="bullet-list mono">
+                {gate.technicalBlockReasons.map((reason, idx) => (
+                  <li key={idx}>{reason}</li>
+                ))}
+              </ul>
+            </DisclosureAccordion>
+          )}
         </div>
       )}
 
@@ -260,14 +324,11 @@ export function ClaimReviewDetailPanel({
             className="detail-box detail-box--warning"
             data-testid="user-confirmed-ack-box"
           >
-            <p className="detail-box__title">
-              사용자 확인(USER_CONFIRMED / MIXED) 한계 동의 필요
-            </p>
+            <p className="detail-box__title">직접 확인 근거 포함 안내</p>
             <p className="detail-box__body">
-              이 Claim은 원본 자동 검증 대신 사용자가 직접 확인한 Fact에 일부 또는
-              전부 의존합니다. 승인하더라도{" "}
-              <code className="mono">computed_verification</code>은{" "}
-              <code className="mono">SOURCE_VERIFIED</code>로 바뀌지 않습니다.
+              이 문장에는 원문 자동 대조 대신 사용자가 직접 확인한 내용이 일부
+              또는 전부 포함되어 있습니다. 승인하더라도 자동 검증 등급은
+              &apos;원문 근거 확인됨&apos;으로 바뀌지 않습니다.
             </p>
             <label className="checkbox-row">
               <input
@@ -278,8 +339,7 @@ export function ClaimReviewDetailPanel({
                 onChange={(e) => setAckUserConfirmed(e.target.checked)}
               />
               <span>
-                <strong>Acknowledge user-confirmed limitation</strong> (사용자 확인
-                근거 한계를 인지하고 승인합니다)
+                <strong>직접 확인한 근거의 한계를 이해했으며 승인합니다</strong>
               </span>
             </label>
           </div>
@@ -288,9 +348,9 @@ export function ClaimReviewDetailPanel({
       {/* Action Toolbar (ZERO verification setter inputs!) */}
       <div className="run-actions-panel" data-testid="claim-action-toolbar">
         <div className="action-row">
-          <button
-            type="button"
-            className="btn btn--primary btn--sm"
+          <Button
+            variant={approveIsPrimary ? "primary" : "secondary"}
+            size="sm"
             data-testid="claim-approve-button"
             disabled={!gate.canApprove || isBusy}
             onClick={() =>
@@ -300,14 +360,17 @@ export function ClaimReviewDetailPanel({
               })
             }
           >
+            <Check className="ui-icon-xs" aria-hidden="true" />
             {inFlightAction === "approve"
               ? "승인 처리 중..."
-              : "Claim 승인 (Approve)"}
-          </button>
+              : claim.status === "APPROVED"
+                ? "승인 완료"
+                : "문장 승인"}
+          </Button>
 
-          <button
-            type="button"
-            className="btn btn--secondary btn--sm"
+          <Button
+            variant="outline"
+            size="sm"
             data-testid="claim-edit-button"
             disabled={!canEdit}
             onClick={() => {
@@ -315,26 +378,28 @@ export function ClaimReviewDetailPanel({
               setIsEditing((prev) => !prev);
             }}
           >
-            문구 편집 (PATCH → 새 DRAFT v+1)
-          </button>
+            <Pencil className="ui-icon-xs" aria-hidden="true" />
+            문구 편집
+          </Button>
 
           {!gate.needsRevalidation && (
-            <button
-              type="button"
-              className="btn btn--secondary btn--sm"
+            <Button
+              variant="outline"
+              size="sm"
               data-testid="claim-revalidate-secondary-button"
               disabled={!canRevalidate}
               onClick={() => onRevalidateClaim(claim)}
             >
+              <RefreshCw className="ui-icon-xs" aria-hidden="true" />
               {inFlightAction === "revalidate"
-                ? "재검증 중..."
-                : "Run Atomization & Support Validation"}
-            </button>
+                ? "확인 중..."
+                : "원문 근거 다시 확인"}
+            </Button>
           )}
 
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
+          <Button
+            variant="ghost"
+            size="sm"
             data-testid="claim-reject-button"
             disabled={!canReject}
             onClick={() => {
@@ -342,8 +407,9 @@ export function ClaimReviewDetailPanel({
               setShowRejectBox((prev) => !prev);
             }}
           >
-            제외 (Reject)
-          </button>
+            <XCircle className="ui-icon-xs" aria-hidden="true" />
+            제외
+          </Button>
         </div>
       </div>
 
@@ -364,17 +430,15 @@ export function ClaimReviewDetailPanel({
           }}
         >
           <h4 className="subcard__title">
-            Claim 편집 (PATCH /v1/claims/{claim.claim_id} — 새 DRAFT v
-            {claim.version + 1} 생성)
+            성과 문장 편집 (새 초안 v{claim.version + 1} 생성)
           </h4>
           <p className="field-help">
-            편집 저장 시 기존 승인·검증 상태는 유지되지 않으며, 새{" "}
-            <code className="mono">DRAFT</code> 버전이 생성되어 재검증(
-            <code className="mono">/actions/revalidate</code>)이 필요합니다.
+            문장을 수정하면 기존 버전은 기록으로 유지되고 새 초안이 생성됩니다.
+            저장 후 원문 근거를 다시 확인해야 승인할 수 있습니다.
           </p>
           <div className="form-field">
             <label htmlFor="claim-edit-textarea" className="field-label">
-              Claim 문구
+              성과 문장 내용
             </label>
             <textarea
               id="claim-edit-textarea"
@@ -388,7 +452,7 @@ export function ClaimReviewDetailPanel({
           </div>
           <div className="form-field">
             <label htmlFor="claim-edit-reason-input" className="field-label">
-              편집 사유
+              수정 사유
             </label>
             <input
               id="claim-edit-reason-input"
@@ -400,21 +464,22 @@ export function ClaimReviewDetailPanel({
             />
           </div>
           <div className="action-row">
-            <button
+            <Button
               type="submit"
-              className="btn btn--primary btn--sm"
+              variant="primary"
+              size="sm"
               data-testid="claim-edit-submit-button"
               disabled={isBusy || !editText.trim()}
             >
-              편집 저장 (새 DRAFT 생성)
-            </button>
-            <button
-              type="button"
-              className="btn btn--ghost btn--sm"
+              새 초안으로 저장
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
               onClick={() => setIsEditing(false)}
             >
               취소
-            </button>
+            </Button>
           </div>
         </form>
       )}
@@ -425,7 +490,7 @@ export function ClaimReviewDetailPanel({
           className="detail-box detail-box--warning"
           data-testid="claim-reject-form"
         >
-          <p className="detail-box__title">Claim 제외 확인 (REJECTED)</p>
+          <p className="detail-box__title">성과 문장 제외 확인</p>
           <div className="form-field">
             <label htmlFor="claim-reject-reason-input" className="field-label">
               제외 사유
@@ -440,9 +505,9 @@ export function ClaimReviewDetailPanel({
             />
           </div>
           <div className="action-row">
-            <button
-              type="button"
-              className="btn btn--danger btn--sm"
+            <Button
+              variant="danger"
+              size="sm"
               data-testid="claim-reject-confirm-button"
               disabled={isBusy || !rejectReason.trim()}
               onClick={() => {
@@ -450,20 +515,20 @@ export function ClaimReviewDetailPanel({
                 setShowRejectBox(false);
               }}
             >
-              Claim 제외 확정
-            </button>
-            <button
-              type="button"
-              className="btn btn--ghost btn--sm"
+              제외 확정
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
               onClick={() => setShowRejectBox(false)}
             >
               취소
-            </button>
+            </Button>
           </div>
         </div>
       )}
 
-      {/* Interactive Provenance Citation Drill-down & Plan C Ephemeral Source Viewer */}
+      {/* Interactive Provenance Citation Drill-down & Ephemeral Source Viewer */}
       <ClaimProvenanceDrilldown
         adapter={adapter}
         claim={claim}

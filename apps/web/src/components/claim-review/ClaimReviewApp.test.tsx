@@ -34,13 +34,69 @@ function createMemoryStorageSpy() {
   };
 }
 
+const FORBIDDEN_DEFAULT_JARGON = [
+  "OD-001",
+  "OD-002",
+  "OD-003",
+  "OD-014",
+  "ADR-013",
+  "ADR-020",
+  "OFF_MANUAL_ONLY",
+  "raw_storage_mode",
+  "VERIFIED_SOURCE_BACKED",
+  "ClaimAtom",
+  "CLAIM-05",
+  "CLAIM-06",
+  "ER-012",
+  "MANUAL_ONLY_BLOCKED",
+  "cm-locator-v1",
+  "M4",
+];
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
 });
 
-describe("ClaimReviewApp — M4 Grounded Claim Review, Provenance, Plan C Viewer & Export UX", () => {
-  it("separates workflow status from read-only computed_verification, provides zero verification setter controls, and drills down Claim -> Atom -> Fact -> Unit -> Revision", async () => {
+describe("ClaimReviewApp — Claim Review, Provenance, Ephemeral Source Viewer & Export UX", () => {
+  it("hides internal governance/policy codes on default screen while exposing technical details via progressive disclosure", async () => {
+    const user = userEvent.setup();
+    const adapter = new MockClaimReviewAdapter({ latencyMs: 0 });
+
+    render(<ClaimReviewApp adapter={adapter} harness={adapter} />);
+    await screen.findByTestId("claim-detail-panel");
+
+    // Clean Korean headings, tabs, and manual-mode guidance
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(
+      "성과 문장 및 근거 검토"
+    );
+    expect(screen.getByTestId("tab-grounded-claims")).toHaveTextContent(
+      "성과 문장"
+    );
+    expect(screen.getByTestId("tab-canonical-facts")).toHaveTextContent(
+      "핵심 사실"
+    );
+    expect(screen.getByTestId("tab-zero-quote-exports")).toHaveTextContent(
+      "내보내기"
+    );
+    expect(screen.getByTestId("claim-manual-mode-notice")).toHaveTextContent(
+      "현재 수동·규칙 기반 작성 모드로 운영 중입니다 (외부 AI 모델로 코드가 전송되지 않습니다)"
+    );
+
+    // Zero internal policy/governance/architecture codes exposed on the default visible surface
+    const rootText = screen.getByTestId("claim-review-root").textContent ?? "";
+    for (const term of FORBIDDEN_DEFAULT_JARGON) {
+      expect(rootText).not.toContain(term);
+    }
+
+    // Technical details are progressively disclosed on demand
+    await user.click(screen.getByTestId("claim-tech-details-trigger"));
+    expect(screen.getByTestId("claim-tech-details-accordion")).toHaveTextContent(
+      "clm_verified_01"
+    );
+  });
+
+  it("separates workflow status from read-only computed_verification, provides zero verification setter controls, and drills down to source units", async () => {
     const user = userEvent.setup();
     const adapter = new MockClaimReviewAdapter({ latencyMs: 0 });
 
@@ -49,11 +105,14 @@ describe("ClaimReviewApp — M4 Grounded Claim Review, Provenance, Plan C Viewer
     // Initial verified claim loads
     await screen.findByTestId("claim-detail-panel");
     expect(screen.getByTestId("claim-workflow-status-badge")).toHaveTextContent(
-      "승인됨 (APPROVED)"
+      "승인됨"
     );
     expect(
       screen.getByTestId("claim-computed-verification-badge")
-    ).toHaveTextContent("SOURCE_VERIFIED · 읽기 전용");
+    ).toHaveTextContent("원문 근거 확인됨");
+    expect(
+      screen.getByTestId("claim-computed-verification-box")
+    ).toHaveTextContent("읽기 전용");
 
     // Zero inputs/selects/checkboxes allow setting verification or SOURCE_VERIFIED
     const allInputs = document.querySelectorAll("input, select");
@@ -64,10 +123,10 @@ describe("ClaimReviewApp — M4 Grounded Claim Review, Provenance, Plan C Viewer
       expect(id.toLowerCase()).not.toContain("verification");
     }
 
-    // CLAIM-05 role grounding & CLAIM-06 6-element metric pills
+    // Role grounding & 6-element metric pills in clean Korean
     expect(
       screen.getByTestId("atom-role-grounding-atom_v01_role")
-    ).toHaveTextContent("CLAIM-05 역할: IMPLEMENTED");
+    ).toHaveTextContent("기여 역할: 직접 구현");
     expect(
       screen.getByTestId("atom-metric-pills-atom_v01_metric")
     ).toHaveTextContent("6/6");
@@ -90,7 +149,7 @@ describe("ClaimReviewApp — M4 Grounded Claim Review, Provenance, Plan C Viewer
     ).toBeInTheDocument();
   });
 
-  it("renders all Plan C Ephemeral Source Viewer states distinctly AND leaks ZERO ephemeral text to localStorage, sessionStorage, URL, or console", async () => {
+  it("renders all Ephemeral Source Viewer states distinctly AND leaks ZERO ephemeral text to localStorage, sessionStorage, URL, or console", async () => {
     const user = userEvent.setup();
     const adapter = new MockClaimReviewAdapter({ latencyMs: 0 });
     const localSpy = createMemoryStorageSpy();
@@ -146,7 +205,11 @@ describe("ClaimReviewApp — M4 Grounded Claim Review, Provenance, Plan C Viewer
       "ephemeral-result-cu_hmac_middleware_01"
     );
     expect(changedRes).toHaveAttribute("data-resolution-ui-state", "CHANGED");
-    expect(changedRes).toHaveTextContent("REVISION_MISMATCH");
+    expect(changedRes).toHaveAttribute(
+      "data-resolution-status",
+      "REVISION_MISMATCH"
+    );
+    expect(changedRes).toHaveTextContent("원문 변경 감지");
 
     // 3. UNAVAILABLE (retryable 503 -> shows retry button)
     await user.selectOptions(
@@ -224,10 +287,10 @@ describe("ClaimReviewApp — M4 Grounded Claim Review, Provenance, Plan C Viewer
     expect(screen.getByTestId("claim-approve-button")).toBeDisabled();
     expect(screen.getByTestId("claim-approval-blocked-banner")).toBeInTheDocument();
     expect(screen.getByTestId("claim-approval-block-reasons")).toHaveTextContent(
-      "UNSUPPORTED_ATOM"
+      "근거"
     );
 
-    // 2. MIXED claim requires explicit "Acknowledge user-confirmed limitation" checkbox before Approve enables
+    // 2. MIXED claim requires explicit acknowledgement checkbox before Approve enables
     await user.click(screen.getByTestId("select-claim-clm_mixed_02"));
     await waitFor(() => {
       expect(screen.getByTestId("claim-detail-panel")).toHaveAttribute(
@@ -253,25 +316,38 @@ describe("ClaimReviewApp — M4 Grounded Claim Review, Provenance, Plan C Viewer
 
     await screen.findByTestId("claim-needs-revalidation-banner");
     expect(screen.getByTestId("claim-workflow-status-badge")).toHaveTextContent(
+      "초안"
+    );
+    expect(screen.getByTestId("claim-detail-panel")).toHaveAttribute(
+      "data-claim-status",
       "DRAFT"
     );
     expect(screen.getByTestId("claim-approve-button")).toBeDisabled();
 
-    // Run Atomization & Support Validation -> SUPPORT_VALIDATED + SOURCE_VERIFIED -> Approve enabled
+    // Run revalidation -> SUPPORT_VALIDATED + SOURCE_VERIFIED -> Approve enabled
     await user.click(screen.getByTestId("run-revalidation-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("claim-workflow-status-badge")).toHaveTextContent(
+      expect(screen.getByTestId("claim-detail-panel")).toHaveAttribute(
+        "data-claim-status",
         "SUPPORT_VALIDATED"
       );
     });
+    expect(screen.getByTestId("claim-workflow-status-badge")).toHaveTextContent(
+      "검토 대기"
+    );
     expect(screen.getByTestId("claim-approve-button")).toBeEnabled();
 
     await user.click(screen.getByTestId("claim-approve-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("claim-workflow-status-badge")).toHaveTextContent(
+      expect(screen.getByTestId("claim-detail-panel")).toHaveAttribute(
+        "data-claim-status",
         "APPROVED"
       );
     });
+    expect(screen.getByTestId("claim-workflow-status-badge")).toHaveTextContent(
+      "승인됨"
+    );
+
     // Ensure client NEVER sent `verification` or `SOURCE_VERIFIED` in any mutation payload
     for (const call of adapter.mutationPayloads) {
       const json = JSON.stringify(call.body ?? {});
@@ -280,22 +356,24 @@ describe("ClaimReviewApp — M4 Grounded Claim Review, Provenance, Plan C Viewer
     }
   });
 
-  it("displays MANUAL_ONLY_BLOCKED with 4 free alternatives, handles 409 conflict recovery with 0 auto-POST, and enforces entry guard / policy / deletion locks", async () => {
+  it("displays manual-mode notice with 4 free alternatives, handles 409 conflict recovery with 0 auto-POST, and enforces entry guard / policy / deletion locks", async () => {
     const user = userEvent.setup();
     const adapter = new MockClaimReviewAdapter({ latencyMs: 0 });
 
     render(<ClaimReviewApp adapter={adapter} harness={adapter} />);
     await screen.findByTestId("claim-detail-panel");
 
-    // 1. MANUAL_ONLY_BLOCKED on Generate Claims
+    // 1. Manual-only notice on Generate Claims (zero external LLM call)
     await user.click(screen.getByTestId("generate-claims-button"));
     const blockedBanner = await screen.findByTestId("manual-only-blocked-banner");
-    expect(blockedBanner).toHaveTextContent("MANUAL_ONLY_BLOCKED");
+    expect(blockedBanner).toHaveTextContent(
+      "현재 수동·규칙 기반 작성 모드로 운영 중입니다 (외부 AI 모델로 코드가 전송되지 않습니다)"
+    );
     const alts = screen.getByTestId("manual-only-free-alternatives");
-    expect(alts).toHaveTextContent("Reduce scope");
-    expect(alts).toHaveTextContent("Manual retry after quota reset");
-    expect(alts).toHaveTextContent("Non-AI curation / manual draft");
-    expect(alts).toHaveTextContent("Synthetic fixture preview in prototype mode");
+    expect(alts).toHaveTextContent("분석 범위 줄이기");
+    expect(alts).toHaveTextContent("사용량 초기화 후 다시 시도");
+    expect(alts).toHaveTextContent("직접 문장 작성 및 편집");
+    expect(alts).toHaveTextContent("체험용 샘플 데이터로 미리보기");
 
     // 2. 409 CLAIM_VERSION_CONFLICT recovery without auto-POST
     await user.click(screen.getByTestId("select-claim-clm_mixed_02"));
@@ -317,7 +395,11 @@ describe("ClaimReviewApp — M4 Grounded Claim Review, Provenance, Plan C Viewer
     const conflictBanner = await screen.findByTestId(
       "claim-conflict-recovery-banner"
     );
-    expect(conflictBanner).toHaveTextContent("409 CLAIM_VERSION_CONFLICT");
+    expect(conflictBanner).toHaveAttribute(
+      "data-error-code",
+      "CLAIM_VERSION_CONFLICT"
+    );
+    expect(conflictBanner).toHaveTextContent("동시 수정 충돌");
     // Exactly 1 POST attempted (0 automatic retries!)
     expect(adapter.mutationPayloads.length).toBe(mutationsBefore + 1);
 
@@ -365,9 +447,12 @@ describe("ClaimReviewApp — M4 Grounded Claim Review, Provenance, Plan C Viewer
     );
     await waitFor(() => {
       expect(
-        screen.getByTestId("fact-status-badge-fact_replay_window_03")
-      ).toHaveTextContent("USER_CONFIRMED");
+        screen.getByTestId("fact-item-fact_replay_window_03")
+      ).toHaveAttribute("data-fact-status", "USER_CONFIRMED");
     });
+    expect(
+      screen.getByTestId("fact-status-badge-fact_replay_window_03")
+    ).toHaveTextContent("직접 확인됨");
 
     // Switch to Exports tab
     await user.click(screen.getByTestId("tab-zero-quote-exports"));
@@ -375,15 +460,18 @@ describe("ClaimReviewApp — M4 Grounded Claim Review, Provenance, Plan C Viewer
 
     // Verify pre-existing INVALIDATED export is clearly indicated
     expect(
+      screen.getByTestId("export-list-item-exp_invalidated_01")
+    ).toHaveAttribute("data-export-status", "INVALIDATED");
+    expect(
       screen.getByTestId("export-invalidated-reason-exp_invalidated_01")
-    ).toHaveTextContent("INVALIDATED");
+    ).toHaveTextContent("만료되었습니다");
 
     // Create zero-quote MARKDOWN export
     await user.click(screen.getByTestId("run-export-button"));
     const mdPreview = await screen.findByTestId("export-rendered-markdown");
     expect(mdPreview).toHaveTextContent("Zero raw source quotes");
     expect(screen.getByTestId("export-citations-manifest")).toHaveTextContent(
-      "contains_raw_quotes=false"
+      "원문 직접 인용 없음"
     );
 
     // Create JSON export

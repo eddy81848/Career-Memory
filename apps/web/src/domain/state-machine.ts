@@ -75,7 +75,7 @@ export function createInitialImportJourneyState(): ImportJourneyState {
     serviceAuth: {
       status: "authenticating",
       account: null,
-      sessionNote: "모의 서비스 로그인 상태를 확인하는 중입니다.",
+      sessionNote: "로그인 상태를 확인하고 있습니다.",
       lastCheckedAt: null,
     },
     githubConnection: {
@@ -83,7 +83,7 @@ export function createInitialImportJourneyState(): ImportJourneyState {
       accountHandle: null,
       connectionRef: null,
       scopeSummary:
-        'GitHub OAuth App 최소 읽기 연결 (scope="read:user" 단독 · 저장소/쓰기 스코프 0개 · 단일 공개 저장소 Allowlist 전용)',
+        "공개 저장소 활동만 읽기 전용으로 확인하며 코드 원문은 저장하지 않습니다.",
       revocationReason: null,
       connectedAt: null,
     },
@@ -93,7 +93,7 @@ export function createInitialImportJourneyState(): ImportJourneyState {
     succeededRepoIds: [],
     workspaceAccessRevoked: false,
     pendingRetry: null,
-    pendingActionLabel: "저장된 연결 및 최근 가져오기 상태를 확인하고 있습니다.",
+    pendingActionLabel: "계정 연결 및 최근 진행 상태를 확인하고 있습니다.",
     duplicateGuardNotice: null,
     unconfirmedFault: null,
     recoveryNotice: null,

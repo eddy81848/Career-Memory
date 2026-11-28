@@ -1,4 +1,6 @@
 import type {
+  ImportProgressStageStatus,
+  ImportRunProgressSnapshot,
   ImportRunViewModel,
   PendingUnconfirmedRetryViewModel,
   PublicRepositoryOption,
@@ -1437,5 +1439,145 @@ export class ContractSyncRunClient {
       matchedRetryKey: idempotencyKey,
       attachExistingRunOnConflict: true,
     });
+  }
+
+  /**
+   * Optional real-time granular progress lookup (`GET /v1/sync-runs/{id}/progress`).
+   * Silently returns `null` when the endpoint is unavailable (e.g. 404) or returns
+   * an unexpected payload so the UI seamlessly falls back to deterministic calculation.
+   */
+  public async getImportProgress(params: {
+    runId: string;
+  }): Promise<ImportRunProgressSnapshot | null> {
+    if (!isSafeRunId(params.runId)) {
+      return null;
+    }
+    const startGeneration = this.scopeGeneration;
+    const startScope = this.currentAuthScope;
+    const progressPath = `${this.getStatusUrl(params.runId)}/progress`;
+
+    let response: SyntheticHttpResponse;
+    try {
+      response = await this.transport.send({
+        method: "GET",
+        path: progressPath,
+        headers: {
+          Accept: "application/json",
+          "X-Request-ID": this.nextRequestId(),
+        },
+      });
+    } catch {
+      return null;
+    }
+
+    if (
+      this.scopeGeneration !== startGeneration ||
+      this.currentAuthScope !== startScope ||
+      response.status !== 200
+    ) {
+      return null;
+    }
+
+    const parsed = parseOptionalJsonBody<Record<string, unknown>>(
+      response.rawBody
+    );
+    if (
+      parsed.empty ||
+      parsed.invalidJson ||
+      !parsed.value ||
+      typeof parsed.value !== "object" ||
+      Array.isArray(parsed.value)
+    ) {
+      return null;
+    }
+
+    const body = parsed.value;
+    const rawOverall =
+      typeof body.overall_percent === "number"
+        ? body.overall_percent
+        : typeof body.overallPercent === "number"
+          ? body.overallPercent
+          : typeof body.percent === "number"
+            ? body.percent
+            : null;
+    if (rawOverall === null || !Number.isFinite(rawOverall)) {
+      return null;
+    }
+
+    const validStatuses = new Set<ImportProgressStageStatus>([
+      "pending",
+      "active",
+      "completed",
+      "failed",
+      "blocked",
+    ]);
+
+    const rawStages = Array.isArray(body.stages) ? body.stages : undefined;
+    const stages = rawStages
+      ?.filter(
+        (item): item is Record<string, unknown> =>
+          Boolean(item) && typeof item === "object" && !Array.isArray(item)
+      )
+      .map((item) => {
+        const key =
+          typeof item.key === "string"
+            ? item.key
+            : typeof item.stage === "string"
+              ? item.stage
+              : typeof item.name === "string"
+                ? item.name
+                : "";
+        const rawStatus =
+          typeof item.status === "string" ? item.status.toLowerCase() : "";
+        const mappedStatus: ImportProgressStageStatus | undefined =
+          rawStatus === "running" || rawStatus === "in_progress"
+            ? "active"
+            : rawStatus === "done" || rawStatus === "success" || rawStatus === "ready"
+              ? "completed"
+              : validStatuses.has(rawStatus as ImportProgressStageStatus)
+                ? (rawStatus as ImportProgressStageStatus)
+                : undefined;
+        const pct =
+          typeof item.percent === "number" && Number.isFinite(item.percent)
+            ? item.percent
+            : mappedStatus === "completed"
+              ? 100
+              : 0;
+        return {
+          key,
+          label: typeof item.label === "string" ? item.label : undefined,
+          status: mappedStatus,
+          percent: Math.max(0, Math.min(100, Math.round(pct))),
+          detail: typeof item.detail === "string" ? item.detail : undefined,
+        };
+      })
+      .filter((s) => s.key.length > 0);
+
+    const elapsedSeconds =
+      typeof body.elapsed_seconds === "number" &&
+      Number.isFinite(body.elapsed_seconds)
+        ? Math.max(0, Math.floor(body.elapsed_seconds))
+        : typeof body.elapsedSeconds === "number" &&
+            Number.isFinite(body.elapsedSeconds)
+          ? Math.max(0, Math.floor(body.elapsedSeconds))
+          : undefined;
+
+    return {
+      overallPercent: Math.max(0, Math.min(100, Math.round(rawOverall))),
+      currentStage:
+        typeof body.current_stage === "string"
+          ? body.current_stage
+          : typeof body.currentStage === "string"
+            ? body.currentStage
+            : undefined,
+      elapsedSeconds,
+      startedAt:
+        typeof body.started_at === "string"
+          ? body.started_at
+          : typeof body.startedAt === "string"
+            ? body.startedAt
+            : null,
+      stages,
+    };
   }
 }

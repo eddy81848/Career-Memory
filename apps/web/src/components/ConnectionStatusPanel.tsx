@@ -1,6 +1,18 @@
 "use client";
 
 import React from "react";
+import { CheckCircle2, GitBranch, LogOut, ShieldAlert, User } from "lucide-react";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  DisclosureAccordion,
+  InfoTooltip,
+} from "@/components/ui";
+import { sanitizeUserDisplayName } from "@/domain/import-status-presenter";
 import type {
   GitHubConnectionViewModel,
   ServiceAuthViewModel,
@@ -12,41 +24,39 @@ interface ConnectionStatusPanelProps {
   isBusy: boolean;
   onSignInService: () => void;
   onSignOutService: () => void;
-  onSimulateSessionExpired: () => void;
   onConnectGitHub: () => void;
   onDisconnectGitHub: () => void;
-  onSimulateGitHubRevoked: () => void;
 }
 
 function getAuthBadge(status: ServiceAuthViewModel["status"]): {
   label: string;
-  tone: string;
+  tone: "success" | "info" | "danger" | "neutral";
 } {
   switch (status) {
     case "authenticated":
-      return { label: "로그인 활성", tone: "badge--success" };
+      return { label: "로그인됨", tone: "success" };
     case "authenticating":
-      return { label: "로그인 상태 확인 중", tone: "badge--info" };
+      return { label: "확인 중", tone: "info" };
     case "session_expired":
-      return { label: "세션 만료", tone: "badge--danger" };
+      return { label: "세션 만료", tone: "danger" };
     case "signed_out":
-      return { label: "로그아웃", tone: "badge--neutral" };
+      return { label: "로그아웃", tone: "neutral" };
   }
 }
 
 function getGitHubBadge(status: GitHubConnectionViewModel["status"]): {
   label: string;
-  tone: string;
+  tone: "success" | "info" | "danger" | "warning";
 } {
   switch (status) {
     case "connected":
-      return { label: "수집 연결됨", tone: "badge--success" };
+      return { label: "연결됨", tone: "success" };
     case "connecting":
-      return { label: "연결 확인 중", tone: "badge--info" };
+      return { label: "연결 중", tone: "info" };
     case "permission_revoked":
-      return { label: "권한 상실", tone: "badge--danger" };
+      return { label: "권한 확인 필요", tone: "danger" };
     case "disconnected":
-      return { label: "미연결", tone: "badge--warning" };
+      return { label: "미연결", tone: "warning" };
   }
 }
 
@@ -56,222 +66,203 @@ export function ConnectionStatusPanel({
   isBusy,
   onSignInService,
   onSignOutService,
-  onSimulateSessionExpired,
   onConnectGitHub,
   onDisconnectGitHub,
-  onSimulateGitHubRevoked,
 }: ConnectionStatusPanelProps) {
   const authBadge = getAuthBadge(serviceAuth.status);
   const ghBadge = getGitHubBadge(githubConnection.status);
   const isAuthenticated = serviceAuth.status === "authenticated";
+  const isGitHubConnected = githubConnection.status === "connected";
+  const displayName = serviceAuth.account
+    ? sanitizeUserDisplayName(serviceAuth.account.displayName)
+    : null;
 
   return (
     <section
       aria-labelledby="connection-section-heading"
-      className="card"
       aria-busy={isBusy}
     >
-      <div className="section-header">
-        <div>
-          <span className="step-kicker">STEP 1</span>
-          <h2 id="connection-section-heading" className="section-title">
-            서비스 로그인 및 별도 GitHub 수집 연결 상태
-          </h2>
-        </div>
-        <p className="section-subtitle">
-          Career Memory 서비스 로그인과 공개 저장소 읽기용 GitHub 수집 연결은
-          서로 독립된 상태입니다.
-        </p>
-      </div>
-
-      <div className="connection-grid">
-        {/* Card A: Career Memory Service Auth */}
-        <div
-          className="subcard"
-          data-testid="service-auth-card"
-          aria-labelledby="service-auth-heading"
-        >
-          <div className="subcard__header">
-            <h3 id="service-auth-heading" className="subcard__title">
-              1-A. Career Memory 서비스 로그인
-            </h3>
-            <span
-              className={`badge ${authBadge.tone}`}
-              data-testid="service-auth-badge"
-            >
-              {authBadge.label}
-            </span>
+      <Card className="onboarding-card">
+        <CardHeader>
+          <div className="section-header__row">
+            <div className="section-header__title-wrap">
+              <CardTitle id="connection-section-heading">
+                계정 및 GitHub 연결
+              </CardTitle>
+              <InfoTooltip
+                testId="connection-info-tooltip"
+                label="계정 및 GitHub 연결 안내"
+                content="서비스 로그인 후 GitHub 계정을 읽기 전용으로 연결합니다. 선택한 공개 저장소의 활동만 확인하며 코드 원문은 저장하지 않습니다."
+              />
+            </div>
+            {isAuthenticated && isGitHubConnected && (
+              <Badge tone="success">
+                <CheckCircle2 className="ui-icon-xs" aria-hidden="true" />
+                연결 준비 완료
+              </Badge>
+            )}
           </div>
+        </CardHeader>
 
-          <dl className="meta-list">
-            <div>
-              <dt>사용자 (합성)</dt>
-              <dd>
-                {serviceAuth.account
-                  ? `${serviceAuth.account.displayName} (${serviceAuth.account.email})`
-                  : "로그인된 계정 없음"}
-              </dd>
+        <CardContent>
+          {/* Step 1: Service Account */}
+          <div
+            className={`onboarding-row ${!isAuthenticated ? "onboarding-row--active" : ""}`}
+            data-testid="service-auth-card"
+            aria-labelledby="service-auth-heading"
+          >
+            <div className="onboarding-row__left">
+              <div className="onboarding-row__title-line">
+                <User className="ui-icon-xs" aria-hidden="true" />
+                <span id="service-auth-heading" className="onboarding-row__title">
+                  서비스 계정
+                </span>
+                <Badge tone={authBadge.tone} data-testid="service-auth-badge">
+                  {authBadge.label}
+                </Badge>
+              </div>
+              <p className="onboarding-row__meta">
+                {isAuthenticated && serviceAuth.account
+                  ? `${displayName} (${serviceAuth.account.email})`
+                  : serviceAuth.status === "session_expired"
+                    ? "로그인 세션이 만료되었습니다. 다시 로그인하면 이어서 진행할 수 있습니다."
+                    : "서비스에 로그인하면 GitHub 저장소를 연결할 수 있습니다."}
+              </p>
             </div>
-            <div>
-              <dt>세션 상태 설명</dt>
-              <dd>{serviceAuth.sessionNote}</dd>
-            </div>
-          </dl>
 
-          {serviceAuth.status === "session_expired" && (
-            <div className="inline-alert inline-alert--danger" role="alert">
-              <strong>서비스 세션 만료 안내:</strong> 서비스 로그인 세션이
-              만료되어 저장소 목록 조회 및 가져오기 요청을 실행할 수 없습니다.
-              GitHub 수집 연결을 삭제하지 않고 서비스에 다시 로그인하면 복구할 수
-              있습니다.
-            </div>
-          )}
-
-          <div className="action-row">
-            {serviceAuth.status !== "authenticated" ? (
-              <button
-                type="button"
-                className="btn btn--primary btn--sm"
-                onClick={onSignInService}
-                disabled={isBusy}
-              >
-                {serviceAuth.status === "session_expired"
-                  ? "모의 서비스 다시 로그인"
-                  : "모의 서비스 로그인"}
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="btn btn--secondary btn--sm"
-                  onClick={onSimulateSessionExpired}
+            <div className="onboarding-row__actions">
+              {!isAuthenticated ? (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  data-testid="service-login-button"
+                  onClick={onSignInService}
                   disabled={isBusy}
                 >
-                  세션 만료 시뮬레이션
-                </button>
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--sm"
+                  {serviceAuth.status === "session_expired"
+                    ? "서비스 다시 로그인"
+                    : "서비스 로그인"}
+                </Button>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid="service-logout-button"
                   onClick={onSignOutService}
                   disabled={isBusy}
                 >
-                  모의 로그아웃
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Card B: Separate GitHub Collection Connection */}
-        <div
-          className="subcard"
-          data-testid="github-connection-card"
-          aria-labelledby="github-connection-heading"
-        >
-          <div className="subcard__header">
-            <h3 id="github-connection-heading" className="subcard__title">
-              1-B. GitHub 수집 연결 (서비스 로그인과 별도)
-            </h3>
-            <span
-              className={`badge ${ghBadge.tone}`}
-              data-testid="github-connection-badge"
-            >
-              {ghBadge.label}
-            </span>
+                  <LogOut className="ui-icon-xs" aria-hidden="true" />
+                  로그아웃
+                </Button>
+              )}
+            </div>
           </div>
 
-          <dl className="meta-list">
-            <div>
-              <dt>수집 계정 (합성)</dt>
-              <dd className="mono">
-                {githubConnection.accountHandle ?? "연결된 GitHub 계정 없음"}
-              </dd>
-            </div>
-            <div>
-              <dt>OAuth 요청 스코프 (OD-011)</dt>
-              <dd className="mono" data-testid="github-oauth-scope">
-                scope=&quot;read:user&quot; 단독 요청 · 저장소/쓰기 스코프 0개
-              </dd>
-            </div>
-            <div>
-              <dt>수집 권한 범위 및 정책</dt>
-              <dd data-testid="github-od011-policy">
-                {githubConnection.scopeSummary}
-              </dd>
-            </div>
-            {githubConnection.connectionRef && (
-              <div>
-                <dt>연결 식별자 (합성)</dt>
-                <dd className="mono">{githubConnection.connectionRef}</dd>
+          {/* Step 2: GitHub Connection */}
+          <div
+            className={`onboarding-row ${isAuthenticated && !isGitHubConnected ? "onboarding-row--active" : ""}`}
+            data-testid="github-connection-card"
+            aria-labelledby="github-connection-heading"
+          >
+            <div className="onboarding-row__left">
+              <div className="onboarding-row__title-line">
+                <GitBranch className="ui-icon-xs" aria-hidden="true" />
+                <span id="github-connection-heading" className="onboarding-row__title">
+                  GitHub 계정 연결
+                </span>
+                <Badge tone={ghBadge.tone} data-testid="github-connection-badge">
+                  {ghBadge.label}
+                </Badge>
               </div>
-            )}
-          </dl>
-
-          <p className="field-help">
-            서비스 로그인(Supabase)과 분리된 GitHub OAuth App 최소 읽기 연결입니다.
-            선택한 공개 저장소 1곳 Allowlist 전용이며, 저장소가{" "}
-            <code className="mono">Public → Private</code>로 전환되면 삭제 오판
-            없이 <code className="mono">POLICY_REVIEW_REQUIRED</code>로 즉시
-            차단합니다.
-          </p>
-
-          {githubConnection.status === "permission_revoked" && (
-            <div className="inline-alert inline-alert--danger" role="alert">
-              <strong>GitHub 수집 권한 상실:</strong>{" "}
-              {githubConnection.revocationReason ??
-                "GitHub 수집 권한이 회수되었습니다. 재연결 전까지 가져오기를 실행할 수 없습니다."}
+              <p className="onboarding-row__meta">
+                {!isAuthenticated
+                  ? "먼저 서비스 로그인을 완료해 주세요."
+                  : isGitHubConnected
+                    ? `${githubConnection.accountHandle ?? "GitHub 계정"} · 공개 저장소 읽기 전용`
+                    : githubConnection.status === "permission_revoked"
+                      ? "GitHub 읽기 권한이 해제되어 저장소 접근이 제한되었습니다. 다시 연결해 주세요."
+                      : "공개 저장소 활동 내역을 불러오려면 GitHub 계정을 연결해 주세요."}
+              </p>
             </div>
-          )}
 
-          {githubConnection.status === "disconnected" && isAuthenticated && (
-            <div className="inline-alert inline-alert--warning" role="status">
-              서비스에는 로그인되어 있으나 <strong>GitHub 수집 연결이 미완료</strong>
-              입니다. 공개 저장소를 선택하려면 별도로 GitHub 수집을 연결하세요.
-            </div>
-          )}
-
-          <div className="action-row">
-            {githubConnection.status !== "connected" ? (
-              <button
-                type="button"
-                className="btn btn--primary btn--sm"
-                onClick={onConnectGitHub}
-                disabled={isBusy || !isAuthenticated}
-              >
-                {githubConnection.status === "permission_revoked"
-                  ? "GitHub 수집 연결 다시 설정"
-                  : "GitHub 수집 연결"}
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="btn btn--secondary btn--sm"
-                  onClick={onSimulateGitHubRevoked}
-                  disabled={isBusy}
+            <div className="onboarding-row__actions">
+              {!isGitHubConnected ? (
+                <Button
+                  variant={isAuthenticated ? "primary" : "secondary"}
+                  size="sm"
+                  data-testid="github-connect-button"
+                  onClick={onConnectGitHub}
+                  disabled={isBusy || !isAuthenticated}
                 >
-                  권한 상실 시뮬레이션
-                </button>
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--sm"
+                  {githubConnection.status === "permission_revoked"
+                    ? "GitHub 다시 연결하기"
+                    : "GitHub 연결하기"}
+                </Button>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid="github-disconnect-button"
                   onClick={onDisconnectGitHub}
                   disabled={isBusy}
                 >
-                  수집 연결 해제
-                </button>
-              </>
-            )}
+                  연결 해제
+                </Button>
+              )}
+            </div>
           </div>
 
-          {!isAuthenticated && (
-            <p className="field-help">
-              먼저 Career Memory 서비스 로그인을 활성화해야 GitHub 수집 연결을
-              변경할 수 있습니다.
-            </p>
+          {/* Concise recovery alert only when permission was explicitly revoked */}
+          {githubConnection.status === "permission_revoked" && (
+            <div className="inline-alert inline-alert--danger" role="alert">
+              <ShieldAlert
+                className="ui-icon-xs"
+                style={{ display: "inline", verticalAlign: "-2px", marginRight: 6 }}
+                aria-hidden="true"
+              />
+              GitHub 읽기 권한이 해제되어 불러오기가 중단되었습니다. 원본 저장소는
+              삭제되지 않았으며, 다시 연결하면 이어서 확인할 수 있습니다.
+            </div>
           )}
-        </div>
-      </div>
+
+          {/* Progressive Disclosure: OAuth scope, storage policy, and connection ref */}
+          <DisclosureAccordion
+            title="권한 및 보안 원칙 자세히 보기"
+            testId="connection-details-accordion"
+            triggerTestId="connection-details-trigger"
+          >
+            <dl className="meta-list">
+              <div>
+                <dt>요청 권한 범위</dt>
+                <dd className="mono" data-testid="github-oauth-scope">
+                  scope=&quot;read:user&quot; 단독 요청 · 저장소/쓰기 스코프 0개
+                </dd>
+              </div>
+              <div>
+                <dt>수집 및 보관 정책</dt>
+                <dd data-testid="github-od011-policy">
+                  {githubConnection.scopeSummary} (선택한 공개 저장소 1곳 Allowlist
+                  전용 · 원문 비보관)
+                </dd>
+              </div>
+              {githubConnection.connectionRef && (
+                <div>
+                  <dt>연결 참조 ID</dt>
+                  <dd className="mono">{githubConnection.connectionRef}</dd>
+                </div>
+              )}
+              <div>
+                <dt>비공개 전환 보호</dt>
+                <dd>
+                  저장소가 <code className="mono">Public → Private</code>로 전환되면
+                  원본 삭제 오판 없이 <code className="mono">POLICY_REVIEW_REQUIRED</code>
+                  상태로 즉시 접근을 차단합니다.
+                </dd>
+              </div>
+            </dl>
+          </DisclosureAccordion>
+        </CardContent>
+      </Card>
     </section>
   );
 }

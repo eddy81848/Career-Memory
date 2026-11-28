@@ -11,6 +11,11 @@ import type {
 } from "@/adapters/import-service-adapter";
 import { MockFixtureImportAdapter } from "@/adapters/mock-fixture-adapter";
 import {
+  Button,
+  WizardStepper,
+  type WizardStepItem,
+} from "@/components/ui";
+import {
   canEnterEventInbox,
   canExposeRetryAction,
   canSubmitInitialImport,
@@ -20,7 +25,10 @@ import {
   isImportRequestLocked,
   isSelectedRepositoryImportSucceeded,
 } from "@/domain/state-machine";
-import type { PrototypeScenarioId } from "@/domain/view-models";
+import type {
+  ImportRunProgressSnapshot,
+  PrototypeScenarioId,
+} from "@/domain/view-models";
 import { ConnectionStatusPanel } from "./ConnectionStatusPanel";
 import { EventInboxApp } from "./event-review/EventInboxApp";
 import { ImportStatusPanel } from "./ImportStatusPanel";
@@ -38,6 +46,8 @@ export interface ImportJourneyAppProps {
   eventReviewHarness?: EventReviewHarnessControls;
   /** Polling interval while a run is actively running (ms). */
   pollIntervalMs?: number;
+  /** True when rendered inside LiveFullstackShell so the top header is not duplicated. */
+  embeddedInShell?: boolean;
 }
 
 export function ImportJourneyApp({
@@ -46,6 +56,7 @@ export function ImportJourneyApp({
   eventReviewAdapter,
   eventReviewHarness,
   pollIntervalMs = 500,
+  embeddedInShell = false,
 }: ImportJourneyAppProps) {
   const defaultAdapterRef = useRef<MockFixtureImportAdapter | null>(null);
   if (!injectedAdapter && !defaultAdapterRef.current) {
@@ -69,6 +80,9 @@ export function ImportJourneyApp({
   // Monotonic poll tick incremented after each completed "running" poll so
   // the next poll is always scheduled even when runId/status/updatedAt are unchanged.
   const [pollCycle, setPollCycle] = useState(0);
+  // Optional real-time progress snapshot returned by GET /v1/sync-runs/{id}/progress
+  const [serverProgress, setServerProgress] =
+    useState<ImportRunProgressSnapshot | null>(null);
 
   // Lifecycle, concurrency, and stale-response guards
   const isMountedRef = useRef(true);
@@ -107,6 +121,7 @@ export function ImportJourneyApp({
     async (simulateReload = false) => {
       const token = invalidateInFlightOperations();
       const requestedRepoId = selectedRepoIdRef.current;
+      setServerProgress(null);
       dispatch({ type: "BOOTSTRAP_START" });
       const result = await adapter.bootstrapSession({
         simulateReload,
@@ -147,8 +162,6 @@ export function ImportJourneyApp({
 
   const pollOnce = useCallback(
     async (runId: string, showRefreshingBanner: boolean) => {
-      // Strictly allow only one status poll in flight at a time, and never poll
-      // outside an authenticated/connected scope or with a stale runId ref.
       if (
         inFlightPollRef.current ||
         !isAuthScopeReadyRef.current ||
@@ -156,7 +169,6 @@ export function ImportJourneyApp({
       ) {
         return;
       }
-      // Cancel any pending scheduled timer before starting (e.g. manual refresh).
       clearPollTimer();
       inFlightPollRef.current = true;
 
@@ -165,14 +177,20 @@ export function ImportJourneyApp({
       if (showRefreshingBanner) {
         dispatch({
           type: "REFRESH_STATUS_START",
-          label: `서버에서 작업(${runId}) 최신 상태를 확인하고 있습니다.`,
+          label: "서버에서 최신 진행 상태를 확인하고 있습니다.",
         });
       }
 
       try {
-        const result = await adapter.pollImportRun(runId);
+        const progressPromise =
+          adapter.getImportRunProgress
+            ? adapter.getImportRunProgress(runId).catch(() => null)
+            : Promise.resolve(null);
+        const [result, progressSnapshot] = await Promise.all([
+          adapter.pollImportRun(runId),
+          progressPromise,
+        ]);
 
-        // Discard late/stale responses after unmount, run switch, repo switch, reset, or auth/connection change.
         if (
           !isMountedRef.current ||
           token !== operationTokenRef.current ||
@@ -187,7 +205,6 @@ export function ImportJourneyApp({
           const updatedRun = result.data.run;
           const updatedGitHubStatus = result.data.githubConnection?.status;
 
-          // Double-check runId and repository consistency against current selection.
           if (
             activeRunIdRef.current !== updatedRun.runId ||
             (selectedRepoIdRef.current !== null &&
@@ -204,6 +221,7 @@ export function ImportJourneyApp({
           }
 
           selectedRepoIdRef.current = updatedRun.repositoryId;
+          setServerProgress(progressSnapshot);
           dispatch({
             type: "RUN_UPDATED_FROM_SERVER",
             run: updatedRun,
@@ -211,8 +229,6 @@ export function ImportJourneyApp({
             pendingRetry: result.data.pendingRetry,
           });
 
-          // Schedule next poll even if runId/status/updatedAt did not change,
-          // unless the run reached a non-running state or GitHub permission was revoked.
           if (
             updatedRun.status === "running" &&
             updatedGitHubStatus !== "permission_revoked" &&
@@ -229,11 +245,11 @@ export function ImportJourneyApp({
             isAuthScopeReadyRef.current = false;
             activeRunIdRef.current = null;
             selectedRepoIdRef.current = null;
+            setServerProgress(null);
           } else if (result.clearActiveRun) {
             activeRunIdRef.current = null;
+            setServerProgress(null);
           }
-          // Never auto-convert a poll error into a new import request; stop polling
-          // and surface the unconfirmed fault for explicit user recovery.
           dispatch({
             type: "UNCONFIRMED_FAULT",
             fault: result.fault,
@@ -251,8 +267,6 @@ export function ImportJourneyApp({
   );
 
   // Schedule the next single-flight status poll while actively running.
-  // Stops immediately on terminal state, session expiration, Workspace revocation,
-  // permission revocation, unconfirmed fault, or screen unmount.
   useEffect(() => {
     clearPollTimer();
 
@@ -304,6 +318,7 @@ export function ImportJourneyApp({
       invalidateInFlightOperations();
       selectedRepoIdRef.current = repoId;
       adapter.selectRepository?.(repoId);
+      setServerProgress(null);
       if (state.activeRun && state.activeRun.repositoryId !== repoId) {
         activeRunIdRef.current = null;
       }
@@ -339,8 +354,8 @@ export function ImportJourneyApp({
     dispatch({
       type: "REFRESH_STATUS_START",
       label: knownRunId
-        ? `서버에서 실행(${knownRunId})의 최신 상태를 상세 조회하고 있습니다.`
-        : "선택한 저장소의 최근 실행 상태를 서버에서 복구 조회하고 있습니다.",
+        ? "서버에서 최신 진행 상태를 확인하고 있습니다."
+        : "선택한 저장소의 최근 진행 상태를 확인하고 있습니다.",
     });
 
     const result = await adapter.recoverRepositoryRun({
@@ -348,7 +363,6 @@ export function ImportJourneyApp({
       knownRunId,
     });
 
-    // Discard late lookup responses after unmount, repo switch, or session change.
     if (
       !isMountedRef.current ||
       token !== operationTokenRef.current ||
@@ -362,6 +376,8 @@ export function ImportJourneyApp({
       activeRunIdRef.current = result.data.run?.runId ?? null;
       if (result.data.run) {
         selectedRepoIdRef.current = result.data.run.repositoryId;
+      } else {
+        setServerProgress(null);
       }
       dispatch({
         type: "RECOVERY_LOOKUP_SYNCED",
@@ -379,8 +395,10 @@ export function ImportJourneyApp({
         isAuthScopeReadyRef.current = false;
         activeRunIdRef.current = null;
         selectedRepoIdRef.current = null;
+        setServerProgress(null);
       } else if (result.clearActiveRun) {
         activeRunIdRef.current = null;
+        setServerProgress(null);
       }
       dispatch({
         type: "UNCONFIRMED_FAULT",
@@ -406,9 +424,10 @@ export function ImportJourneyApp({
     const token = invalidateInFlightOperations();
     isAuthScopeReadyRef.current = false;
     activeRunIdRef.current = null;
+    setServerProgress(null);
     dispatch({
       type: "MUTATION_START",
-      label: "모의 서비스 로그인 응답을 기다리고 있습니다...",
+      label: "서비스 로그인을 확인하고 있습니다...",
     });
     const result = await adapter.signInService();
     if (!isMountedRef.current || token !== operationTokenRef.current) {
@@ -459,9 +478,10 @@ export function ImportJourneyApp({
     isAuthScopeReadyRef.current = false;
     activeRunIdRef.current = null;
     selectedRepoIdRef.current = null;
+    setServerProgress(null);
     dispatch({
       type: "MUTATION_START",
-      label: "모의 서비스 로그아웃 상태를 반영하는 중입니다...",
+      label: "로그아웃을 처리하고 있습니다...",
     });
     const result = await adapter.signOutService();
     if (!isMountedRef.current || token !== operationTokenRef.current) {
@@ -490,9 +510,10 @@ export function ImportJourneyApp({
     isAuthScopeReadyRef.current = false;
     activeRunIdRef.current = null;
     selectedRepoIdRef.current = null;
+    setServerProgress(null);
     dispatch({
       type: "MUTATION_START",
-      label: "모의 서비스 세션 만료 상태를 반영하는 중입니다...",
+      label: "세션 만료 상태를 반영하고 있습니다...",
     });
     const result = await harness.simulateSessionExpired();
     if (!isMountedRef.current || token !== operationTokenRef.current) {
@@ -516,9 +537,10 @@ export function ImportJourneyApp({
     const token = invalidateInFlightOperations();
     isAuthScopeReadyRef.current = false;
     activeRunIdRef.current = null;
+    setServerProgress(null);
     dispatch({
       type: "MUTATION_START",
-      label: "GitHub 수집 연결 응답을 기다리고 있습니다...",
+      label: "GitHub 계정을 연결하고 있습니다...",
     });
     const result = await adapter.connectGitHub();
     if (!isMountedRef.current || token !== operationTokenRef.current) {
@@ -569,9 +591,10 @@ export function ImportJourneyApp({
     isAuthScopeReadyRef.current = false;
     activeRunIdRef.current = null;
     selectedRepoIdRef.current = null;
+    setServerProgress(null);
     dispatch({
       type: "MUTATION_START",
-      label: "GitHub 수집 연결 해제 상태를 반영하는 중입니다...",
+      label: "GitHub 연결을 해제하고 있습니다...",
     });
     const result = await adapter.disconnectGitHub();
     if (!isMountedRef.current || token !== operationTokenRef.current) {
@@ -597,9 +620,10 @@ export function ImportJourneyApp({
     isAuthScopeReadyRef.current = false;
     activeRunIdRef.current = null;
     selectedRepoIdRef.current = null;
+    setServerProgress(null);
     dispatch({
       type: "MUTATION_START",
-      label: "GitHub 수집 권한 상실 상태를 반영하는 중입니다...",
+      label: "GitHub 권한 해제 상태를 반영하고 있습니다...",
     });
     const result = await harness.simulateGitHubPermissionRevoked();
     if (!isMountedRef.current || token !== operationTokenRef.current) {
@@ -630,16 +654,13 @@ export function ImportJourneyApp({
         type: "DUPLICATE_ATTEMPT_BLOCKED",
         message:
           state.activeRun?.status === "running"
-            ? `이미 작업(${state.activeRun.runId})이 실행 중입니다. 중복 실행을 방지했으며 추가 요청을 보내지 않았습니다.`
-            : "이미 최초 가져오기 요청을 전송 중입니다. 서버 응답을 기다려 주세요. 중복 요청을 방지했습니다.",
+            ? "이미 프로젝트 불러오기가 실행 중입니다. 중복 실행을 방지했으며 추가 요청을 보내지 않았습니다."
+            : "이미 프로젝트 불러오기 요청을 전송 중입니다. 서버 응답을 기다려 주세요. 중복 요청을 방지했습니다.",
       });
       return;
     }
 
-    // Guard 2: Block a new initial import request for the same repository
-    // when a succeeded run is already confirmed for the currently selected repo
-    // (including when `activeRun` is null after switching A -> B -> A).
-    // UI-level UX guard only; backend remains authoritative for duplicate/auth checks.
+    // Guard 2: Block duplicate import for an already succeeded repository
     if (isSelectedRepositoryImportSucceeded(state)) {
       const matchingSucceededRun =
         state.activeRun &&
@@ -655,12 +676,9 @@ export function ImportJourneyApp({
         selectedRepo?.fullName ??
         state.selectedRepoId ??
         "선택한 저장소";
-      const runSuffix = matchingSucceededRun
-        ? `(${matchingSucceededRun.runId})`
-        : "";
       dispatch({
         type: "DUPLICATE_ATTEMPT_BLOCKED",
-        message: `선택한 저장소(${repoLabel})의 최초 가져오기가 이미 성공${runSuffix}으로 확인되었습니다. 같은 저장소에 새 최초 가져오기를 다시 요청하지 않았습니다.`,
+        message: `선택한 저장소(${repoLabel})의 활동 내역 불러오기가 이미 성공으로 확인되었습니다. 같은 저장소에 중복 요청을 보내지 않았습니다.`,
       });
       return;
     }
@@ -675,11 +693,12 @@ export function ImportJourneyApp({
 
     const token = invalidateInFlightOperations();
     inFlightSubmitTokenRef.current = token;
+    setServerProgress(null);
 
     dispatch({
       type: "SUBMIT_IMPORT_START",
       label:
-        "최초 가져오기 요청을 서버로 전송 중입니다. 서버 응답을 받기 전에는 시작이 확정되지 않습니다.",
+        "GitHub 프로젝트 불러오기 요청을 전송하고 있습니다. 서버 응답을 받기 전에는 시작이 확정되지 않습니다.",
     });
 
     try {
@@ -729,11 +748,6 @@ export function ImportJourneyApp({
     }
   };
 
-  /**
-   * Starts a brand-new retry against the latest observed retryable run state
-   * (fresh UUID Idempotency-Key + JSON {"expected_run_version": activeRun.runVersion}).
-   * Distinct from `handleResendPendingRetry`.
-   */
   const handleRetryImport = async () => {
     if (
       inFlightSubmitTokenRef.current !== null ||
@@ -752,9 +766,11 @@ export function ImportJourneyApp({
     inFlightSubmitTokenRef.current = token;
     const targetRunId = state.activeRun.runId;
     const expectedRunVersion = state.activeRun.runVersion;
+    setServerProgress(null);
     dispatch({
       type: "RETRY_IMPORT_START",
-      label: `작업(${targetRunId})의 최신 상태(v${expectedRunVersion ?? "?"})로 새 재시도 요청을 전송 중입니다. 서버 수락 응답 전에는 확정되지 않습니다.`,
+      label:
+        "중단된 지점에서 다시 시도 요청을 전송하고 있습니다. 서버 응답을 받기 전에는 시작이 확정되지 않습니다.",
     });
 
     try {
@@ -803,11 +819,6 @@ export function ImportJourneyApp({
     }
   };
 
-  /**
-   * Explicitly resends the exact previously unconfirmed retry request
-   * (same runId, same Idempotency-Key, same original expected_run_version body —
-   * never overwritten by intermediate GET status refreshes).
-   */
   const handleResendPendingRetry = async () => {
     if (
       inFlightSubmitTokenRef.current !== null ||
@@ -821,9 +832,10 @@ export function ImportJourneyApp({
     const pending = state.pendingRetry;
     const token = invalidateInFlightOperations();
     inFlightSubmitTokenRef.current = token;
+    setServerProgress(null);
     dispatch({
       type: "RETRY_IMPORT_START",
-      label: `작업(${pending.runId})의 이전 미확정 재시도(expected_run_version=${pending.expectedRunVersion})를 동일한 키와 본문으로 다시 전송 중입니다.`,
+      label: `이전 미확정 재시도 요청(v${pending.expectedRunVersion})을 원래 요청 키 그대로 다시 전송하고 있습니다.`,
     });
 
     try {
@@ -880,6 +892,7 @@ export function ImportJourneyApp({
       return;
     }
     const token = invalidateInFlightOperations();
+    setServerProgress(null);
     dispatch({
       type: "MUTATION_START",
       label: "이전 진행 결과를 초기화하고 있습니다...",
@@ -915,48 +928,90 @@ export function ImportJourneyApp({
     }
   }, [eventInboxEligible, activeWorkspaceTab]);
 
+  const isAuthenticated = state.serviceAuth.status === "authenticated";
+  const isGitHubConnected = state.githubConnection.status === "connected";
+  const repoSucceeded = isSelectedRepositoryImportSucceeded(state);
+
+  const wizardSteps: WizardStepItem[] = [
+    {
+      id: "service-login",
+      label: "1. 서비스 로그인",
+      status:
+        state.serviceAuth.status === "session_expired"
+          ? "error"
+          : isAuthenticated
+            ? "completed"
+            : "current",
+      hint: isAuthenticated ? "완료" : "계정 확인 필요",
+    },
+    {
+      id: "github-connect",
+      label: "2. GitHub 연결",
+      status:
+        state.githubConnection.status === "permission_revoked"
+          ? "error"
+          : isAuthenticated && isGitHubConnected
+            ? "completed"
+            : isAuthenticated
+              ? "current"
+              : "upcoming",
+      hint:
+        isAuthenticated && isGitHubConnected
+          ? "읽기 전용 연결됨"
+          : "공개 저장소 접근",
+    },
+    {
+      id: "repo-select",
+      label: "3. 저장소 선택",
+      status: repoSucceeded
+        ? "completed"
+        : isAuthenticated && isGitHubConnected && !state.workspaceAccessRevoked
+          ? "current"
+          : "upcoming",
+      hint: repoSucceeded ? "불러오기 완료" : "최근 12개월 분석",
+    },
+  ];
+
   return (
     <div className="page-shell">
       <a href="#main-content" className="skip-link">
         본문으로 건너뛰기
       </a>
 
-      <header className="page-header">
-        <div
-          className={`page-header__inner ${
-            activeWorkspaceTab === "event_inbox"
-              ? "page-header__inner--wide"
-              : ""
-          }`}
-        >
-          <div className="page-header__nav-row">
-            <div className="brand-row">
-              <span className="brand-mark" aria-hidden="true">
-                CM
-              </span>
-              <div>
-                <p className="brand-kicker">Career Memory · Spike Prototype</p>
-                <h1 className="page-title">
-                  GitHub 연결 및 일회성 최초 가져오기
-                </h1>
+      {!embeddedInShell && (
+        <header className="page-header">
+          <div
+            className={`page-header__inner ${
+              activeWorkspaceTab === "event_inbox"
+                ? "page-header__inner--wide"
+                : ""
+            }`}
+          >
+            <div className="page-header__nav-row">
+              <div className="brand-row">
+                <span className="brand-mark" aria-hidden="true">
+                  CM
+                </span>
+                <div>
+                  <p className="brand-kicker">Career Memory</p>
+                  <h1 className="page-title">GitHub 프로젝트 불러오기</h1>
+                </div>
+              </div>
+              <div className="action-row">
+                <Button asChild variant="outline" size="sm">
+                  <a href="/search" data-testid="open-memory-ops-link">
+                    검색 및 관리
+                  </a>
+                </Button>
               </div>
             </div>
-            <div className="action-row">
-              <a
-                href="/search"
-                className="btn btn--secondary btn--sm"
-                data-testid="open-memory-ops-link"
-              >
-                메모리 검색 · 삭제 · 한도 관리 (/search)
-              </a>
-            </div>
+            <p className="page-lead">
+              계정과 GitHub을 연결한 뒤 공개 저장소 1곳을 선택해 최근 12개월
+              활동을 정리합니다.
+            </p>
           </div>
-          <p className="page-lead">
-            서비스 로그인과 별도의 GitHub 수집 연결을 확인한 뒤, 공개 저장소
-            한 곳의 초기 스냅샷을 요청하고 준비 단계를 추적합니다.
-          </p>
-        </div>
-      </header>
+        </header>
+      )}
 
       <main
         id="main-content"
@@ -965,41 +1020,48 @@ export function ImportJourneyApp({
         }`}
         tabIndex={-1}
       >
+        {embeddedInShell && activeWorkspaceTab !== "event_inbox" && (
+          <div className="section-header">
+            <h1 className="page-title">GitHub 프로젝트 불러오기</h1>
+            <p className="section-subtitle">
+              공개 저장소 1곳을 선택하면 최근 12개월 활동을 분석해 경력 이벤트로
+              정리합니다.
+            </p>
+          </div>
+        )}
+
         {eventInboxEligible && (
           <nav
             aria-label="작업 공간 단계 전환"
             className="workspace-tab-bar"
             data-testid="workspace-tab-bar"
           >
-            <button
-              type="button"
-              className={`btn btn--sm ${
-                activeWorkspaceTab === "import" ? "btn--primary" : "btn--secondary"
-              }`}
+            <Button
+              variant={activeWorkspaceTab === "import" ? "primary" : "outline"}
+              size="sm"
               data-testid="tab-import-journey"
               onClick={() => setActiveWorkspaceTab("import")}
             >
-              1. 가져오기 상태 확인
-            </button>
-            <button
-              type="button"
-              className={`btn btn--sm ${
-                activeWorkspaceTab === "event_inbox"
-                  ? "btn--primary"
-                  : "btn--secondary"
-              }`}
+              1. 프로젝트 불러오기
+            </Button>
+            <Button
+              variant={
+                activeWorkspaceTab === "event_inbox" ? "primary" : "outline"
+              }
+              size="sm"
               data-testid="tab-event-inbox"
               onClick={() => setActiveWorkspaceTab("event_inbox")}
             >
-              2. Event 후보 검토하기 (Event Inbox)
-            </button>
-            <a
-              href="/event-review"
-              className="btn btn--ghost btn--sm"
-              data-testid="direct-event-review-route-link"
-            >
-              독립 Event Inbox 페이지 열기 (/event-review)
-            </a>
+              2. 경력 이벤트 검토
+            </Button>
+            <Button asChild variant="ghost" size="sm">
+              <a
+                href="/event-review"
+                data-testid="direct-event-review-route-link"
+              >
+                전체 화면에서 이벤트 검토
+              </a>
+            </Button>
           </nav>
         )}
 
@@ -1014,25 +1076,10 @@ export function ImportJourneyApp({
           />
         ) : (
           <>
-            {harness && (
-              <PrototypeScenarioBar
-                scenarioId={state.scenarioId}
-                disabled={
-                  state.phase === "bootstrapping" ||
-                  state.phase === "submitting_import" ||
-                  state.phase === "retrying_import"
-                }
-                onScenarioChange={handleScenarioChange}
-                onSimulateReloadRecovery={() => void runBootstrap(true)}
-                onSimulatePollNetworkError={() => {
-                  harness.simulateNextPollNetworkFailure();
-                  if (state.activeRun?.status === "running") {
-                    void pollOnce(state.activeRun.runId, true);
-                  }
-                }}
-                onResetPrototype={() => void handleResetActiveRun()}
-              />
-            )}
+            <WizardStepper
+              steps={wizardSteps}
+              testId="onboarding-wizard-stepper"
+            />
 
             <ConnectionStatusPanel
               serviceAuth={state.serviceAuth}
@@ -1040,10 +1087,8 @@ export function ImportJourneyApp({
               isBusy={isBusyConnection}
               onSignInService={() => void handleSignInService()}
               onSignOutService={() => void handleSignOutService()}
-              onSimulateSessionExpired={() => void handleSimulateSessionExpired()}
               onConnectGitHub={() => void handleConnectGitHub()}
               onDisconnectGitHub={() => void handleDisconnectGitHub()}
-              onSimulateGitHubRevoked={() => void handleSimulateGitHubRevoked()}
             />
 
             <RepositorySelector
@@ -1057,7 +1102,7 @@ export function ImportJourneyApp({
                 state.phase === "retrying_import"
               }
               isRunActive={state.activeRun?.status === "running"}
-              isSelectedRepoSucceeded={isSelectedRepositoryImportSucceeded(state)}
+              isSelectedRepoSucceeded={repoSucceeded}
               canSubmit={canSubmitInitialImport(state)}
               duplicateGuardNotice={state.duplicateGuardNotice}
               onSelectRepo={handleSelectRepo}
@@ -1066,6 +1111,7 @@ export function ImportJourneyApp({
 
             <ImportStatusPanel
               state={state}
+              serverProgress={serverProgress}
               canOpenEventInbox={eventInboxEligible}
               onEnterEventInbox={() => setActiveWorkspaceTab("event_inbox")}
               onManualRefresh={() => {
@@ -1081,13 +1127,33 @@ export function ImportJourneyApp({
               onReAuthenticateService={() => void handleSignInService()}
             />
 
-            <footer className="scope-footer">
-              <p>
-                <strong>범위 경계 안내:</strong> 이 화면은 승인된 API 계약 연결 전
-                로컬 UI Fixture 기반 프로토타입입니다. 삭제, Claim 생성, LLM 연동
-                및 실제 외부 GitHub API/토큰 처리는 포함하지 않습니다.
-              </p>
-            </footer>
+            {harness && (
+              <PrototypeScenarioBar
+                scenarioId={state.scenarioId}
+                disabled={
+                  state.phase === "bootstrapping" ||
+                  state.phase === "submitting_import" ||
+                  state.phase === "retrying_import"
+                }
+                isAuthenticated={isAuthenticated}
+                isGitHubConnected={isGitHubConnected}
+                onScenarioChange={handleScenarioChange}
+                onSimulateReloadRecovery={() => void runBootstrap(true)}
+                onSimulatePollNetworkError={() => {
+                  harness.simulateNextPollNetworkFailure();
+                  if (state.activeRun?.status === "running") {
+                    void pollOnce(state.activeRun.runId, true);
+                  }
+                }}
+                onSimulateSessionExpired={() =>
+                  void handleSimulateSessionExpired()
+                }
+                onSimulateGitHubRevoked={() =>
+                  void handleSimulateGitHubRevoked()
+                }
+                onResetPrototype={() => void handleResetActiveRun()}
+              />
+            )}
           </>
         )}
       </main>

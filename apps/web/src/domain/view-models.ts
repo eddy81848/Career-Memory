@@ -121,6 +121,47 @@ export interface StreamProgressViewModel {
   unresolvedFailures?: number;
 }
 
+export type ImportProgressStageKey =
+  | "repository_check"
+  | "commits_collection"
+  | "pull_requests_analysis"
+  | "event_normalization"
+  | "search_indexing";
+
+export type ImportProgressStageStatus =
+  | "pending"
+  | "active"
+  | "completed"
+  | "failed"
+  | "blocked";
+
+export interface ImportProgressStageViewModel {
+  key: ImportProgressStageKey;
+  label: string;
+  status: ImportProgressStageStatus;
+  percent: number;
+  statusLabel: string;
+  detail: string;
+}
+
+/**
+ * Optional real-time granular progress snapshot returned by
+ * `GET /v1/sync-runs/{id}/progress` (or `/bff/v1/sync-runs/{id}/progress`).
+ */
+export interface ImportRunProgressSnapshot {
+  overallPercent: number;
+  currentStage?: ImportProgressStageKey | string;
+  elapsedSeconds?: number;
+  startedAt?: string | null;
+  stages?: Array<{
+    key: string;
+    label?: string;
+    status?: ImportProgressStageStatus;
+    percent: number;
+    detail?: string;
+  }>;
+}
+
 export interface ReadinessViewModel {
   /**
    * Explicit separation: `importReady` reflects only whether the historical
@@ -205,6 +246,8 @@ export interface ImportRunViewModel {
   processedRange?: string | null;
   remainingRange?: string | null;
   streams?: StreamProgressViewModel[];
+  /** Optional real-time granular progress snapshot from `/v1/sync-runs/{id}/progress`. */
+  progress?: ImportRunProgressSnapshot | null;
   readiness: ReadinessViewModel;
   retryPolicy: RetryPolicyViewModel;
   summary: SnapshotSummaryViewModel | null;

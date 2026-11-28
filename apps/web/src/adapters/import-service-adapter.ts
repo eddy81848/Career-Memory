@@ -1,6 +1,7 @@
 import type { BootstrapPayload } from "@/domain/state-machine";
 import type {
   GitHubConnectionViewModel,
+  ImportRunProgressSnapshot,
   ImportRunViewModel,
   PendingUnconfirmedRetryViewModel,
   PrototypeScenarioId,
@@ -94,6 +95,15 @@ export interface ImportServiceAdapter {
   ): Promise<AdapterResult<RunSyncPayload>>;
 
   pollImportRun(runId: string): Promise<AdapterResult<RunSyncPayload>>;
+
+  /**
+   * Optional real-time granular progress lookup (`GET /v1/sync-runs/{id}/progress`
+   * or `/bff/v1/sync-runs/{id}/progress`). Returns `null` silently on 404 or
+   * unavailability so the UI falls back to deterministic stage progress.
+   */
+  getImportRunProgress?(
+    runId: string
+  ): Promise<ImportRunProgressSnapshot | null>;
 
   recoverRepositoryRun?(
     input: RecoverRepositoryRunInput

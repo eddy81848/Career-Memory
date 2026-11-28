@@ -21,6 +21,7 @@ import type { WorkspaceSourceResourceSummary } from "@/domain/memory-ops-models"
 import type { BootstrapPayload } from "@/domain/state-machine";
 import type {
   GitHubConnectionViewModel,
+  ImportRunProgressSnapshot,
   ImportRunViewModel,
   PublicRepositoryOption,
   ServiceAuthViewModel,
@@ -265,7 +266,7 @@ export class LiveImportServiceAdapter implements ImportServiceAdapter {
       return {
         status: "signed_out",
         account: null,
-        sessionNote: "로컬 PG18 세션이 로그아웃되었습니다.",
+        sessionNote: "서비스에서 로그아웃되었습니다.",
         lastCheckedAt: now,
       };
     }
@@ -276,7 +277,7 @@ export class LiveImportServiceAdapter implements ImportServiceAdapter {
         displayName: this.bootstrap.user_display_name,
         email: this.bootstrap.user_email,
       },
-      sessionNote: `ES256 JWT + PG18 FORCE RLS 인증 완료 (Workspace: ${this.bootstrap.workspace_name})`,
+      sessionNote: `${this.bootstrap.workspace_name} 워크스페이스에 로그인되어 있습니다.`,
       lastCheckedAt: now,
     };
   }
@@ -288,7 +289,7 @@ export class LiveImportServiceAdapter implements ImportServiceAdapter {
         accountHandle: null,
         connectionRef: null,
         scopeSummary:
-          'GitHub OAuth App 최소 읽기 연결 (scope="read:user" 단독 · 저장소/쓰기 스코프 0개)',
+          "공개 저장소 활동만 읽기 전용으로 확인하며 코드 원문은 저장하지 않습니다.",
         revocationReason: null,
         connectedAt: null,
       };
@@ -298,9 +299,7 @@ export class LiveImportServiceAdapter implements ImportServiceAdapter {
       accountHandle: `@${this.bootstrap.github_login}`,
       connectionRef: this.bootstrap.connected_account_id,
       scopeSummary:
-        this.bootstrap.mode === "live_public_github"
-          ? 'Live Public GitHub 읽기 전용 연결 (scope="read:user" · 공개 저장소 Allowlist 전용)'
-          : 'Local Sample PG18 읽기 전용 연결 (scope="read:user" · 0 외부 네트워크 · ₩0)',
+        "선택한 공개 저장소의 최근 12개월 활동만 읽기 전용으로 불러옵니다.",
       revocationReason: null,
       connectedAt: new Date().toISOString(),
     };
@@ -533,6 +532,12 @@ export class LiveImportServiceAdapter implements ImportServiceAdapter {
         pendingRetry: res.data.pendingRetry,
       },
     };
+  }
+
+  public async getImportRunProgress(
+    runId: string
+  ): Promise<ImportRunProgressSnapshot | null> {
+    return this.syncClient.getImportProgress({ runId });
   }
 
   public async recoverRepositoryRun(

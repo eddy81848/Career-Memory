@@ -1,6 +1,13 @@
 "use client";
 
 import React from "react";
+import { RefreshCw, Trash2, X } from "lucide-react";
+import {
+  Badge,
+  Button,
+  DisclosureAccordion,
+  InfoTooltip,
+} from "@/components/ui";
 import type {
   DeletionPreviewResponse,
   MemoryOpsError,
@@ -55,40 +62,46 @@ export function SourceDeletionModal({
       aria-modal="true"
       aria-labelledby="source-deletion-modal-title"
       data-testid="source-deletion-modal"
+      data-resource-version={preview?.resource_version ?? ""}
+      data-impact-scope-version={preview?.impact_scope_version ?? ""}
     >
       <div className="modal-card">
         <div className="modal-card__header">
           <div>
-            <span className="step-kicker">
-              OD-003 · 저장소 데이터 영구 삭제 미리보기 및 확인
-            </span>
-            <h2 id="source-deletion-modal-title" className="section-title">
-              저장소 데이터 삭제 관리 (Source Deletion) —{" "}
-              {repository.repository_full_name}
-            </h2>
-            <p className="section-subtitle mono">
-              source_resource_id={repository.source_resource_id}
+            <div className="onboarding-row__title-line">
+              <h2 id="source-deletion-modal-title" className="section-title">
+                저장소 데이터 삭제 — {repository.repository_full_name}
+              </h2>
+              <InfoTooltip
+                label="저장소 데이터 삭제 안전 안내"
+                testId="deletion-modal-info-tooltip"
+                content="삭제를 확정하기 전에 영향을 받는 모든 항목 수를 미리 확인합니다. 미리보기 이후 데이터가 변경되면 실수로 더 많은 항목이 지워지지 않도록 자동으로 삭제를 중단하고 재조회를 안내합니다."
+              />
+            </div>
+            <p className="section-subtitle">
+              삭제를 확정하면 아래 항목이 영구적으로 제거되며 복구할 수 없습니다.
             </p>
           </div>
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
+          <Button
+            variant="ghost"
+            size="sm"
             data-testid="close-deletion-modal-button"
             disabled={isConfirming}
             onClick={onClose}
           >
+            <X className="ui-icon-xs" aria-hidden="true" />
             닫기
-          </button>
+          </Button>
         </div>
 
         {/* Loading state */}
         {isLoadingPreview && !preview && (
           <p className="field-help" data-testid="deletion-preview-loading">
-            삭제 영향 범위(10개 항목) 및 버전 바인딩 토큰을 조회하고 있습니다...
+            삭제 영향 범위를 확인하고 있습니다...
           </p>
         )}
 
-        {/* 409 DELETION_PREVIEW_EXPIRED / DELETION_PREVIEW_SCOPE_CHANGED Recovery Banner */}
+        {/* 409 Stale / Expired Preview Recovery Banner */}
         {isStaleOrExpiredPreview && confirmError && (
           <div
             className="status-banner status-banner--warning"
@@ -97,28 +110,38 @@ export function SourceDeletionModal({
             data-error-code={confirmError.code}
           >
             <div className="status-banner__top">
-              <span className="badge badge--warning mono">
-                409 {confirmError.code}
-              </span>
+              <Badge tone="warning">
+                {confirmError.kind === "deletion_preview_expired"
+                  ? "미리보기 유효 시간 만료"
+                  : "영향 범위 변경 감지"}
+              </Badge>
             </div>
             <p className="status-banner__headline">
               {confirmError.kind === "deletion_preview_expired"
-                ? "삭제 미리보기 토큰이 만료되어 영구 삭제가 차단되었습니다"
-                : "미리보기 이후 저장소 또는 영향 범위가 변경되어 영구 삭제가 차단되었습니다"}
+                ? "삭제 미리보기 유효 시간이 지나 삭제를 중단했습니다."
+                : "미리보기 이후 저장소 기록이 변경되어 삭제를 중단했습니다."}
             </p>
-            <p className="status-banner__detail">{confirmError.message}</p>
+            <p className="status-banner__detail">
+              안전한 삭제를 위해 최신 영향 범위를 다시 확인한 뒤 진행해 주세요.
+            </p>
             <div className="action-row">
-              <button
-                type="button"
-                className="btn btn--primary btn--sm"
+              <Button
+                variant="primary"
+                size="sm"
                 data-testid="refresh-deletion-preview-button"
                 disabled={isLoadingPreview}
                 onClick={onRefreshPreview}
               >
+                <RefreshCw
+                  className={
+                    isLoadingPreview ? "ui-icon-xs ui-spin" : "ui-icon-xs"
+                  }
+                  aria-hidden="true"
+                />
                 {isLoadingPreview
                   ? "영향 범위 다시 조회 중..."
-                  : "영향 범위 다시 조회 (Refresh Preview)"}
-              </button>
+                  : "영향 범위 다시 조회"}
+              </Button>
             </div>
           </div>
         )}
@@ -132,9 +155,7 @@ export function SourceDeletionModal({
             data-error-code={confirmError.code}
           >
             <div className="status-banner__top">
-              <span className="badge badge--danger mono">
-                {confirmError.code}
-              </span>
+              <Badge tone="danger">삭제 요청 오류</Badge>
             </div>
             <p className="status-banner__headline">{confirmError.message}</p>
           </div>
@@ -142,47 +163,24 @@ export function SourceDeletionModal({
 
         {preview && (
           <>
-            {/* Version metadata */}
-            <dl
-              className="plan-meta-grid"
-              data-testid="deletion-preview-version-meta"
-            >
-              <div>
-                <dt>resource_version</dt>
-                <dd className="mono" data-testid="preview-resource-version">
-                  {preview.resource_version}
-                </dd>
-              </div>
-              <div>
-                <dt>impact_scope_version</dt>
-                <dd className="mono" data-testid="preview-impact-scope-version">
-                  {preview.impact_scope_version}
-                </dd>
-              </div>
-              <div>
-                <dt>미리보기 만료 시각 (expires_at)</dt>
-                <dd className="mono">{preview.expires_at}</dd>
-              </div>
-            </dl>
-
-            {/* All 10 Impact Counts (highlighting user-edited/approved Claims & server Exports) */}
+            {/* All 10 Impact Counts */}
             <section
               className="subcard"
-              aria-label="영구 삭제 영향 범위 10개 항목"
+              aria-label="영구 삭제 대상 항목"
               data-testid="deletion-impact-counts-section"
             >
               <div className="subcard__header">
                 <h3 className="subcard__title">
-                  영구 삭제 대상 항목 (총 {totalAffected}건 · 10개 카테고리)
+                  영구 삭제 대상 항목 (총 {totalAffected}건 · 10개 분류)
                 </h3>
-                <span className="badge badge--danger">복구 불가 영구 파기</span>
+                <Badge tone="danger">복구 불가 영구 파기</Badge>
               </div>
               <p className="subcard__body">
-                사용자가 직접 <strong>편집한 Claim(claims_edited)</strong>,{" "}
-                <strong>최종 승인한 Claim(claims_approved)</strong>,{" "}
-                <strong>과거 버전 이력</strong> 및{" "}
-                <strong>서버 저장 Export(server_exports)</strong>까지 모두
-                영구 파기됩니다.
+                직접 <strong>수정한 성과 문장</strong>,{" "}
+                <strong>승인한 성과 문장</strong>,{" "}
+                <strong>이전 버전 이력</strong> 및{" "}
+                <strong>서버에 저장된 내보내기 파일</strong>까지 모두 영구
+                삭제됩니다.
               </p>
 
               <div className="deletion-impact-grid">
@@ -198,7 +196,7 @@ export function SourceDeletionModal({
                       <span className="deletion-impact-cell__label">
                         {row.label}
                       </span>
-                      <strong className="deletion-impact-cell__value mono">
+                      <strong className="deletion-impact-cell__value">
                         {row.count}건
                       </strong>
                     </div>
@@ -212,27 +210,25 @@ export function SourceDeletionModal({
             <div
               className="detail-box detail-box--warning"
               data-testid="deletion-non-recoverable-notice"
+              data-already-downloaded-exports={String(
+                preview.non_recoverable_scopes.already_downloaded_exports
+              )}
+              data-provider-hosted-originals={String(
+                preview.non_recoverable_scopes.provider_hosted_originals
+              )}
             >
               <h3 className="detail-box__title">
-                회수 불가 범위 안내 (Non-Recoverable Scopes)
+                서버 삭제로 회수할 수 없는 항목
               </h3>
               <p className="detail-box__body">
                 {preview.non_recoverable_scopes.notice}
               </p>
-              <ul className="bullet-list mono">
+              <ul className="bullet-list">
                 <li>
-                  already_downloaded_exports=
-                  {String(
-                    preview.non_recoverable_scopes.already_downloaded_exports
-                  )}{" "}
-                  (이미 다운로드한 로컬 파일 회수 불가)
+                  이미 사용자 기기로 다운로드한 내보내기 파일은 회수되지 않습니다.
                 </li>
                 <li>
-                  provider_hosted_originals=
-                  {String(
-                    preview.non_recoverable_scopes.provider_hosted_originals
-                  )}{" "}
-                  (GitHub 원본 저장소·PR·커밋은 삭제되지 않음)
+                  GitHub에 보관된 원본 저장소, PR, 커밋은 영향을 받지 않습니다.
                 </li>
               </ul>
             </div>
@@ -242,13 +238,11 @@ export function SourceDeletionModal({
               className="detail-box detail-box--neutral"
               data-testid="deletion-preservation-notice"
             >
-              <h3 className="detail-box__title">
-                유지되는 독립 자산 안내 (Preservation Scope)
-              </h3>
+              <h3 className="detail-box__title">삭제 후에도 유지되는 항목</h3>
               <p className="detail-box__body">
-                워크스페이스에 연결된 <strong>다른 독립 저장소</strong>의 데이터와
-                공유 <strong>GitHub 계정 연결(source_account)</strong>은 영향
-                받지 않고 그대로 유지됩니다.
+                워크스페이스에 연결된 <strong>다른 독립 저장소</strong>의
+                데이터와 공유 <strong>GitHub 계정 연결</strong>은 영향을 받지
+                않고 그대로 유지됩니다.
               </p>
             </div>
 
@@ -266,29 +260,76 @@ export function SourceDeletionModal({
               />
               <span>
                 <strong>
-                  위 영향 범위 및 다운로드 파일 회수 불가를 확인했으며 영구
-                  삭제에 동의합니다
+                  위 삭제 대상 항목과 이미 다운로드한 파일은 회수할 수 없음을
+                  확인했으며 영구 삭제에 동의합니다.
                 </strong>{" "}
-                (확인 시 즉시 삭제 펜스가 활성화되며{" "}
-                <code className="mono">acknowledge_irreversible_purge=true</code>
-                로 접수됩니다.)
+                확정 즉시 해당 저장소의 검색과 내보내기 접근이 차단됩니다.
               </span>
             </label>
+
+            {/* Progressive Disclosure for Technical Preview Metadata */}
+            <DisclosureAccordion
+              title="상세 진단 정보 보기"
+              testId="deletion-modal-diagnostics-accordion"
+              triggerTestId="deletion-modal-diagnostics-trigger"
+            >
+              <dl
+                className="plan-meta-grid"
+                data-testid="deletion-preview-version-meta"
+              >
+                <div>
+                  <dt>source_resource_id</dt>
+                  <dd className="mono">{repository.source_resource_id}</dd>
+                </div>
+                <div>
+                  <dt>resource_version</dt>
+                  <dd className="mono" data-testid="preview-resource-version">
+                    {preview.resource_version}
+                  </dd>
+                </div>
+                <div>
+                  <dt>impact_scope_version</dt>
+                  <dd
+                    className="mono"
+                    data-testid="preview-impact-scope-version"
+                  >
+                    {preview.impact_scope_version}
+                  </dd>
+                </div>
+                <div>
+                  <dt>미리보기 만료 시각 (expires_at)</dt>
+                  <dd className="mono">{preview.expires_at}</dd>
+                </div>
+              </dl>
+              {confirmError && (
+                <div className="search-meta-strip mono">
+                  <span>
+                    error_code={confirmError.httpStatus ?? ""}{" "}
+                    {confirmError.code}
+                  </span>
+                  <span>detail={confirmError.message}</span>
+                </div>
+              )}
+            </DisclosureAccordion>
           </>
         )}
 
         <div className="action-row modal-card__footer">
-          <button
-            type="button"
-            className="btn btn--secondary btn--sm"
+          <Button
+            variant="outline"
+            size="sm"
             disabled={isLoadingPreview || isConfirming}
             onClick={onRefreshPreview}
           >
+            <RefreshCw
+              className={isLoadingPreview ? "ui-icon-xs ui-spin" : "ui-icon-xs"}
+              aria-hidden="true"
+            />
             영향 범위 새로고침
-          </button>
-          <button
-            type="button"
-            className="btn btn--danger btn--sm"
+          </Button>
+          <Button
+            variant="danger"
+            size="sm"
             data-testid="confirm-source-deletion-button"
             disabled={
               !preview ||
@@ -299,10 +340,11 @@ export function SourceDeletionModal({
             }
             onClick={onConfirmDeletion}
           >
+            <Trash2 className="ui-icon-xs" aria-hidden="true" />
             {isConfirming
-              ? "영구 삭제 접수 중 (202 대기)..."
-              : "저장소 데이터 영구 삭제 확정 (deletion-confirm)"}
-          </button>
+              ? "영구 삭제 접수 중..."
+              : "저장소 데이터 영구 삭제 확정"}
+          </Button>
         </div>
       </div>
     </div>

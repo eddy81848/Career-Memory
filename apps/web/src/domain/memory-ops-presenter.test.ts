@@ -86,10 +86,19 @@ describe("memory-ops-presenter (M5 OD-008, OD-003, T-503 / INF-06)", () => {
     });
   });
 
-  it("formats entity badges and direct drill-down links for WORK_EVENT, FACT, and CLAIM", () => {
-    expect(formatSearchEntityBadge("WORK_EVENT").label).toContain("WORK_EVENT");
-    expect(formatSearchEntityBadge("FACT").label).toContain("FACT");
-    expect(formatSearchEntityBadge("CLAIM").label).toContain("CLAIM");
+  it("formats entity badges in everyday Korean and direct drill-down links for WORK_EVENT, FACT, and CLAIM", () => {
+    expect(formatSearchEntityBadge("WORK_EVENT")).toMatchObject({
+      label: "경력 이벤트",
+      tone: "info",
+    });
+    expect(formatSearchEntityBadge("FACT")).toMatchObject({
+      label: "핵심 사실",
+      tone: "neutral",
+    });
+    expect(formatSearchEntityBadge("CLAIM")).toMatchObject({
+      label: "성과 문장",
+      tone: "success",
+    });
 
     expect(
       buildSearchHitDrilldownHref({
@@ -220,6 +229,7 @@ describe("memory-ops-presenter (M5 OD-008, OD-003, T-503 / INF-06)", () => {
     expect(summary.failedCount).toBe(1);
     expect(summary.pendingOrRunningCount).toBe(1);
     expect(summary.totalPurgedCount).toBe(16);
+    expect(summary.progressPercent).toBe(60);
     expect(summary.incompleteComponents).toEqual([
       "FTS_INDEX",
       "AUTHORITATIVE_DOMAIN",
@@ -228,11 +238,16 @@ describe("memory-ops-presenter (M5 OD-008, OD-003, T-503 / INF-06)", () => {
     expect(summary.isFullyDeleted).toBe(false);
 
     expect(
-      formatDeletionUserVisibleStateBadge("DELETION_PENDING", "PARTIAL").label
-    ).toContain("PARTIAL");
-    expect(formatDeletionComponentStatusBadge("FAILED").badgeClass).toBe(
-      "badge--danger"
-    );
+      formatDeletionUserVisibleStateBadge("DELETION_PENDING", "PARTIAL")
+    ).toMatchObject({
+      label: "삭제 진행 중 (일부 재시도)",
+      tone: "warning",
+    });
+    expect(formatDeletionComponentStatusBadge("FAILED")).toMatchObject({
+      label: "재시도 대기",
+      tone: "danger",
+      badgeClass: "badge--danger",
+    });
   });
 
   it("enforces T-503 / INF-06 quota permissions: 95% cutoff blocks high-cost ops while keeping OD-003 deletion and disconnect enabled", () => {
@@ -252,9 +267,19 @@ describe("memory-ops-presenter (M5 OD-008, OD-003, T-503 / INF-06)", () => {
       checked_at: "2026-11-28T05:15:00Z",
     };
 
-    expect(formatQuotaAdmissionBadge("CUTOFF_95_PERCENT").badgeClass).toBe(
-      "badge--danger"
-    );
+    expect(formatQuotaAdmissionBadge("ALLOWED")).toMatchObject({
+      label: "정상 이용 가능",
+      tone: "success",
+    });
+    expect(formatQuotaAdmissionBadge("WARNING_80_PERCENT")).toMatchObject({
+      label: "한도 임박",
+      tone: "warning",
+    });
+    expect(formatQuotaAdmissionBadge("CUTOFF_95_PERCENT")).toMatchObject({
+      label: "일시 제한됨",
+      tone: "danger",
+      badgeClass: "badge--danger",
+    });
     expect(formatUtilizationPercent(96.25)).toBe("96.3%");
 
     const permsActiveRepo = evaluateOperationPermissions({

@@ -433,3 +433,58 @@ def test_test_connection_404_triggers_live_models_discovery_and_filters_non_chat
         (BYOK_PROVIDER_ENDPOINTS[ByokProvider.GEMINI], seen_calls[0][1]),
         (BYOK_PROVIDER_MODELS_ENDPOINTS[ByokProvider.GEMINI], b""),
     ]
+
+
+def test_test_connection_thinking_model_budget_and_503_retry_and_upstream_detail() -> None:
+    seen_payloads: list[dict[str, Any]] = []
+    secret_key = "AIzaSyThinkingModelSecret99999"
+
+    def _flaky_503_transport(
+        url: str, headers: dict[str, str], body: bytes, timeout: float
+    ) -> ByokWireResponse:
+        del url, headers, timeout
+        parsed = json.loads(body.decode("utf-8"))
+        seen_payloads.append(parsed)
+        if len(seen_payloads) == 1:
+            return ByokWireResponse(
+                503,
+                b'{"error":{"message":"The model is overloaded. Please try again later."}}',
+            )
+        return ByokWireResponse(200, _openai_envelope('{"ok": true}'))
+
+    cfg = ByokLlmConfig(
+        provider=ByokProvider.GEMINI,
+        model="gemini-3.8-flash",
+        api_key=secret_key,
+        consent_acknowledged=True,
+    )
+    ok_res = ByokOpenAiCompatibleClient(wire_transport=_flaky_503_transport).test_connection(cfg)
+    assert ok_res.ok is True
+    assert len(seen_payloads) == 2
+    # Must give thinking models enough output+thinking headroom
+    assert seen_payloads[0]["max_tokens"] >= 256
+
+    # Persistent 503 gives clear Korean overload guidance without leaking key
+    always_503 = ByokOpenAiCompatibleClient(
+        wire_transport=lambda _u, _h, _b, _t: ByokWireResponse(
+            503,
+            f'{{"error":{{"message":"overloaded for {secret_key}"}}}}'.encode("utf-8"),
+        )
+    ).test_connection(cfg)
+    assert always_503.ok is False
+    assert always_503.error_code == ByokErrorCode.AI_UPSTREAM_ERROR.value
+    assert "503" in always_503.message
+    assert secret_key not in always_503.message
+
+    # Upstream 400 detail is safely redacted and included in Korean message
+    bad_400 = ByokOpenAiCompatibleClient(
+        wire_transport=lambda _u, _h, _b, _t: ByokWireResponse(
+            400,
+            f'{{"error":{{"message":"unsupported param for {secret_key}"}}}}'.encode("utf-8"),
+        )
+    ).test_connection(cfg)
+    assert bad_400.ok is False
+    assert bad_400.error_code == ByokErrorCode.AI_UPSTREAM_ERROR.value
+    assert "HTTP 400" in bad_400.message
+    assert "unsupported param" in bad_400.message
+    assert secret_key not in bad_400.message

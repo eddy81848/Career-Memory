@@ -488,7 +488,7 @@ class ByokOpenAiCompatibleClient:
             api_key=config.api_key,
         )
 
-        # Auto-retry ONCE without response_format if provider returned HTTP 400 rejecting it
+        # Auto-retry ONCE without response_format (and temperature if rejected) on HTTP 400
         if resp.status_code == 400:
             err_preview = resp.body.decode("utf-8", errors="replace").lower()
             is_model_missing = "model_not_found" in err_preview or (
@@ -496,7 +496,10 @@ class ByokOpenAiCompatibleClient:
                 and ("not found" in err_preview or "does not exist" in err_preview)
             )
             if not is_model_missing:
-                retry_bytes = json.dumps(base_payload, ensure_ascii=False).encode("utf-8")
+                retry_payload = dict(base_payload)
+                if "temperature" in err_preview:
+                    retry_payload.pop("temperature", None)
+                retry_bytes = json.dumps(retry_payload, ensure_ascii=False).encode("utf-8")
                 resp = self._send(
                     url=endpoint_url,
                     headers=headers,
@@ -504,6 +507,18 @@ class ByokOpenAiCompatibleClient:
                     timeout_seconds=effective_timeout,
                     api_key=config.api_key,
                 )
+
+        # Auto-retry ONCE on transient HTTP 503 (e.g. Gemini 3.8 Flash temporary overload)
+        if resp.status_code == 503 and (time.perf_counter() - t0) < max(1.0, effective_timeout - 2.0):
+            if self._wire_transport is None:
+                time.sleep(0.5)
+            resp = self._send(
+                url=endpoint_url,
+                headers=headers,
+                body_bytes=body_bytes,
+                timeout_seconds=max(2.0, effective_timeout - (time.perf_counter() - t0)),
+                api_key=config.api_key,
+            )
 
         latency_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
 
@@ -637,14 +652,14 @@ class ByokOpenAiCompatibleClient:
         *,
         timeout_seconds: float = DEFAULT_BYOK_TEST_TIMEOUT_SECONDS,
     ) -> AiConnectionTestResponse:
-        """Perform 1 minimal OpenAI-compatible Chat Completions probe (max_tokens=16, temp=0)."""
+        """Perform 1 minimal OpenAI-compatible Chat Completions probe (max_tokens=256 for thinking models)."""
         t0 = time.perf_counter()
         try:
             result = self.complete_json(
                 config,
                 system_prompt='You are a connectivity check endpoint. Reply strictly with JSON: {"ok": true}.',
                 user_prompt='Return JSON {"ok": true}.',
-                max_tokens=16,
+                max_tokens=256,
                 temperature=0.0,
                 timeout_seconds=timeout_seconds,
             )
@@ -658,10 +673,18 @@ class ByokOpenAiCompatibleClient:
             )
         except ByokLlmError as exc:
             elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
-            safe_msg = _ERROR_MESSAGES_KO.get(
-                exc.error_code,
-                redact_byok_secrets(exc.message, api_key=config.api_key),
-            )
+            safe_detail = redact_byok_secrets(exc.message, api_key=config.api_key).strip()
+            safe_msg = _ERROR_MESSAGES_KO.get(exc.error_code, safe_detail)
+            if exc.error_code is ByokErrorCode.AI_UPSTREAM_ERROR:
+                if exc.http_status == 503:
+                    safe_msg = (
+                        "AI 공급자 서버가 일시적으로 혼잡합니다(HTTP 503). "
+                        "잠시 후 다시 시도하거나 다른 모델(예: gemini-3.5-flash-lite)을 선택해 주세요."
+                    )
+                elif safe_detail:
+                    safe_msg = f"{safe_msg} ({safe_detail[:180]})"
+            elif exc.error_code is ByokErrorCode.AI_RESPONSE_INVALID and safe_detail:
+                safe_msg = f"{safe_msg} ({safe_detail[:140]})"
             discovered: list[str] = []
             if exc.error_code is ByokErrorCode.AI_MODEL_NOT_FOUND:
                 try:

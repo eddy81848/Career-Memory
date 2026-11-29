@@ -47,6 +47,8 @@ export interface MemoryOpsAppProps {
   initialScenario?: MemoryOpsScenarioId;
   initialRepositories?: WorkspaceSourceResourceSummary[];
   initialQuery?: string;
+  /** Optional topbar-selected repository ID to pre-scope search & management. */
+  preferredSourceResourceId?: string | null;
 }
 
 const DEFAULT_HTTP_REPOSITORIES: WorkspaceSourceResourceSummary[] = [
@@ -67,6 +69,7 @@ export function MemoryOpsApp({
   initialScenario = "default_active",
   initialRepositories,
   initialQuery = "webhook",
+  preferredSourceResourceId,
 }: MemoryOpsAppProps) {
   const defaultAdapterRef = useRef<MockMemoryOpsAdapter | null>(null);
   if (!injectedAdapter && !defaultAdapterRef.current) {
@@ -114,7 +117,28 @@ export function MemoryOpsApp({
   );
   const [selectedSourceResourceId, setSelectedSourceResourceId] = useState<
     string | null
-  >(initialScope.defaultSourceResourceId);
+  >(() => {
+    if (
+      preferredSourceResourceId &&
+      repositories.some(
+        (r) => r.source_resource_id === preferredSourceResourceId
+      )
+    ) {
+      return preferredSourceResourceId;
+    }
+    return initialScope.defaultSourceResourceId;
+  });
+
+  useEffect(() => {
+    if (
+      preferredSourceResourceId &&
+      repositories.some(
+        (r) => r.source_resource_id === preferredSourceResourceId
+      )
+    ) {
+      setSelectedSourceResourceId(preferredSourceResourceId);
+    }
+  }, [preferredSourceResourceId, repositories]);
   const [queryText, setQueryText] = useState(initialQuery);
   const [selectedEntityTypes, setSelectedEntityTypes] = useState<
     SearchEntityType[]

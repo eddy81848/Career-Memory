@@ -620,8 +620,6 @@ class EventSummaryBackfillEnricher:
                             LIMIT 1
                         ) rev ON true
                         WHERE we.workspace_id = %s::uuid
-                          AND we.status = 'CANDIDATE'
-                          AND we.version = 1
                           AND we.created_by = 'RULE'
                           AND we.anchor_mode IN ('PR', 'DIRECT_COMMIT')
                           AND so.lifecycle_state = 'ACTIVE'
@@ -639,9 +637,22 @@ class EventSummaryBackfillEnricher:
                                 AND sr.is_abandoned = false
                           )
                           AND (
-                              COALESCE(we.summary_metadata ->> 'summary_version', '') <> %s
-                              OR we.title ~ '^PR\\s+#?\\S+$'
-                              OR we.title ~ '^Direct commit [0-9a-f]{7,40} on .+$'
+                              (
+                                  we.status = 'CANDIDATE'
+                                  AND we.version = 1
+                                  AND (
+                                      COALESCE(we.summary_metadata ->> 'summary_version', '') <> %s
+                                      OR we.title ~ '^PR\\s+#?\\S+$'
+                                      OR we.title ~ '^Direct commit [0-9a-f]{7,40} on .+$'
+                                  )
+                              )
+                              OR (
+                                  we.status = 'CONFIRMED'
+                                  AND (
+                                      we.title ~ '^PR\\s+#?\\S+$'
+                                      OR we.title ~ '^Direct commit [0-9a-f]{7,40} on .+$'
+                                  )
+                              )
                           )
                         ORDER BY we.occurred_end_at DESC NULLS LAST, we.created_at DESC, we.id ASC
                         LIMIT %s
@@ -841,11 +852,17 @@ class EventSummaryBackfillEnricher:
                         ev_title = str(ev_row[4])
                         ev_meta = dict(ev_row[5] or {})
 
-                        # Absolute user protection: never mutate reviewed / user-owned events
-                        if (
-                            ev_version != 1
-                            or ev_status != WorkEventStatus.CANDIDATE.value
-                            or ev_created_by != RecordOrigin.RULE.value
+                        # Absolute user protection: never mutate user-created events, rejected/
+                        # superseded decisions, or any confirmed event with a non-placeholder title.
+                        is_eligible_candidate = (
+                            ev_status == WorkEventStatus.CANDIDATE.value and ev_version == 1
+                        )
+                        is_placeholder_confirmed = (
+                            ev_status == WorkEventStatus.CONFIRMED.value
+                            and _is_placeholder_title(ev_title)
+                        )
+                        if ev_created_by != RecordOrigin.RULE.value or not (
+                            is_eligible_candidate or is_placeholder_confirmed
                         ):
                             continue
 
@@ -886,9 +903,17 @@ class EventSummaryBackfillEnricher:
                         ) AS v(id, title, summary_metadata)
                         WHERE we.workspace_id = %s::uuid
                           AND we.id = v.id
-                          AND we.version = 1
-                          AND we.status = 'CANDIDATE'
                           AND we.created_by = 'RULE'
+                          AND (
+                              (we.status = 'CANDIDATE' AND we.version = 1)
+                              OR (
+                                  we.status = 'CONFIRMED'
+                                  AND (
+                                      we.title ~ '^PR\\s+#?\\S+$'
+                                      OR we.title ~ '^Direct commit [0-9a-f]{7,40} on .+$'
+                                  )
+                              )
+                          )
                         """,
                         (ts, upd_ids, upd_titles, upd_metas, ws_uuid),
                     )

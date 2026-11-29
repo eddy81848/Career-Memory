@@ -1207,6 +1207,46 @@ class HttpGitHubImportClient:
         )
         return validate_github_normalized_metadata(meta)
 
+    def fetch_pull_requests_metadata_batch_by_resource(
+        self,
+        *,
+        provider_resource_id: str,
+        page: int = 1,
+        per_page: int = 100,
+        token_secret_ref: str | None = None,
+        max_bytes: int | None = None,
+    ) -> dict[int, dict[str, Any]]:
+        """Fetch up to 100 PRs in 1 request by repository ID and return validated Plan C metadata map."""
+        if page < 1:
+            raise ValueError("page must be >= 1.")
+        safe_repo_id = validate_safe_path_segment(provider_resource_id, "provider_resource_id")
+        clamped_per_page = max(1, min(100, int(per_page)))
+        url = (
+            f"{self._api_base_url}/repositories/{safe_repo_id}/pulls"
+            f"?state=all&sort=updated&direction=desc&per_page={clamped_per_page}&page={page}"
+        )
+        raw_list, resp = self._transport.get_json(
+            url,
+            token_secret_ref=token_secret_ref,
+            max_bytes=max_bytes,
+        )
+        items = self._expect_list(raw_list, context="pull requests batch")
+        etag = resp.get_header("ETag")
+        out: dict[int, dict[str, Any]] = {}
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            pr_num = _optional_int(item.get("number"))
+            if pr_num is None or pr_num < 1:
+                continue
+            meta = _build_pr_metadata_dict(
+                pr_number=pr_num,
+                payload=item,
+                etag=etag,
+            )
+            out[pr_num] = validate_github_normalized_metadata(meta)
+        return out
+
     def fetch_commit_metadata_by_resource(
         self,
         *,

@@ -88,7 +88,7 @@ from career_memory_api.github_connect import (
 )
 from career_memory_api.github_connect.ports import GitHubCredentialProviderPort
 from career_memory_api.github_provider.import_client import HttpGitHubImportClient
-from career_memory_api.github_provider.models import GitHubProviderError
+from career_memory_api.github_provider.models import GitHubErrorCode, GitHubProviderError
 from career_memory_api.github_provider.resolver_adapter import GitHubResolverContentFetcher
 from career_memory_api.github_provider.transport import (
     GITHUB_API_ALLOWED_HOSTS,
@@ -253,7 +253,10 @@ def _guard_access_resolver(request: Request) -> WorkspaceAccessContext:
             runtime.set_ephemeral_public_github_token(raw_gh_token)
         if (
             request.method == "GET"
-            and request.url.path.startswith("/v1/sync-runs")
+            and (
+                request.url.path.startswith("/v1/sync-runs")
+                or request.url.path == "/v1/work-events"
+            )
             and isinstance(runtime.wake_notifier, HttpCloudRunWakeNotifier)
         ):
             runtime.wake_notifier.maybe_nudge_recover_async(
@@ -528,7 +531,29 @@ class HostedApiRuntime:
         owner, repo = repository_full_name.strip().split("/", 1)
         deadline = self._monotonic_clock() + self._repo_summary_budget_seconds
         has_token = bool(self._resolve_github_token(HOSTED_GITHUB_PUBLIC_SECRET_REF))
-        token_ref = HOSTED_GITHUB_PUBLIC_SECRET_REF if has_token else None
+        token_ref: str | None = HOSTED_GITHUB_PUBLIC_SECRET_REF if has_token else None
+
+        def _get_public_json(url: str, *, timeout_seconds: float) -> tuple[Any, Any]:
+            nonlocal token_ref
+            try:
+                return self.github_transport.get_json(
+                    url,
+                    token_secret_ref=token_ref,
+                    timeout_seconds=timeout_seconds,
+                    max_bytes=256 * 1024,
+                    require_credentials=False,
+                )
+            except GitHubProviderError as exc:
+                if token_ref is not None and exc.code is GitHubErrorCode.AUTH_REVOKED:
+                    token_ref = None
+                    return self.github_transport.get_json(
+                        url,
+                        token_secret_ref=None,
+                        timeout_seconds=timeout_seconds,
+                        max_bytes=256 * 1024,
+                        require_credentials=False,
+                    )
+                raise
 
         default_branch = cached.default_branch if cached is not None else ""
         description = cached.description if cached is not None else ""
@@ -545,12 +570,9 @@ class HostedApiRuntime:
             remaining = deadline - self._monotonic_clock()
             if remaining > 0.05:
                 try:
-                    repo_data, _ = self.github_transport.get_json(
+                    repo_data, _ = _get_public_json(
                         f"https://api.github.com/repos/{owner}/{repo}",
-                        token_secret_ref=token_ref,
                         timeout_seconds=max(0.1, min(remaining, 1.5)),
-                        max_bytes=256 * 1024,
-                        require_credentials=False,
                     )
                     if isinstance(repo_data, dict):
                         raw_desc = repo_data.get("description")
@@ -593,12 +615,9 @@ class HostedApiRuntime:
                 since_dt = self._utc_now() - timedelta(days=365)
                 since_iso = since_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
                 try:
-                    commits_json, commits_resp = self.github_transport.get_json(
+                    commits_json, commits_resp = _get_public_json(
                         f"https://api.github.com/repos/{owner}/{repo}/commits?since={since_iso}&per_page=1",
-                        token_secret_ref=token_ref,
                         timeout_seconds=max(0.1, min(remaining, 1.2)),
-                        max_bytes=256 * 1024,
-                        require_credentials=False,
                     )
                     estimated_commits = _parse_github_last_page_count(
                         commits_json, commits_resp.get_header("Link")
@@ -616,12 +635,9 @@ class HostedApiRuntime:
             if remaining > 0.05:
                 estimates_attempted = True
                 try:
-                    prs_json, prs_resp = self.github_transport.get_json(
+                    prs_json, prs_resp = _get_public_json(
                         f"https://api.github.com/repos/{owner}/{repo}/pulls?state=all&per_page=1",
-                        token_secret_ref=token_ref,
                         timeout_seconds=max(0.1, min(remaining, 1.2)),
-                        max_bytes=256 * 1024,
-                        require_credentials=False,
                     )
                     estimated_prs = _parse_github_last_page_count(
                         prs_json, prs_resp.get_header("Link")

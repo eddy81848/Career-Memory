@@ -16,6 +16,7 @@ import type {
   FactListResponse,
   FactMutationResponse,
   FactNormalizedValue,
+  FactSummaryItem,
   FactSupportsResponse,
   SourceResolutionStatus,
 } from "@/domain/claim-review-models";
@@ -73,6 +74,20 @@ export interface EditFactInput {
   normalized_value?: FactNormalizedValue | null;
   reason?: string;
   idempotency_key?: string;
+}
+
+export interface ExtractEventFactsInput {
+  event_id: string;
+  idempotency_key?: string;
+}
+
+export interface ExtractEventFactsResponse {
+  event_id: string;
+  extraction_status: "SUCCEEDED" | "MANUAL_ONLY_BLOCKED" | "EMPTY" | string;
+  reason_code: string | null;
+  reason_message?: string | null;
+  facts: FactSummaryItem[];
+  extracted_count?: number;
 }
 
 export interface ListClaimsQuery {
@@ -148,6 +163,9 @@ export interface ClaimReviewAdapter {
   approveFact(input: ApproveFactInput): Promise<ClaimReviewResult<FactMutationResponse>>;
   rejectFact(input: RejectFactInput): Promise<ClaimReviewResult<FactMutationResponse>>;
   editFact(input: EditFactInput): Promise<ClaimReviewResult<FactMutationResponse>>;
+  extractEventFacts?(
+    input: ExtractEventFactsInput
+  ): Promise<ClaimReviewResult<ExtractEventFactsResponse>>;
 
   // --- Claims (/v1/claims*) ---
   listClaims(query?: ListClaimsQuery): Promise<ClaimReviewResult<ClaimListResponse>>;
@@ -190,5 +208,6 @@ export interface ClaimReviewHarnessControls {
   simulateConcurrentClaimUpdate(claimId: string): void;
   setEphemeralResolutionOverride(mode: EphemeralResolutionOverrideMode): void;
   getEphemeralResolutionOverride(): EphemeralResolutionOverrideMode;
+  setAiConnected?(connected: boolean): void;
   reset(): void;
 }

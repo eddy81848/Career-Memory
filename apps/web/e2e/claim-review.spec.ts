@@ -199,4 +199,195 @@ test.describe("Career Memory Claim Review & Export UI (browser E2E)", () => {
       page.getByTestId("export-list-item-exp_invalidated_01")
     ).toHaveCount(0);
   });
+
+  test("connects BYOK AI key via /auth/ai-config modal, generates claims & refreshes facts, approves, exports, disconnects, and leaks zero browser storage", async ({
+    page,
+  }) => {
+    let aiState = {
+      configured: false,
+      provider: null as string | null,
+      model: null as string | null,
+      key_hint: null as string | null,
+      consent_acknowledged: false,
+      updated_at: null as string | null,
+      presets: [
+        {
+          provider: "gemini",
+          label: "Google Gemini (AI Studio)",
+          default_model: "gemini-2.5-flash",
+          models: ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+          free_tier_hint: "무료 티어 제공 · Google AI Studio에서 바로 발급",
+        },
+        {
+          provider: "groq",
+          label: "Groq",
+          default_model: "llama-3.3-70b-versatile",
+          models: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+          free_tier_hint: "무료 개발자 티어 · 빠른 응답 속도",
+        },
+        {
+          provider: "cerebras",
+          label: "Cerebras",
+          default_model: "llama-3.3-70b",
+          models: ["llama-3.3-70b", "llama3.1-8b"],
+          free_tier_hint: "무료 개발자 티어 · 초고속 토큰 생성",
+        },
+        {
+          provider: "openai",
+          label: "OpenAI",
+          default_model: "gpt-4o-mini",
+          models: ["gpt-4o-mini", "gpt-4.1-mini"],
+          free_tier_hint: "선불 크레딧 기반 · 경량 모델 소액 사용 가능",
+        },
+      ],
+    };
+
+    const secretApiKey = "AIzaSyE2EZeroLeakSecret9xQp";
+
+    await page.route("**/auth/ai-config", async (route) => {
+      const method = route.request().method().toUpperCase();
+      if (method === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(aiState),
+        });
+        return;
+      }
+      if (method === "POST") {
+        const body = route.request().postDataJSON() as Record<string, unknown>;
+        expect(body.consent_acknowledged).toBe(true);
+        expect(body.verify_before_save).toBe(true);
+        expect(body.api_key).toBe(secretApiKey);
+        aiState = {
+          ...aiState,
+          configured: true,
+          provider: String(body.provider ?? "gemini"),
+          model: String(body.model ?? "gemini-2.5-flash"),
+          key_hint: "AIza...9xQp",
+          consent_acknowledged: true,
+          updated_at: "2026-11-29T05:20:00Z",
+        };
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ...aiState, ok: true, latency_ms: 215 }),
+        });
+        return;
+      }
+      if (method === "DELETE") {
+        aiState = {
+          ...aiState,
+          configured: false,
+          provider: null,
+          model: null,
+          key_hint: null,
+          consent_acknowledged: false,
+          updated_at: null,
+        };
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ...aiState, ok: true }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto("/claim-review?event_id=evt_comp_301");
+    await expect(page.getByTestId("claim-review-root")).toBeVisible();
+    await expect(page.getByTestId("claim-open-ai-modal-button")).toContainText(
+      "AI API 키 연결"
+    );
+
+    // 1. Open AiConnectionModal, verify 4 presets & consent gating, connect key
+    await page.getByTestId("claim-open-ai-modal-button").click();
+    await expect(page.getByTestId("ai-connection-modal")).toBeVisible();
+    await expect(page.getByTestId("ai-provider-option-gemini")).toBeVisible();
+    await expect(page.getByTestId("ai-provider-option-groq")).toBeVisible();
+    await expect(page.getByTestId("ai-provider-option-cerebras")).toBeVisible();
+    await expect(page.getByTestId("ai-provider-option-openai")).toBeVisible();
+
+    const saveBtn = page.getByTestId("ai-save-config-button");
+    await expect(saveBtn).toBeDisabled();
+
+    await page.getByTestId("ai-api-key-input").fill(secretApiKey);
+    await expect(saveBtn).toBeDisabled();
+    await page.getByTestId("ai-consent-transmission").check();
+    await expect(saveBtn).toBeDisabled();
+    await page.getByTestId("ai-consent-storage").check();
+    await expect(saveBtn).toBeEnabled();
+
+    await saveBtn.click();
+    await expect(page.getByTestId("ai-config-success")).toContainText("215ms");
+    await expect(page.getByTestId("ai-connected-key-hint")).toContainText(
+      "AIza...9xQp"
+    );
+    await expect(page.getByTestId("ai-api-key-input")).toHaveValue("");
+
+    await page.getByTestId("ai-modal-close-button").click();
+    await expect(page.getByTestId("ai-connection-modal")).toHaveCount(0);
+
+    // Header & status strip reflect live AI connection immediately
+    await expect(page.getByTestId("ai-connection-button")).toContainText(
+      "AI 연결됨 · Gemini"
+    );
+    await expect(page.getByTestId("claim-manual-mode-notice")).toContainText(
+      "AI 연결됨 · Google Gemini (AI Studio) (gemini-2.5-flash)"
+    );
+
+    // 2. Generate grounded claims -> refreshes BOTH claims (3 -> 4) and facts (4 -> 5) and selects new claim
+    await page.getByTestId("generate-claims-button").click();
+    await expect(page.getByTestId("tab-grounded-claims")).toContainText("(4)");
+    await expect(page.getByTestId("tab-canonical-facts")).toContainText("(5)");
+    await expect(page.getByTestId("claim-detail-panel")).toHaveAttribute(
+      "data-claim-id",
+      /^clm_synth_/
+    );
+    await expect(page.getByTestId("claim-detail-panel")).toHaveAttribute(
+      "data-claim-status",
+      "SUPPORT_VALIDATED"
+    );
+
+    // 3. Approve newly generated claim
+    await expect(page.getByTestId("claim-approve-button")).toBeEnabled();
+    await page.getByTestId("claim-approve-button").click();
+    await expect(page.getByTestId("claim-detail-panel")).toHaveAttribute(
+      "data-claim-status",
+      "APPROVED"
+    );
+
+    // 4. Export approved claim with zero raw source quotes
+    await page.getByTestId("tab-zero-quote-exports").click();
+    await expect(page.getByTestId("claim-export-panel")).toBeVisible();
+    await page.getByTestId("run-export-button").click();
+    await expect(page.getByTestId("export-rendered-markdown")).toContainText(
+      "Zero raw source quotes"
+    );
+
+    // 5. Strict ZERO browser storage leaks check (no API key, no source text, no storage keys)
+    const storageSnapshot = await page.evaluate(() => ({
+      localLength: window.localStorage.length,
+      sessionLength: window.sessionStorage.length,
+      local: JSON.stringify(window.localStorage),
+      session: JSON.stringify(window.sessionStorage),
+      cookies: document.cookie,
+    }));
+    expect(storageSnapshot.localLength).toBe(0);
+    expect(storageSnapshot.sessionLength).toBe(0);
+    expect(storageSnapshot.local).not.toContain(secretApiKey);
+    expect(storageSnapshot.session).not.toContain(secretApiKey);
+    expect(storageSnapshot.cookies).not.toContain(secretApiKey);
+
+    // 6. Disconnect via modal and confirm UI reverts to manual mode
+    await page.getByTestId("claim-open-ai-modal-button").click();
+    await expect(page.getByTestId("ai-connected-summary")).toBeVisible();
+    await page.getByTestId("ai-disconnect-button").click();
+    await expect(page.getByTestId("ai-connected-summary")).toHaveCount(0);
+    await page.getByTestId("ai-modal-close-button").click();
+    await expect(page.getByTestId("claim-open-ai-modal-button")).toContainText(
+      "AI API 키 연결"
+    );
+  });
 });

@@ -3,6 +3,10 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MockClaimReviewAdapter } from "@/adapters/mock-claim-review-adapter";
+import {
+  DEFAULT_AI_PROVIDER_PRESETS,
+  type AiConnectionStatus,
+} from "@/domain/ai-connection-models";
 import { ClaimReviewApp } from "./ClaimReviewApp";
 
 function createMemoryStorageSpy() {
@@ -487,5 +491,149 @@ describe("ClaimReviewApp — Claim Review, Provenance, Ephemeral Source Viewer &
         screen.queryByTestId("export-list-item-exp_invalidated_01")
       ).not.toBeInTheDocument();
     });
+  });
+
+  it("shows dynamic manual vs AI-connected status strip, opens AiConnectionModal from inline trigger & manual-only banner, and connects via /auth/ai-config", async () => {
+    const user = userEvent.setup();
+    const adapter = new MockClaimReviewAdapter({ latencyMs: 0 });
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method || "GET").toUpperCase();
+      if (url === "/auth/ai-config" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            configured: false,
+            provider: null,
+            model: null,
+            key_hint: null,
+            consent_acknowledged: false,
+            updated_at: null,
+            presets: DEFAULT_AI_PROVIDER_PRESETS,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url === "/auth/ai-config" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            configured: true,
+            provider: "gemini",
+            model: "gemini-2.5-flash",
+            key_hint: "AIza...8kLm",
+            consent_acknowledged: true,
+            updated_at: "2026-11-29T05:10:00Z",
+            latency_ms: 280,
+            presets: DEFAULT_AI_PROVIDER_PRESETS,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+
+    render(
+      <ClaimReviewApp
+        adapter={adapter}
+        harness={adapter}
+        aiFetchImpl={mockFetch}
+      />
+    );
+    await screen.findByTestId("claim-detail-panel");
+
+    // Disconnected status strip has compact "AI API 키 연결" trigger
+    expect(screen.getByTestId("claim-open-ai-modal-button")).toHaveTextContent(
+      "AI API 키 연결"
+    );
+
+    // Triggering generate while disconnected shows MANUAL_ONLY_BLOCKED with inline CTA
+    await user.click(screen.getByTestId("generate-claims-button"));
+    await screen.findByTestId("manual-only-blocked-banner");
+    const inlineCta = screen.getByTestId("manual-only-connect-ai-button");
+    expect(inlineCta).toHaveTextContent("AI API 키 연결하기");
+
+    // Open AiConnectionModal from inline CTA and connect key
+    await user.click(inlineCta);
+    await screen.findByTestId("ai-connection-modal");
+    await user.type(
+      screen.getByTestId("ai-api-key-input"),
+      "AIzaSyMockConnect8kLm"
+    );
+    await user.click(screen.getByTestId("ai-consent-transmission"));
+    await user.click(screen.getByTestId("ai-consent-storage"));
+    await user.click(screen.getByTestId("ai-save-config-button"));
+
+    await screen.findByTestId("ai-config-success");
+    await user.click(screen.getByTestId("ai-modal-close-button"));
+
+    // Status strip dynamically switches to connected provider + model + "설정 변경"
+    await waitFor(() => {
+      expect(screen.getByTestId("claim-manual-mode-notice")).toHaveTextContent(
+        "AI 연결됨 · Google Gemini (AI Studio) (gemini-2.5-flash)"
+      );
+    });
+    expect(screen.getByTestId("claim-open-ai-modal-button")).toHaveTextContent(
+      "설정 변경"
+    );
+    expect(
+      screen.queryByTestId("manual-only-blocked-banner")
+    ).not.toBeInTheDocument();
+  });
+
+  it("refreshes BOTH facts and claims after generateClaims succeeds, auto-selects the new claim, and supports direct fact extraction on the Facts tab", async () => {
+    const user = userEvent.setup();
+    const adapter = new MockClaimReviewAdapter({ latencyMs: 0 });
+    const listClaimsSpy = vi.spyOn(adapter, "listClaims");
+    const listFactsSpy = vi.spyOn(adapter, "listFacts");
+    const extractFactsSpy = vi.spyOn(adapter, "extractEventFacts");
+
+    const connectedAiStatus: AiConnectionStatus = {
+      configured: true,
+      provider: "gemini",
+      model: "gemini-2.5-flash",
+      key_hint: "AIza...9xQp",
+      consent_acknowledged: true,
+      updated_at: "2026-11-29T05:15:00Z",
+      presets: DEFAULT_AI_PROVIDER_PRESETS,
+    };
+
+    render(
+      <ClaimReviewApp
+        adapter={adapter}
+        harness={adapter}
+        aiStatus={connectedAiStatus}
+        onOpenAiModal={() => {}}
+      />
+    );
+    await screen.findByTestId("claim-detail-panel");
+
+    expect(screen.getByTestId("tab-grounded-claims")).toHaveTextContent("(3)");
+    expect(screen.getByTestId("tab-canonical-facts")).toHaveTextContent("(4)");
+
+    const claimsCallsBefore = listClaimsSpy.mock.calls.length;
+    const factsCallsBefore = listFactsSpy.mock.calls.length;
+
+    // Generate claims while connected -> refreshes BOTH claims and facts & auto-selects newly generated claim
+    await user.click(screen.getByTestId("generate-claims-button"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("tab-grounded-claims")).toHaveTextContent("(4)");
+    });
+    expect(screen.getByTestId("tab-canonical-facts")).toHaveTextContent("(5)");
+    expect(listClaimsSpy.mock.calls.length).toBeGreaterThan(claimsCallsBefore);
+    expect(listFactsSpy.mock.calls.length).toBeGreaterThan(factsCallsBefore);
+    expect(
+      screen.getByTestId("claim-detail-panel").getAttribute("data-claim-id")
+    ).toMatch(/^clm_synth_/);
+
+    // Switch to Facts tab and trigger "AI로 핵심 사실 추출"
+    await user.click(screen.getByTestId("tab-canonical-facts"));
+    await screen.findByTestId("fact-extraction-toolbar");
+    await user.click(screen.getByTestId("extract-facts-button"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("tab-canonical-facts")).toHaveTextContent("(6)");
+    });
+    expect(extractFactsSpy).toHaveBeenCalledWith({ event_id: "evt_comp_301" });
   });
 });

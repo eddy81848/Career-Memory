@@ -1,0 +1,575 @@
+"""Stdlib OpenAI-compatible HTTP client for allowlisted BYOK LLM providers (SSRF & secret safe)."""
+
+from __future__ import annotations
+
+import json
+import re
+import socket
+import ssl
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlsplit
+
+from .models import (
+    ALLOWED_BYOK_ENDPOINT_URLS,
+    AiConnectionTestResponse,
+    ByokErrorCode,
+    ByokLlmConfig,
+    ByokLlmError,
+    redact_byok_secrets,
+)
+
+DEFAULT_BYOK_TIMEOUT_SECONDS = 20.0
+DEFAULT_BYOK_TEST_TIMEOUT_SECONDS = 12.0
+DEFAULT_BYOK_MAX_RESPONSE_BYTES = 512 * 1024
+
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+_ERROR_MESSAGES_KO: dict[ByokErrorCode, str] = {
+    ByokErrorCode.AI_CONSENT_REQUIRED: "AI 외부 전송 동의가 필요합니다.",
+    ByokErrorCode.AI_PROVIDER_UNSUPPORTED: "지원되지 않는 AI 공급자입니다.",
+    ByokErrorCode.AI_INVALID_CONFIG: "AI 연결 설정이 올바르지 않습니다.",
+    ByokErrorCode.AI_AUTH_INVALID: "API 키 인증에 실패했습니다. 키를 확인해 주세요.",
+    ByokErrorCode.AI_RATE_LIMITED: "AI 공급자 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.",
+    ByokErrorCode.AI_MODEL_NOT_FOUND: "요청한 모델을 찾을 수 없습니다. 모델 ID를 확인해 주세요.",
+    ByokErrorCode.AI_TIMEOUT: "AI 공급자 응답 시간이 초과되었습니다.",
+    ByokErrorCode.AI_UPSTREAM_ERROR: "AI 공급자 호출 중 오류가 발생했습니다.",
+    ByokErrorCode.AI_RESPONSE_INVALID: "AI 응답 형식을 해석할 수 없습니다.",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ByokWireResponse:
+    """Raw HTTP response returned by a BYOK wire transport."""
+
+    status_code: int
+    body: bytes
+    headers: Mapping[str, str] | None = None
+
+
+ByokWireTransport = Callable[[str, dict[str, str], bytes, float], ByokWireResponse]
+
+
+@dataclass(frozen=True, slots=True)
+class ByokChatResult:
+    """Parsed JSON result and non-sensitive telemetry from one BYOK completion call."""
+
+    parsed_json: dict[str, Any]
+    latency_ms: int
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect blocker preventing 3xx SSRF pivots."""
+
+    def redirect_request(  # type: ignore[override]
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "HTTP redirects are forbidden for BYOK LLM endpoints.",
+            headers,
+            fp,
+        )
+
+
+def assert_allowlisted_byok_url(url: str) -> str:
+    """Enforce strict HTTPS exact-match allowlist for BYOK provider URLs (SSRF fence)."""
+    cleaned = (url or "").strip()
+    parts = urlsplit(cleaned)
+    if parts.scheme != "https" or cleaned not in ALLOWED_BYOK_ENDPOINT_URLS:
+        raise ByokLlmError(
+            error_code=ByokErrorCode.AI_PROVIDER_UNSUPPORTED,
+            message="Target URL is not in the official BYOK provider allowlist.",
+        )
+    return cleaned
+
+
+def urllib_byok_wire_transport(
+    url: str,
+    headers: dict[str, str],
+    body_bytes: bytes,
+    timeout_seconds: float,
+    *,
+    max_bytes: int = DEFAULT_BYOK_MAX_RESPONSE_BYTES,
+) -> ByokWireResponse:
+    """Default stdlib TLS-verified, redirect-blocked HTTP POST transport for BYOK providers."""
+    safe_url = assert_allowlisted_byok_url(url)
+    req = urllib.request.Request(
+        safe_url,
+        data=body_bytes,
+        headers=headers,
+        method="POST",
+    )
+    ssl_ctx = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+        _NoRedirectHandler(),
+    )
+    try:
+        with opener.open(req, timeout=timeout_seconds) as resp:
+            raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise ByokLlmError(
+                    error_code=ByokErrorCode.AI_UPSTREAM_ERROR,
+                    message="AI provider response exceeded maximum allowed size.",
+                    http_status=502,
+                )
+            resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+            return ByokWireResponse(
+                status_code=int(resp.status),
+                body=raw,
+                headers=resp_headers,
+            )
+    except urllib.error.HTTPError as exc:
+        err_body = b""
+        try:
+            err_body = exc.read(64 * 1024)
+        except Exception:  # noqa: BLE001
+            err_body = b""
+        err_headers = {str(k).lower(): str(v) for k, v in (exc.headers.items() if exc.headers else ())}
+        return ByokWireResponse(
+            status_code=int(exc.code),
+            body=err_body,
+            headers=err_headers,
+        )
+    except (TimeoutError, socket.timeout) as exc:
+        raise ByokLlmError(
+            error_code=ByokErrorCode.AI_TIMEOUT,
+            message="AI provider request timed out.",
+            retryable=True,
+        ) from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise ByokLlmError(
+                error_code=ByokErrorCode.AI_TIMEOUT,
+                message="AI provider request timed out.",
+                retryable=True,
+            ) from exc
+        raise ByokLlmError(
+            error_code=ByokErrorCode.AI_UPSTREAM_ERROR,
+            message=f"AI provider network error: {type(exc.reason).__name__}.",
+            retryable=True,
+        ) from exc
+    except OSError as exc:
+        raise ByokLlmError(
+            error_code=ByokErrorCode.AI_UPSTREAM_ERROR,
+            message=f"AI provider transport error: {type(exc).__name__}.",
+            retryable=True,
+        ) from exc
+
+
+def extract_json_object_from_text(text: str, *, api_key_to_redact: str | None = None) -> dict[str, Any]:
+    """Parse a JSON object from raw LLM output, handling markdown fences and surrounding prose."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        raise ByokLlmError(
+            error_code=ByokErrorCode.AI_RESPONSE_INVALID,
+            message="AI provider returned empty completion content.",
+            api_key_to_redact=api_key_to_redact,
+        )
+
+    # 1. Direct parse
+    try:
+        direct = json.loads(cleaned)
+        if isinstance(direct, dict):
+            return direct
+    except ValueError:
+        pass
+
+    # 2. Markdown code fences (```json ... ``` or ``` ... ```)
+    for match in _CODE_FENCE_RE.finditer(cleaned):
+        candidate = match.group(1).strip()
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            continue
+
+    # 3. Balanced top-level {...} scan
+    start_idx = cleaned.find("{")
+    if start_idx != -1:
+        depth = 0
+        in_str = False
+        escape = False
+        for idx in range(start_idx, len(cleaned)):
+            ch = cleaned[idx]
+            if in_str:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    snippet = cleaned[start_idx : idx + 1]
+                    try:
+                        parsed = json.loads(snippet)
+                        if isinstance(parsed, dict):
+                            return parsed
+                    except ValueError:
+                        break
+
+    raise ByokLlmError(
+        error_code=ByokErrorCode.AI_RESPONSE_INVALID,
+        message="AI provider completion did not contain a valid JSON object.",
+        api_key_to_redact=api_key_to_redact,
+    )
+
+
+def _extract_assistant_content(envelope: Mapping[str, Any]) -> str:
+    choices = envelope.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValueError("Missing choices in OpenAI-compatible response.")
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        raise ValueError("Invalid choice object in OpenAI-compatible response.")
+    msg = first.get("message")
+    if not isinstance(msg, Mapping):
+        raise ValueError("Missing message in OpenAI-compatible choice.")
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, Mapping) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        return "\n".join(parts)
+    raise ValueError("Missing text content in OpenAI-compatible assistant message.")
+
+
+def _extract_token_usage(envelope: Mapping[str, Any]) -> tuple[int | None, int | None, int | None]:
+    usage = envelope.get("usage")
+    if not isinstance(usage, Mapping):
+        return None, None, None
+
+    def _safe_int(val: Any) -> int | None:
+        if isinstance(val, bool) or not isinstance(val, int):
+            return None
+        return val if val >= 0 else None
+
+    return (
+        _safe_int(usage.get("prompt_tokens")),
+        _safe_int(usage.get("completion_tokens")),
+        _safe_int(usage.get("total_tokens")),
+    )
+
+
+def _classify_http_error(
+    status_code: int,
+    body_bytes: bytes,
+    *,
+    api_key: str,
+) -> ByokLlmError:
+    raw_snippet = ""
+    try:
+        decoded = body_bytes.decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(decoded)
+            if isinstance(parsed, Mapping):
+                err_obj = parsed.get("error")
+                if isinstance(err_obj, Mapping) and isinstance(err_obj.get("message"), str):
+                    raw_snippet = err_obj["message"]
+                elif isinstance(parsed.get("message"), str):
+                    raw_snippet = parsed["message"]
+                else:
+                    raw_snippet = decoded[:240]
+            else:
+                raw_snippet = decoded[:240]
+        except ValueError:
+            raw_snippet = decoded[:240]
+    except Exception:  # noqa: BLE001
+        raw_snippet = ""
+
+    safe_detail = redact_byok_secrets(raw_snippet[:240], api_key=api_key).strip()
+
+    if status_code in (401, 403):
+        return ByokLlmError(
+            error_code=ByokErrorCode.AI_AUTH_INVALID,
+            message=f"AI provider rejected credentials (HTTP {status_code}).",
+            http_status=status_code,
+            retryable=False,
+            api_key_to_redact=api_key,
+        )
+    if status_code == 429:
+        return ByokLlmError(
+            error_code=ByokErrorCode.AI_RATE_LIMITED,
+            message="AI provider rate limit exceeded (HTTP 429).",
+            http_status=429,
+            retryable=True,
+            api_key_to_redact=api_key,
+        )
+    if status_code == 404:
+        return ByokLlmError(
+            error_code=ByokErrorCode.AI_MODEL_NOT_FOUND,
+            message="Requested AI model was not found (HTTP 404).",
+            http_status=404,
+            retryable=False,
+            api_key_to_redact=api_key,
+        )
+    # Some providers (e.g. OpenAI/Groq) return 400 with "model ... does not exist"
+    lower_detail = safe_detail.lower()
+    if status_code == 400 and (
+        "model_not_found" in lower_detail
+        or ("model" in lower_detail and ("not found" in lower_detail or "does not exist" in lower_detail))
+    ):
+        return ByokLlmError(
+            error_code=ByokErrorCode.AI_MODEL_NOT_FOUND,
+            message="Requested AI model was not found.",
+            http_status=404,
+            retryable=False,
+            api_key_to_redact=api_key,
+        )
+
+    msg = f"AI provider returned HTTP {status_code}"
+    if safe_detail:
+        msg = f"{msg}: {safe_detail}"
+    return ByokLlmError(
+        error_code=ByokErrorCode.AI_UPSTREAM_ERROR,
+        message=msg,
+        http_status=status_code,
+        retryable=status_code >= 500,
+        api_key_to_redact=api_key,
+    )
+
+
+class ByokOpenAiCompatibleClient:
+    """OpenAI-compatible HTTPS client supporting Gemini, Groq, Cerebras, and OpenAI."""
+
+    def __init__(
+        self,
+        *,
+        wire_transport: ByokWireTransport | None = None,
+        timeout_seconds: float = DEFAULT_BYOK_TIMEOUT_SECONDS,
+        max_bytes: int = DEFAULT_BYOK_MAX_RESPONSE_BYTES,
+    ) -> None:
+        self._wire_transport = wire_transport
+        self._timeout_seconds = float(timeout_seconds)
+        self._max_bytes = int(max_bytes)
+
+    def _send(
+        self,
+        *,
+        url: str,
+        headers: dict[str, str],
+        body_bytes: bytes,
+        timeout_seconds: float,
+        api_key: str,
+    ) -> ByokWireResponse:
+        safe_url = assert_allowlisted_byok_url(url)
+        try:
+            if self._wire_transport is not None:
+                resp = self._wire_transport(safe_url, headers, body_bytes, timeout_seconds)
+                if len(resp.body) > self._max_bytes:
+                    raise ByokLlmError(
+                        error_code=ByokErrorCode.AI_UPSTREAM_ERROR,
+                        message="AI provider response exceeded maximum allowed size.",
+                        http_status=502,
+                        api_key_to_redact=api_key,
+                    )
+                return resp
+            return urllib_byok_wire_transport(
+                safe_url,
+                headers,
+                body_bytes,
+                timeout_seconds,
+                max_bytes=self._max_bytes,
+            )
+        except ByokLlmError:
+            raise
+        except (TimeoutError, socket.timeout) as exc:
+            raise ByokLlmError(
+                error_code=ByokErrorCode.AI_TIMEOUT,
+                message="AI provider request timed out.",
+                retryable=True,
+                api_key_to_redact=api_key,
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ByokLlmError(
+                error_code=ByokErrorCode.AI_UPSTREAM_ERROR,
+                message=f"AI provider call failed: {redact_byok_secrets(str(exc), api_key=api_key)}",
+                retryable=False,
+                api_key_to_redact=api_key,
+            ) from exc
+
+    def complete_json(
+        self,
+        config: ByokLlmConfig,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 1024,
+        temperature: float = 0.1,
+        timeout_seconds: float | None = None,
+    ) -> ByokChatResult:
+        """Execute 1 OpenAI-compatible Chat Completions call expecting a JSON object."""
+        if not config.consent_acknowledged:
+            raise ByokLlmError(
+                error_code=ByokErrorCode.AI_CONSENT_REQUIRED,
+                message="Explicit AI data transfer consent acknowledgement is required.",
+                api_key_to_redact=config.api_key,
+            )
+
+        endpoint_url = assert_allowlisted_byok_url(config.endpoint_url)
+        effective_timeout = (
+            float(timeout_seconds) if timeout_seconds is not None else self._timeout_seconds
+        )
+        headers = {
+            "Authorization": f"Bearer {config.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "CareerMemory-BYOK/1.0",
+        }
+
+        base_payload: dict[str, Any] = {
+            "model": config.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+
+        t0 = time.perf_counter()
+        # First try with response_format={"type": "json_object"}
+        payload_with_fmt = {**base_payload, "response_format": {"type": "json_object"}}
+        body_bytes = json.dumps(payload_with_fmt, ensure_ascii=False).encode("utf-8")
+        resp = self._send(
+            url=endpoint_url,
+            headers=headers,
+            body_bytes=body_bytes,
+            timeout_seconds=effective_timeout,
+            api_key=config.api_key,
+        )
+
+        # Auto-retry ONCE without response_format if provider returned HTTP 400 rejecting it
+        if resp.status_code == 400:
+            err_preview = resp.body.decode("utf-8", errors="replace").lower()
+            is_model_missing = "model_not_found" in err_preview or (
+                "model" in err_preview
+                and ("not found" in err_preview or "does not exist" in err_preview)
+            )
+            if not is_model_missing:
+                retry_bytes = json.dumps(base_payload, ensure_ascii=False).encode("utf-8")
+                resp = self._send(
+                    url=endpoint_url,
+                    headers=headers,
+                    body_bytes=retry_bytes,
+                    timeout_seconds=effective_timeout,
+                    api_key=config.api_key,
+                )
+
+        latency_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+
+        if resp.status_code < 200 or resp.status_code >= 300:
+            raise _classify_http_error(resp.status_code, resp.body, api_key=config.api_key)
+
+        try:
+            envelope = json.loads(resp.body.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise ByokLlmError(
+                error_code=ByokErrorCode.AI_RESPONSE_INVALID,
+                message="AI provider returned non-JSON HTTP response body.",
+                api_key_to_redact=config.api_key,
+            ) from exc
+
+        if not isinstance(envelope, Mapping):
+            raise ByokLlmError(
+                error_code=ByokErrorCode.AI_RESPONSE_INVALID,
+                message="AI provider returned non-object JSON envelope.",
+                api_key_to_redact=config.api_key,
+            )
+
+        try:
+            content_text = _extract_assistant_content(envelope)
+        except ValueError as exc:
+            raise ByokLlmError(
+                error_code=ByokErrorCode.AI_RESPONSE_INVALID,
+                message=str(exc),
+                api_key_to_redact=config.api_key,
+            ) from exc
+
+        parsed_json = extract_json_object_from_text(
+            content_text, api_key_to_redact=config.api_key
+        )
+        prompt_tok, comp_tok, total_tok = _extract_token_usage(envelope)
+        return ByokChatResult(
+            parsed_json=parsed_json,
+            latency_ms=latency_ms,
+            prompt_tokens=prompt_tok,
+            completion_tokens=comp_tok,
+            total_tokens=total_tok,
+        )
+
+    def test_connection(
+        self,
+        config: ByokLlmConfig,
+        *,
+        timeout_seconds: float = DEFAULT_BYOK_TEST_TIMEOUT_SECONDS,
+    ) -> AiConnectionTestResponse:
+        """Perform 1 minimal OpenAI-compatible Chat Completions probe (max_tokens=16, temp=0)."""
+        t0 = time.perf_counter()
+        try:
+            result = self.complete_json(
+                config,
+                system_prompt='You are a connectivity check endpoint. Reply strictly with JSON: {"ok": true}.',
+                user_prompt='Return JSON {"ok": true}.',
+                max_tokens=16,
+                temperature=0.0,
+                timeout_seconds=timeout_seconds,
+            )
+            return AiConnectionTestResponse(
+                ok=True,
+                provider=config.provider.value,
+                model=config.model,
+                latency_ms=result.latency_ms,
+                error_code=None,
+                message="연결이 확인되었습니다.",
+            )
+        except ByokLlmError as exc:
+            elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+            safe_msg = _ERROR_MESSAGES_KO.get(
+                exc.error_code,
+                redact_byok_secrets(exc.message, api_key=config.api_key),
+            )
+            return AiConnectionTestResponse(
+                ok=False,
+                provider=config.provider.value,
+                model=config.model,
+                latency_ms=elapsed_ms,
+                error_code=exc.error_code.value,
+                message=safe_msg,
+            )
+
+
+__all__ = [
+    "DEFAULT_BYOK_MAX_RESPONSE_BYTES",
+    "DEFAULT_BYOK_TEST_TIMEOUT_SECONDS",
+    "DEFAULT_BYOK_TIMEOUT_SECONDS",
+    "ByokChatResult",
+    "ByokOpenAiCompatibleClient",
+    "ByokWireResponse",
+    "ByokWireTransport",
+    "assert_allowlisted_byok_url",
+    "extract_json_object_from_text",
+    "urllib_byok_wire_transport",
+]

@@ -288,7 +288,7 @@ class HostedApiServiceConfig:
         allowed_algs = frozenset(algs_raw) if algs_raw else SUPPORTED_ASYMMETRIC_ALGORITHMS
 
         api_slice_timeout = float(
-            os.environ.get("CAREER_MEMORY_API_SLICE_TIMEOUT_SECONDS", "30.0")
+            os.environ.get("CAREER_MEMORY_API_SLICE_TIMEOUT_SECONDS", "60.0")
         )
         return cls(
             db_pool=db_pool,

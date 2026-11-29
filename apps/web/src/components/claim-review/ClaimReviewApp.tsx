@@ -1,13 +1,18 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { RefreshCw, ShieldCheck, Sparkles } from "lucide-react";
+import { KeyRound, Loader2, RefreshCw, ShieldCheck, Sparkles } from "lucide-react";
+import {
+  fetchAiConnectionStatus,
+  subscribeAiConnectionUpdated,
+} from "@/adapters/ai-connection-client";
 import type {
   ClaimReviewAdapter,
   ClaimReviewHarnessControls,
   EphemeralResolutionOverrideMode,
 } from "@/adapters/claim-review-adapter";
 import { MockClaimReviewAdapter } from "@/adapters/mock-claim-review-adapter";
+import { AiConnectionModal } from "@/components/ai-connection/AiConnectionModal";
 import {
   Badge,
   Button,
@@ -19,6 +24,12 @@ import {
   TabsList,
   TabsTrigger,
 } from "@/components/ui";
+import {
+  createDefaultAiConnectionStatus,
+  getAiProviderLabel,
+  getAiProviderShortLabel,
+  type AiConnectionStatus,
+} from "@/domain/ai-connection-models";
 import type {
   ClaimDetailResponse,
   ClaimGenerationResponse,
@@ -54,6 +65,10 @@ export interface ClaimReviewAppProps {
   eventId?: string;
   initialScenario?: ClaimReviewScenarioId;
   workspaceGuard?: ClaimReviewWorkspaceGuard;
+  aiStatus?: AiConnectionStatus;
+  onOpenAiModal?: () => void;
+  aiCsrfToken?: string | null;
+  aiFetchImpl?: typeof fetch;
 }
 
 type ActiveSectionTab = "claims" | "facts" | "exports";
@@ -75,6 +90,10 @@ export function ClaimReviewApp({
   eventId = "evt_comp_301",
   initialScenario = "default_grounded",
   workspaceGuard: injectedGuard,
+  aiStatus: injectedAiStatus,
+  onOpenAiModal,
+  aiCsrfToken,
+  aiFetchImpl,
 }: ClaimReviewAppProps) {
   const defaultAdapterRef = useRef<MockClaimReviewAdapter | null>(null);
   if (!injectedAdapter && !defaultAdapterRef.current) {
@@ -90,6 +109,13 @@ export function ClaimReviewApp({
   const harness: ClaimReviewHarnessControls | undefined =
     injectedHarness ??
     (injectedAdapter ? undefined : defaultAdapterRef.current ?? undefined);
+
+  const isExternallyManagedAi = onOpenAiModal !== undefined;
+  const [localAiStatus, setLocalAiStatus] = useState<AiConnectionStatus>(() =>
+    injectedAiStatus ?? createDefaultAiConnectionStatus()
+  );
+  const [localAiModalOpen, setLocalAiModalOpen] = useState(false);
+  const effectiveAiStatus = injectedAiStatus ?? localAiStatus;
 
   const [scenarioId, setScenarioId] = useState<ClaimReviewScenarioId>(
     harness?.getScenario() ?? initialScenario
@@ -141,6 +167,49 @@ export function ClaimReviewApp({
       isMountedRef.current = false;
     };
   }, []);
+
+  // Load & subscribe to /auth/ai-config when ClaimReviewApp manages AI status standalone
+  useEffect(() => {
+    const unsubscribe = subscribeAiConnectionUpdated((nextStatus) => {
+      if (isMountedRef.current) {
+        setLocalAiStatus(nextStatus);
+      }
+    });
+
+    if (injectedAiStatus !== undefined || isExternallyManagedAi) {
+      return unsubscribe;
+    }
+
+    let active = true;
+    void fetchAiConnectionStatus({ fetchImpl: aiFetchImpl }).then((next) => {
+      if (active && isMountedRef.current) {
+        setLocalAiStatus(next);
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [aiFetchImpl, injectedAiStatus, isExternallyManagedAi]);
+
+  // Keep local demo/mock harness aware of AI connection state
+  useEffect(() => {
+    harness?.setAiConnected?.(effectiveAiStatus.configured);
+    if (effectiveAiStatus.configured) {
+      setGenerationBanner((prev) =>
+        prev?.generation_status === "MANUAL_ONLY_BLOCKED" ? null : prev
+      );
+    }
+  }, [effectiveAiStatus.configured, harness]);
+
+  const handleOpenAiModal = useCallback(() => {
+    if (onOpenAiModal) {
+      onOpenAiModal();
+    } else {
+      setLocalAiModalOpen(true);
+    }
+  }, [onOpenAiModal]);
 
   const guard: ClaimReviewWorkspaceGuard = useMemo(() => {
     if (injectedGuard) return injectedGuard;
@@ -273,14 +342,77 @@ export function ClaimReviewApp({
     }
 
     setGenerationBanner(res.data);
-    if (res.data.generation_status === "SUCCEEDED" && res.data.claims.length > 0) {
+    if (res.data.generation_status === "SUCCEEDED") {
       const firstNew = res.data.claims[0];
-      setClaimDetailsById((prev) => ({ ...prev, [firstNew.claim_id]: firstNew }));
+      if (res.data.claims.length > 0) {
+        setClaimDetailsById((prev) => {
+          const next = { ...prev };
+          for (const claim of res.data.claims) {
+            next[claim.claim_id] = claim;
+          }
+          return next;
+        });
+      }
+      setFactSupportsById({});
+      setActiveTab("claims");
       setActionNotice(
-        `새 성과 문장 초안 ${res.data.claims.length}건이 생성되었습니다.`
+        res.data.claims.length > 0
+          ? `새 성과 문장 초안 ${res.data.claims.length}건이 생성되었으며 핵심 사실 목록을 함께 갱신했습니다.`
+          : "생성 작업이 완료되어 성과 문장과 핵심 사실 목록을 새로고침했습니다."
       );
-      await loadAllWorkspaceData({ preserveClaimId: firstNew.claim_id });
+      await loadAllWorkspaceData({
+        preserveClaimId: firstNew?.claim_id ?? selectedClaimId,
+      });
     }
+  };
+
+  // --- Fact Extraction (POST /v1/facts/extractions) ---
+
+  const handleExtractFacts = async () => {
+    if (inFlightAction !== null || workspaceGate.mutationsLocked) return;
+    if (!effectiveAiStatus.configured) {
+      handleOpenAiModal();
+      return;
+    }
+    if (!adapter.extractEventFacts) {
+      setActionNotice(
+        "현재 환경에서는 자동 핵심 사실 추출 기능을 사용할 수 없습니다."
+      );
+      return;
+    }
+
+    setInFlightAction("extract_facts");
+    setActiveError(null);
+    setActionNotice(null);
+
+    const res = await adapter.extractEventFacts({
+      event_id: guard.event_id,
+    });
+    if (!isMountedRef.current) return;
+    setInFlightAction(null);
+
+    if (!res.ok) {
+      setActiveError(res.error);
+      return;
+    }
+
+    if (res.data.extraction_status === "MANUAL_ONLY_BLOCKED") {
+      setActionNotice(
+        res.data.reason_message ??
+          "AI 모델 연결을 먼저 완료한 뒤 핵심 사실 추출을 실행해 주세요."
+      );
+      handleOpenAiModal();
+      return;
+    }
+
+    setFactSupportsById({});
+    const count = res.data.extracted_count ?? res.data.facts.length;
+    setActionNotice(
+      count > 0
+        ? `AI가 핵심 사실 ${count}건을 추출해 목록에 반영했습니다.`
+        : "새로 추가할 핵심 사실이 없어 현재 목록을 유지했습니다."
+    );
+    await loadAllWorkspaceData({ preserveClaimId: selectedClaimId });
   };
 
   // --- Non-Optimistic Claim Mutations ---
@@ -635,6 +767,38 @@ export function ClaimReviewApp({
               </div>
             </div>
             <div className="action-row">
+              {!isExternallyManagedAi && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="ai-connection-button"
+                  onClick={handleOpenAiModal}
+                >
+                  {effectiveAiStatus.configured ? (
+                    <>
+                      <span
+                        aria-hidden="true"
+                        data-testid="ai-connection-status-dot"
+                        style={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: "9999px",
+                          background: "var(--tone-success-fill)",
+                          display: "inline-block",
+                          flexShrink: 0,
+                        }}
+                      />
+                      {`AI 연결됨 · ${getAiProviderShortLabel(effectiveAiStatus.provider)}`}
+                    </>
+                  ) : (
+                    <>
+                      <KeyRound className="ui-icon-xs" aria-hidden="true" />
+                      AI 연결
+                    </>
+                  )}
+                </Button>
+              )}
               <Button asChild variant="outline" size="sm">
                 <a href="/search" data-testid="open-memory-ops-link">
                   검색 및 관리
@@ -755,16 +919,72 @@ export function ClaimReviewApp({
                     </h2>
                     <div
                       className="section-header__title-wrap"
-                      style={{ marginTop: 6 }}
+                      style={{ marginTop: 6, flexWrap: "wrap" }}
                       data-testid="claim-manual-mode-notice"
                     >
-                      <ShieldCheck className="ui-icon-xs" aria-hidden="true" />
-                      <span className="field-help">{MANUAL_MODE_NOTICE}</span>
-                      <InfoTooltip
-                        testId="claim-manual-mode-tooltip"
-                        label="작성 모드 및 보안 정책 안내"
-                        content="외부 AI 모델로 코드나 원문을 전송하지 않습니다. 확정된 핵심 사실을 바탕으로 문장을 직접 편집하고 원문 근거를 대조할 수 있습니다."
-                      />
+                      {effectiveAiStatus.configured ? (
+                        <>
+                          <span
+                            aria-hidden="true"
+                            data-testid="claim-ai-connected-dot"
+                            style={{
+                              width: 8,
+                              height: 8,
+                              borderRadius: "9999px",
+                              background: "var(--tone-success-fill)",
+                              display: "inline-block",
+                              flexShrink: 0,
+                            }}
+                          />
+                          <span
+                            className="field-help"
+                            style={{
+                              color: "var(--tone-success-text)",
+                              fontWeight: 500,
+                            }}
+                          >
+                            {`AI 연결됨 · ${getAiProviderLabel(
+                              effectiveAiStatus.provider,
+                              effectiveAiStatus.presets
+                            )}${
+                              effectiveAiStatus.model
+                                ? ` (${effectiveAiStatus.model})`
+                                : ""
+                            }`}
+                          </span>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            data-testid="claim-open-ai-modal-button"
+                            onClick={handleOpenAiModal}
+                          >
+                            설정 변경
+                          </Button>
+                        </>
+                      ) : (
+                        <>
+                          <ShieldCheck className="ui-icon-xs" aria-hidden="true" />
+                          <span className="field-help">
+                            {MANUAL_MODE_NOTICE}
+                          </span>
+                          <InfoTooltip
+                            testId="claim-manual-mode-tooltip"
+                            label="작성 모드 및 보안 정책 안내"
+                            content="API 키를 연결하지 않으면 외부 AI 모델로 코드나 원문을 전송하지 않습니다. 직접 문장을 작성하거나 AI API 키를 연결해 자동 생성 기능을 사용할 수 있습니다."
+                          />
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            data-testid="claim-open-ai-modal-button"
+                            onClick={handleOpenAiModal}
+                          >
+                            <KeyRound className="ui-icon-xs" aria-hidden="true" />
+                            AI API 키 연결
+                          </Button>
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -778,9 +998,16 @@ export function ClaimReviewApp({
                       }
                       onClick={() => void handleGenerateClaims()}
                     >
-                      <Sparkles className="ui-icon-xs" aria-hidden="true" />
+                      {inFlightAction === "generate" ? (
+                        <Loader2
+                          className="ui-icon-xs ui-spin"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Sparkles className="ui-icon-xs" aria-hidden="true" />
+                      )}
                       {inFlightAction === "generate"
-                        ? "초안 생성 확인 중..."
+                        ? "성과 문장 생성 중..."
                         : "새 문장 초안 생성"}
                     </Button>
                   </div>
@@ -816,6 +1043,43 @@ export function ClaimReviewApp({
                   </TabsList>
                 </Tabs>
 
+                {/* Live AI Generation / Fact Extraction In-Flight Progress Banner */}
+                {inFlightAction === "generate" && (
+                  <div
+                    className="inline-alert inline-alert--info"
+                    role="status"
+                    aria-live="polite"
+                    data-testid="claim-generation-in-flight"
+                    style={{ display: "flex", alignItems: "center", gap: 8 }}
+                  >
+                    <Loader2
+                      className="ui-icon-xs ui-spin"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      AI가 근거를 분석해 성과 문장을 작성하고 있습니다...
+                    </span>
+                  </div>
+                )}
+
+                {inFlightAction === "extract_facts" && (
+                  <div
+                    className="inline-alert inline-alert--info"
+                    role="status"
+                    aria-live="polite"
+                    data-testid="fact-extraction-in-flight"
+                    style={{ display: "flex", alignItems: "center", gap: 8 }}
+                  >
+                    <Loader2
+                      className="ui-icon-xs ui-spin"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      AI가 활동 기록에서 핵심 사실을 추출하고 있습니다...
+                    </span>
+                  </div>
+                )}
+
                 {/* MANUAL_ONLY_BLOCKED / Generation Result Banner */}
                 {generationBanner &&
                   generationBanner.generation_status ===
@@ -832,9 +1096,22 @@ export function ClaimReviewApp({
                         {MANUAL_MODE_NOTICE}
                       </p>
                       <p className="status-banner__detail">
-                        외부 AI 자동 생성 호출 없이 안전하게 중단되었습니다. 아래
-                        무료 대안 중 하나를 이용해 계속 작업할 수 있습니다.
+                        외부 AI 자동 생성 호출 없이 안전하게 중단되었습니다. AI
+                        API 키를 연결하거나 아래 무료 대안 중 하나를 이용해 계속
+                        작업할 수 있습니다.
                       </p>
+                      <div className="action-row">
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          data-testid="manual-only-connect-ai-button"
+                          onClick={handleOpenAiModal}
+                        >
+                          <KeyRound className="ui-icon-xs" aria-hidden="true" />
+                          AI API 키 연결하기
+                        </Button>
+                      </div>
                       <ul
                         className="bullet-list"
                         data-testid="manual-only-free-alternatives"
@@ -1063,18 +1340,68 @@ export function ClaimReviewApp({
 
             {/* Tab 2: Key Facts */}
             {activeTab === "facts" && (
-              <FactReviewPanel
-                adapter={adapter}
-                facts={facts}
-                supportsByFactId={factSupportsById}
-                loadingSupportsForId={loadingFactSupportsId}
-                mutationsLocked={workspaceGate.mutationsLocked}
-                isMutating={inFlightAction !== null}
-                onLoadFactSupports={(fid) => void handleLoadFactSupports(fid)}
-                onApproveFact={(f) => void handleApproveFact(f)}
-                onRejectFact={(f, reason) => void handleRejectFact(f, reason)}
-                onEditFact={(params) => void handleEditFact(params)}
-              />
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "var(--space-3)",
+                }}
+              >
+                <div
+                  className="run-actions-panel"
+                  data-testid="fact-extraction-toolbar"
+                >
+                  <div className="retry-policy-summary">
+                    <span className="field-label">
+                      AI 핵심 사실 자동 추출
+                    </span>
+                    <span className="field-help">
+                      {facts.length === 0
+                        ? effectiveAiStatus.configured
+                          ? "아직 추출된 핵심 사실이 없습니다. 연결된 AI 모델로 경력 활동의 핵심 사실을 바로 추출할 수 있습니다."
+                          : "아직 추출된 핵심 사실이 없습니다. AI API 키를 연결하면 활동 근거에서 핵심 사실을 자동으로 추출합니다."
+                        : effectiveAiStatus.configured
+                          ? "연결된 AI 모델로 활동 근거에서 누락된 핵심 사실을 추가로 추출할 수 있습니다."
+                          : "AI API 키를 연결하면 경력 활동에서 핵심 사실을 자동으로 추출해 검토할 수 있습니다."}
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    variant={facts.length === 0 ? "primary" : "outline"}
+                    size="sm"
+                    data-testid="extract-facts-button"
+                    disabled={
+                      workspaceGate.mutationsLocked || inFlightAction !== null
+                    }
+                    onClick={() => void handleExtractFacts()}
+                  >
+                    {inFlightAction === "extract_facts" ? (
+                      <Loader2
+                        className="ui-icon-xs ui-spin"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Sparkles className="ui-icon-xs" aria-hidden="true" />
+                    )}
+                    {inFlightAction === "extract_facts"
+                      ? "핵심 사실 추출 중..."
+                      : "AI로 핵심 사실 추출"}
+                  </Button>
+                </div>
+
+                <FactReviewPanel
+                  adapter={adapter}
+                  facts={facts}
+                  supportsByFactId={factSupportsById}
+                  loadingSupportsForId={loadingFactSupportsId}
+                  mutationsLocked={workspaceGate.mutationsLocked}
+                  isMutating={inFlightAction !== null}
+                  onLoadFactSupports={(fid) => void handleLoadFactSupports(fid)}
+                  onApproveFact={(f) => void handleApproveFact(f)}
+                  onRejectFact={(f, reason) => void handleRejectFact(f, reason)}
+                  onEditFact={(params) => void handleEditFact(params)}
+                />
+              </div>
             )}
 
             {/* Tab 3: Zero-Quote Markdown / JSON Export */}
@@ -1106,6 +1433,17 @@ export function ClaimReviewApp({
           />
         )}
       </main>
+
+      {!isExternallyManagedAi && (
+        <AiConnectionModal
+          open={localAiModalOpen}
+          onOpenChange={setLocalAiModalOpen}
+          status={effectiveAiStatus}
+          onStatusChange={setLocalAiStatus}
+          csrfToken={aiCsrfToken}
+          fetchImpl={aiFetchImpl}
+        />
+      )}
     </div>
   );
 }

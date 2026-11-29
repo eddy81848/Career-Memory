@@ -2115,6 +2115,29 @@ class PostgresFactService:
             "visibility": str(row[6]),
         }
 
+    def hydrate_fact_summaries_in_tx(
+        self,
+        cur: psycopg.Cursor,
+        *,
+        workspace_id: str,
+        fact_ids: Sequence[str],
+    ) -> list[FactSummaryItem]:
+        """Hydrate ordered ``FactSummaryItem`` projections for ``fact_ids`` inside an open tx."""
+        if not fact_ids:
+            return []
+        cur.execute(
+            f"""
+            SELECT {_FACT_SELECT_COLUMNS}
+            FROM public.facts f
+            WHERE f.workspace_id = %s::uuid
+              AND f.id = ANY(%s::uuid[])
+            ORDER BY f.created_at ASC, f.id ASC
+            """,
+            (workspace_id, list(fact_ids)),
+        )
+        rows = list(cur.fetchall())
+        return self._hydrate_fact_summaries(cur, workspace_id=workspace_id, rows=rows)
+
     @staticmethod
     def _hydrate_fact_summaries(
         cur: psycopg.Cursor,

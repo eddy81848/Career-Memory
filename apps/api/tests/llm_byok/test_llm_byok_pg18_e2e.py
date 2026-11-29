@@ -795,6 +795,25 @@ def test_byok_full_e2e_content_units_metadata_fallback_approve_export_and_audit_
                     assert t_body["error_code"] is None
                     assert llm_calls[-1]["url"] == BYOK_PROVIDER_ENDPOINTS[prov]
 
+                # Must also succeed WITHOUT X-Workspace-ID (exact BFF POST /auth/ai-config call shape)
+                no_ws_hdrs = {
+                    k: v
+                    for k, v in _hdrs(
+                        "POST",
+                        "/v1/ai-connections/test",
+                        extra={
+                            BYOK_PROVIDER_HEADER: "gemini",
+                            BYOK_MODEL_HEADER: "gemini-2.5-flash-lite",
+                            BYOK_API_KEY_HEADER: BYOK_SECRET_CANARY,
+                            BYOK_CONSENT_ACK_HEADER: "true",
+                        },
+                    ).items()
+                    if k.lower() != "x-workspace-id"
+                }
+                r_no_ws = client.post("/v1/ai-connections/test", headers=no_ws_hdrs, json={})
+                assert r_no_ws.status_code == 200, r_no_ws.text
+                assert r_no_ws.json()["ok"] is True
+
                 # Error classifications on /v1/ai-connections/test
                 for forced_err, expected_code in (
                     ((401, f"Invalid key {BYOK_SECRET_CANARY}"), "AI_AUTH_INVALID"),

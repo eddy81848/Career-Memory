@@ -109,6 +109,9 @@ export function AiConnectionModal({
   const [isDisconnecting, setIsDisconnecting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [discoveredModelsByProvider, setDiscoveredModelsByProvider] = useState<
+    Partial<Record<AiProviderId, string[]>>
+  >({});
 
   const activePreset = useMemo(
     () =>
@@ -117,6 +120,29 @@ export function AiConnectionModal({
       DEFAULT_AI_PROVIDER_PRESETS[0],
     [presets, selectedProvider]
   );
+
+  const discoveredForProvider = useMemo(
+    () => discoveredModelsByProvider[selectedProvider] ?? [],
+    [discoveredModelsByProvider, selectedProvider]
+  );
+
+  const mergedModels = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const m of activePreset.models) {
+      if (!seen.has(m)) {
+        seen.add(m);
+        list.push(m);
+      }
+    }
+    for (const m of discoveredForProvider) {
+      if (!seen.has(m)) {
+        seen.add(m);
+        list.push(m);
+      }
+    }
+    return list;
+  }, [activePreset.models, discoveredForProvider]);
 
   const prevOpenRef = useRef<boolean>(false);
 
@@ -132,6 +158,7 @@ export function AiConnectionModal({
       setConsentStorage(false);
       setErrorMessage(null);
       setSuccessMessage(null);
+      setDiscoveredModelsByProvider({});
       return;
     }
 
@@ -217,6 +244,13 @@ export function AiConnectionModal({
     setIsSubmitting(false);
 
     if (!res.ok) {
+      if (res.available_models && res.available_models.length > 0) {
+        const discovered = res.available_models;
+        setDiscoveredModelsByProvider((prev) => ({
+          ...prev,
+          [selectedProvider]: discovered,
+        }));
+      }
       setErrorMessage(res.message);
       return;
     }
@@ -382,7 +416,48 @@ export function AiConnectionModal({
             role="alert"
             data-testid="ai-config-error"
           >
-            {errorMessage}
+            <div>{errorMessage}</div>
+            {discoveredForProvider.length > 0 && (
+              <div
+                data-testid="ai-discovered-models"
+                style={{
+                  marginTop: 8,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <span style={{ fontSize: "0.78rem", fontWeight: 500 }}>
+                  이 API 키로 사용 가능한 모델 (클릭하여 선택):
+                </span>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {discoveredForProvider.map((modelName) => (
+                    <button
+                      key={modelName}
+                      type="button"
+                      className="mono"
+                      data-testid={`ai-discovered-model-${modelName}`}
+                      onClick={() => {
+                        setSelectedModel(modelName);
+                        setCustomModel("");
+                        setErrorMessage(null);
+                      }}
+                      style={{
+                        padding: "3px 8px",
+                        fontSize: "0.75rem",
+                        borderRadius: 6,
+                        border: "1px solid currentColor",
+                        background: "rgba(255, 255, 255, 0.7)",
+                        color: "inherit",
+                        cursor: "pointer",
+                      }}
+                    >
+                      {modelName}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -477,12 +552,20 @@ export function AiConnectionModal({
                 setErrorMessage(null);
               }}
             >
-              {activePreset.models.map((modelName) => (
-                <option key={modelName} value={modelName}>
-                  {modelName}
-                  {modelName === activePreset.default_model ? " (기본 추천)" : ""}
-                </option>
-              ))}
+              {mergedModels.map((modelName) => {
+                const isPresetDefault = modelName === activePreset.default_model;
+                const isDiscoveredOnly = !activePreset.models.includes(modelName);
+                return (
+                  <option key={modelName} value={modelName}>
+                    {modelName}
+                    {isPresetDefault
+                      ? " (기본 추천)"
+                      : isDiscoveredOnly
+                      ? " (계정 확인됨)"
+                      : ""}
+                  </option>
+                );
+              })}
               <option value={CUSTOM_MODEL_OPTION}>직접 입력...</option>
             </select>
 
@@ -491,7 +574,7 @@ export function AiConnectionModal({
                 type="text"
                 className="text-input mono"
                 data-testid="ai-custom-model-input"
-                placeholder="예: gemini-2.5-pro 또는 모델 식별자"
+                placeholder="예: gemini-3.5-flash-lite 또는 모델 식별자"
                 value={customModel}
                 autoComplete="off"
                 spellCheck={false}

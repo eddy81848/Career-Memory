@@ -46,6 +46,7 @@ export interface SaveAiConfigErrorResponse {
   ok: false;
   error_code: string;
   message: string;
+  available_models?: string[];
 }
 
 export type SaveAiConfigResult =
@@ -102,30 +103,34 @@ export const DEFAULT_AI_PROVIDER_PRESETS: AiProviderPreset[] = [
   {
     provider: "gemini",
     label: "Google Gemini (AI Studio)",
-    default_model: "gemini-2.5-flash",
-    models: ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"],
-    free_tier_hint: "무료 티어 제공 · Google AI Studio에서 바로 발급",
+    default_model: "gemini-3.5-flash-lite",
+    models: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"],
+    free_tier_hint: "분당 25만 토큰 · 한국어·JSON 안정성 최상",
   },
   {
     provider: "groq",
     label: "Groq",
     default_model: "llama-3.3-70b-versatile",
-    models: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b"],
-    free_tier_hint: "무료 개발자 티어 · 빠른 응답 속도",
+    models: [
+      "llama-3.3-70b-versatile",
+      "openai/gpt-oss-120b",
+      "llama-3.1-8b-instant",
+    ],
+    free_tier_hint: "일 1,000회 · 초고속 응답",
   },
   {
     provider: "cerebras",
     label: "Cerebras",
-    default_model: "llama-3.3-70b",
-    models: ["llama-3.3-70b", "llama3.1-8b", "qwen-3-32b"],
-    free_tier_hint: "무료 개발자 티어 · 초고속 토큰 생성",
+    default_model: "gpt-oss-120b",
+    models: ["gpt-oss-120b", "qwen-3.8-27b"],
+    free_tier_hint: "일 100만 토큰 · 초고속 추론",
   },
   {
     provider: "openai",
     label: "OpenAI",
-    default_model: "gpt-4o-mini",
-    models: ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1-nano"],
-    free_tier_hint: "선불 크레딧 기반 · 경량 모델 소액 사용 가능",
+    default_model: "gpt-4.1-mini",
+    models: ["gpt-4.1-mini", "gpt-4o-mini"],
+    free_tier_hint: "OpenAI Platform API 키 사용",
   },
 ];
 

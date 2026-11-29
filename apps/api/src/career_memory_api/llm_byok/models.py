@@ -60,7 +60,7 @@ class ByokProvider(StrEnum):
     OPENAI = "openai"
 
 
-# Strictly hardcoded official HTTPS Chat Completions URLs (SSRF allowlist — never user-configurable).
+# Strictly hardcoded official HTTPS Chat Completions & Models URLs (SSRF allowlist — never user-configurable).
 BYOK_PROVIDER_ENDPOINTS: dict[ByokProvider, str] = {
     ByokProvider.GEMINI: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     ByokProvider.GROQ: "https://api.groq.com/openai/v1/chat/completions",
@@ -68,20 +68,29 @@ BYOK_PROVIDER_ENDPOINTS: dict[ByokProvider, str] = {
     ByokProvider.OPENAI: "https://api.openai.com/v1/chat/completions",
 }
 
-ALLOWED_BYOK_ENDPOINT_URLS: frozenset[str] = frozenset(BYOK_PROVIDER_ENDPOINTS.values())
+BYOK_PROVIDER_MODELS_ENDPOINTS: dict[ByokProvider, str] = {
+    ByokProvider.GEMINI: "https://generativelanguage.googleapis.com/v1beta/openai/models",
+    ByokProvider.GROQ: "https://api.groq.com/openai/v1/models",
+    ByokProvider.CEREBRAS: "https://api.cerebras.ai/v1/models",
+    ByokProvider.OPENAI: "https://api.openai.com/v1/models",
+}
+
+ALLOWED_BYOK_ENDPOINT_URLS: frozenset[str] = frozenset(
+    (*BYOK_PROVIDER_ENDPOINTS.values(), *BYOK_PROVIDER_MODELS_ENDPOINTS.values())
+)
 
 BYOK_PROVIDER_DEFAULT_MODELS: dict[ByokProvider, str] = {
-    ByokProvider.GEMINI: "gemini-2.5-flash-lite",
+    ByokProvider.GEMINI: "gemini-3.5-flash-lite",
     ByokProvider.GROQ: "llama-3.3-70b-versatile",
-    ByokProvider.CEREBRAS: "qwen-3-32b",
-    ByokProvider.OPENAI: "gpt-4o-mini",
+    ByokProvider.CEREBRAS: "gpt-oss-120b",
+    ByokProvider.OPENAI: "gpt-4.1-mini",
 }
 
 BYOK_PROVIDER_PRESET_MODELS: dict[ByokProvider, tuple[str, ...]] = {
-    ByokProvider.GEMINI: ("gemini-2.5-flash-lite", "gemini-2.5-flash"),
+    ByokProvider.GEMINI: ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"),
     ByokProvider.GROQ: ("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "llama-3.1-8b-instant"),
-    ByokProvider.CEREBRAS: ("qwen-3-32b", "llama-3.3-70b"),
-    ByokProvider.OPENAI: ("gpt-4o-mini", "gpt-4.1-mini"),
+    ByokProvider.CEREBRAS: ("gpt-oss-120b", "qwen-3.8-27b"),
+    ByokProvider.OPENAI: ("gpt-4.1-mini", "gpt-4o-mini"),
 }
 
 
@@ -387,6 +396,7 @@ class AiConnectionTestResponse(BaseModel):
     latency_ms: int = Field(..., ge=0)
     error_code: str | None = None
     message: str
+    available_models: list[str] = Field(default_factory=list)
 
 
 class ByokFactExtractionRequest(BaseModel):
@@ -418,6 +428,7 @@ __all__ = [
     "BYOK_PROVIDER_DEFAULT_MODELS",
     "BYOK_PROVIDER_ENDPOINTS",
     "BYOK_PROVIDER_HEADER",
+    "BYOK_PROVIDER_MODELS_ENDPOINTS",
     "BYOK_PROVIDER_PRESET_MODELS",
     "AiConnectionTestResponse",
     "ByokErrorCode",

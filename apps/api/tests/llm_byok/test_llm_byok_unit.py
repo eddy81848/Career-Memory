@@ -225,7 +225,7 @@ def test_header_parsing_consent_enforcement_and_validation() -> None:
     assert valid.present is True
     assert valid.config is not None
     assert valid.config.provider is ByokProvider.CEREBRAS
-    assert valid.config.model == "qwen-3-32b"
+    assert valid.config.model == "gpt-oss-120b"
 
 
 def test_json_extraction_variants() -> None:
@@ -372,3 +372,64 @@ def test_ai_connections_test_route_headers_body_consent_and_no_openapi_leak() ->
     assert r_hdr.json()["provider"] == "groq"
     assert "gsk_header_secret_12345" not in r_hdr.text
     assert calls[-1] == BYOK_PROVIDER_ENDPOINTS[ByokProvider.GROQ]
+
+
+def test_test_connection_404_triggers_live_models_discovery_and_filters_non_chat() -> None:
+    from career_memory_api.llm_byok import BYOK_PROVIDER_MODELS_ENDPOINTS
+
+    seen_calls: list[tuple[str, bytes]] = []
+    secret_key = "AIzaSyLiveDiscoverySecret987654"
+
+    def _transport(
+        url: str, headers: dict[str, str], body: bytes, timeout: float
+    ) -> ByokWireResponse:
+        del timeout
+        assert headers["Authorization"] == f"Bearer {secret_key}"
+        seen_calls.append((url, body))
+        if url == BYOK_PROVIDER_ENDPOINTS[ByokProvider.GEMINI]:
+            return ByokWireResponse(
+                404,
+                b'{"error":{"message":"models/gemini-old is not found"}}',
+            )
+        if url == BYOK_PROVIDER_MODELS_ENDPOINTS[ByokProvider.GEMINI]:
+            assert body == b""
+            return ByokWireResponse(
+                200,
+                json.dumps(
+                    {
+                        "object": "list",
+                        "data": [
+                            {"id": "models/text-embedding-004"},
+                            {"id": "models/gemma-3-27b-it"},
+                            {"id": "models/imagen-3.0-generate"},
+                            {"id": "models/gemini-3.5-flash-lite"},
+                            {"id": "models/gemini-3.8-flash"},
+                            {"id": "models/gemini-3.5-flash-lite"},
+                            {"id": "invalid model id!"},
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    client = ByokOpenAiCompatibleClient(wire_transport=_transport)
+    cfg = ByokLlmConfig(
+        provider=ByokProvider.GEMINI,
+        model="gemini-old",
+        api_key=secret_key,
+        consent_acknowledged=True,
+    )
+    res = client.test_connection(cfg)
+    assert res.ok is False
+    assert res.error_code == ByokErrorCode.AI_MODEL_NOT_FOUND.value
+    assert secret_key not in res.message
+    assert "gemini-old" in res.message
+    assert res.available_models == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemma-3-27b-it",
+    ]
+    assert seen_calls == [
+        (BYOK_PROVIDER_ENDPOINTS[ByokProvider.GEMINI], seen_calls[0][1]),
+        (BYOK_PROVIDER_MODELS_ENDPOINTS[ByokProvider.GEMINI], b""),
+    ]

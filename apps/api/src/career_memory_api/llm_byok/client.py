@@ -16,16 +16,42 @@ from urllib.parse import urlsplit
 
 from .models import (
     ALLOWED_BYOK_ENDPOINT_URLS,
+    BYOK_PROVIDER_MODELS_ENDPOINTS,
+    _MODEL_ID_RE,
     AiConnectionTestResponse,
     ByokErrorCode,
     ByokLlmConfig,
     ByokLlmError,
+    ByokProvider,
     redact_byok_secrets,
 )
 
 DEFAULT_BYOK_TIMEOUT_SECONDS = 20.0
 DEFAULT_BYOK_TEST_TIMEOUT_SECONDS = 12.0
+DEFAULT_BYOK_MODELS_TIMEOUT_SECONDS = 8.0
 DEFAULT_BYOK_MAX_RESPONSE_BYTES = 512 * 1024
+_MAX_DISCOVERED_MODELS = 15
+
+_NON_CHAT_MODEL_SUBSTRINGS: tuple[str, ...] = (
+    "embed",
+    "whisper",
+    "tts",
+    "dall-e",
+    "imagen",
+    "audio",
+    "moderation",
+    "realtime",
+    "transcribe",
+    "guard",
+    "veo",
+    "lyria",
+    "aqa",
+    "babbage",
+    "davinci",
+    "rerank",
+    "computer-use",
+    "deep-research",
+)
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
@@ -100,13 +126,14 @@ def urllib_byok_wire_transport(
     *,
     max_bytes: int = DEFAULT_BYOK_MAX_RESPONSE_BYTES,
 ) -> ByokWireResponse:
-    """Default stdlib TLS-verified, redirect-blocked HTTP POST transport for BYOK providers."""
+    """Default stdlib TLS-verified, redirect-blocked HTTP GET/POST transport for BYOK providers."""
     safe_url = assert_allowlisted_byok_url(url)
+    is_get = len(body_bytes) == 0
     req = urllib.request.Request(
         safe_url,
-        data=body_bytes,
+        data=None if is_get else body_bytes,
         headers=headers,
-        method="POST",
+        method="GET" if is_get else "POST",
     )
     ssl_ctx = ssl.create_default_context()
     opener = urllib.request.build_opener(
@@ -520,6 +547,90 @@ class ByokOpenAiCompatibleClient:
             total_tokens=total_tok,
         )
 
+    def list_available_models(
+        self,
+        config: ByokLlmConfig,
+        *,
+        timeout_seconds: float = DEFAULT_BYOK_MODELS_TIMEOUT_SECONDS,
+    ) -> list[str]:
+        """Query the allowlisted provider ``/models`` endpoint and return chat-capable model IDs."""
+        models_url = BYOK_PROVIDER_MODELS_ENDPOINTS.get(config.provider)
+        if not models_url:
+            return []
+
+        headers = {
+            "Authorization": f"Bearer {config.api_key}",
+            "Accept": "application/json",
+            "User-Agent": "CareerMemory-BYOK/1.0",
+        }
+        resp = self._send(
+            url=models_url,
+            headers=headers,
+            body_bytes=b"",
+            timeout_seconds=timeout_seconds,
+            api_key=config.api_key,
+        )
+        if resp.status_code < 200 or resp.status_code >= 300:
+            return []
+
+        try:
+            payload = json.loads(resp.body.decode("utf-8", errors="replace"))
+        except ValueError:
+            return []
+        if not isinstance(payload, Mapping):
+            return []
+
+        raw_items = payload.get("data")
+        if not isinstance(raw_items, list):
+            raw_items = payload.get("models")
+        if not isinstance(raw_items, list):
+            return []
+
+        seen: set[str] = set()
+        candidates: list[str] = []
+        for entry in raw_items:
+            raw_id: Any = None
+            if isinstance(entry, Mapping):
+                raw_id = entry.get("id") or entry.get("name")
+            elif isinstance(entry, str):
+                raw_id = entry
+            if not isinstance(raw_id, str):
+                continue
+
+            cleaned = raw_id.strip()
+            if cleaned.startswith("models/"):
+                cleaned = cleaned[len("models/") :]
+            if not cleaned or not _MODEL_ID_RE.match(cleaned):
+                continue
+
+            lower = cleaned.lower()
+            if any(substr in lower for substr in _NON_CHAT_MODEL_SUBSTRINGS):
+                continue
+            if cleaned in seen:
+                continue
+            seen.add(cleaned)
+            candidates.append(cleaned)
+
+        if config.provider is ByokProvider.GEMINI:
+            candidates.sort(
+                key=lambda m: (
+                    0 if m.lower().startswith("gemini-") else 1,
+                    0 if "flash" in m.lower() else 1,
+                    1 if ("preview" in m.lower() or "exp" in m.lower()) else 0,
+                )
+            )
+        elif config.provider is ByokProvider.OPENAI:
+            candidates.sort(
+                key=lambda m: (
+                    0
+                    if m.lower().startswith(("gpt-4.1", "gpt-4o", "gpt-5", "o4-", "o3-"))
+                    else 1,
+                    1 if re.search(r"-202\d-", m) else 0,
+                )
+            )
+
+        return candidates[:_MAX_DISCOVERED_MODELS]
+
     def test_connection(
         self,
         config: ByokLlmConfig,
@@ -551,6 +662,17 @@ class ByokOpenAiCompatibleClient:
                 exc.error_code,
                 redact_byok_secrets(exc.message, api_key=config.api_key),
             )
+            discovered: list[str] = []
+            if exc.error_code is ByokErrorCode.AI_MODEL_NOT_FOUND:
+                try:
+                    discovered = self.list_available_models(config)
+                except Exception:  # noqa: BLE001
+                    discovered = []
+                if discovered:
+                    safe_msg = (
+                        f"요청한 모델({config.model})을 찾을 수 없습니다. "
+                        "아래 사용 가능한 모델 중 하나를 선택해 주세요."
+                    )
             return AiConnectionTestResponse(
                 ok=False,
                 provider=config.provider.value,
@@ -558,6 +680,7 @@ class ByokOpenAiCompatibleClient:
                 latency_ms=elapsed_ms,
                 error_code=exc.error_code.value,
                 message=safe_msg,
+                available_models=discovered,
             )
 
 

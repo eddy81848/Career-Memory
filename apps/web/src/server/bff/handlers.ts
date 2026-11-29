@@ -1292,12 +1292,28 @@ export async function handleSaveAiConfig(
           nestedError.message.trim()) ||
         "API 키 연결 확인에 실패했습니다.";
 
+      const availableModels = Array.isArray(data?.available_models)
+        ? data.available_models
+            .filter(
+              (m): m is string =>
+                typeof m === "string" &&
+                m.trim().length > 0 &&
+                m.trim().length <= 80 &&
+                /^[A-Za-z0-9._:/-]+$/.test(m.trim())
+            )
+            .map((m) => m.trim())
+            .slice(0, 15)
+        : [];
+
       return jsonPrivateResponse(
         {
           ok: false,
           error_code: errorCode,
           message,
           latency_ms: upstreamLatency,
+          ...(availableModels.length > 0
+            ? { available_models: availableModels }
+            : {}),
         },
         400,
         setCookies,

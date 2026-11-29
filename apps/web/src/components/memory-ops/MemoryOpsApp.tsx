@@ -39,6 +39,7 @@ import { MemoryOpsScenarioBar } from "./MemoryOpsScenarioBar";
 import { MemorySearchPanel } from "./MemorySearchPanel";
 import { QuotaBudgetBanner } from "./QuotaBudgetBanner";
 import { SourceDeletionModal } from "./SourceDeletionModal";
+import { BrandMark } from "@/components/ui/brand-mark";
 
 export interface MemoryOpsAppProps {
   adapter?: MemoryOpsAdapter;
@@ -524,9 +525,7 @@ export function MemoryOpsApp({
         <div className="page-header__inner page-header__inner--wide">
           <div className="page-header__nav-row">
             <div className="brand-row">
-              <span className="brand-mark" aria-hidden="true">
-                CM
-              </span>
+              <BrandMark />
               <div>
                 <p className="brand-kicker">Career Memory</p>
                 <h1 className="page-title">통합 검색 및 저장소 관리</h1>

@@ -928,17 +928,10 @@ body {
 }
 
 .brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-sm);
-  background: var(--accent-primary);
-  color: #ffffff;
-  font-weight: 600;
-  font-size: var(--text-xs);
-  letter-spacing: 0.04em;
+  display: inline-block;
+  width: 24px;
+  height: 24px;
+  color: var(--text-primary);
   flex-shrink: 0;
 }
 

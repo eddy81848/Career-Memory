@@ -34,6 +34,7 @@ import { EventInboxApp } from "./event-review/EventInboxApp";
 import { ImportStatusPanel } from "./ImportStatusPanel";
 import { PrototypeScenarioBar } from "./PrototypeScenarioBar";
 import { RepositorySelector } from "./RepositorySelector";
+import { BrandMark } from "@/components/ui/brand-mark";
 
 export interface ImportJourneyAppProps {
   /** Optional injected adapter for testing or future contract implementation. */
@@ -989,9 +990,7 @@ export function ImportJourneyApp({
           >
             <div className="page-header__nav-row">
               <div className="brand-row">
-                <span className="brand-mark" aria-hidden="true">
-                  CM
-                </span>
+                <BrandMark />
                 <div>
                   <p className="brand-kicker">Career Memory</p>
                   <h1 className="page-title">GitHub 프로젝트 불러오기</h1>

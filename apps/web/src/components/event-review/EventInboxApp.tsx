@@ -43,6 +43,7 @@ import { EventDetailPanel } from "./EventDetailPanel";
 import { EventReviewScenarioBar } from "./EventReviewScenarioBar";
 import { MergeConfirmModal } from "./MergeConfirmModal";
 import { SplitEventModal } from "./SplitEventModal";
+import { BrandMark } from "@/components/ui/brand-mark";
 
 export interface EventInboxAppProps {
   adapter?: EventReviewAdapter;
@@ -1073,9 +1074,7 @@ export function EventInboxApp({
         <div className="page-header__inner page-header__inner--wide">
           <div className="page-header__nav-row">
             <div className="brand-row">
-              <span className="brand-mark" aria-hidden="true">
-                CM
-              </span>
+              <BrandMark />
               <div>
                 <p className="brand-kicker">Career Memory</p>
                 <h1 className="page-title">경력 이벤트 검토</h1>

@@ -46,6 +46,7 @@ import type {
   ClaimReviewWorkspaceGuard,
 } from "@/domain/claim-review-models";
 import type { MemoryOpsScenarioId } from "@/domain/memory-ops-models";
+import { BrandMark } from "@/components/ui/brand-mark";
 
 export type FullstackRouteView =
   | "import"
@@ -372,9 +373,7 @@ function LivePg18Container({
         <div className="saas-topbar__inner">
           <div className="saas-topbar__left">
             <Link href="/" className="saas-topbar__brand">
-              <span className="brand-mark" aria-hidden="true">
-                CM
-              </span>
+              <BrandMark />
               <span>Career Memory</span>
             </Link>
             <span className="saas-topbar__divider" aria-hidden="true" />
@@ -749,9 +748,7 @@ function HostedBffContainer({
           <Card>
             <CardHeader>
               <div className="brand-row" style={{ marginBottom: 8 }}>
-                <span className="brand-mark" aria-hidden="true">
-                  CM
-                </span>
+                <BrandMark />
                 <div className="section-header__title-wrap">
                   <CardTitle>Career Memory 시작하기</CardTitle>
                   <InfoTooltip
@@ -803,9 +800,7 @@ function HostedBffContainer({
         <div className="saas-topbar__inner">
           <div className="saas-topbar__left">
             <Link href="/" className="saas-topbar__brand">
-              <span className="brand-mark" aria-hidden="true">
-                CM
-              </span>
+              <BrandMark />
               <span>Career Memory</span>
             </Link>
             <span className="saas-topbar__divider" aria-hidden="true" />

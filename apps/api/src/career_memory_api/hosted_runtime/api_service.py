@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import contextvars
+import re
+import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
@@ -65,7 +71,10 @@ from career_memory_api.edge_guard.models import (
 )
 from career_memory_api.exports import PostgresExportService, create_exports_router
 from career_memory_api.facts import PostgresFactService, create_facts_router
-from career_memory_api.fullstack_runtime.models import BootstrapResourceSummary
+from career_memory_api.fullstack_runtime.models import (
+    BootstrapResourceSummary,
+    ResourceCountSource,
+)
 from career_memory_api.fullstack_runtime.runtime_stack import (
     PooledPostgresProvenanceMetadataStore,
 )
@@ -79,6 +88,7 @@ from career_memory_api.github_connect import (
 )
 from career_memory_api.github_connect.ports import GitHubCredentialProviderPort
 from career_memory_api.github_provider.import_client import HttpGitHubImportClient
+from career_memory_api.github_provider.models import GitHubProviderError
 from career_memory_api.github_provider.resolver_adapter import GitHubResolverContentFetcher
 from career_memory_api.github_provider.transport import (
     GITHUB_API_ALLOWED_HOSTS,
@@ -163,6 +173,57 @@ def _session_error_response(
 
 HOSTED_GITHUB_PUBLIC_SECRET_REF = "hosted:github-public-read:v1"
 EPHEMERAL_GITHUB_PUBLIC_TOKEN_HEADER = "X-CM-GitHub-Public-Token"
+REPO_SUMMARY_CACHE_TTL_SECONDS = 600.0
+REPO_SUMMARY_PER_REPO_BUDGET_SECONDS = 2.0
+
+_GITHUB_OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GITHUB_LINK_LAST_RE = re.compile(r'<([^>]+)>\s*;\s*rel="last"')
+_REQUEST_EPHEMERAL_GITHUB_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "cm_request_ephemeral_github_token", default=None
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedRepoGitHubSummary:
+    """In-process TTL-cached public GitHub repo metadata & optional count estimates (no raw content)."""
+
+    fetched_at_monotonic: float
+    default_branch: str
+    description: str
+    primary_language: str
+    last_pushed_at: str | None
+    has_estimates: bool
+    estimated_commits: int | None
+    estimated_pull_requests: int | None
+
+
+def _parse_github_last_page_count(
+    parsed_json: Any,
+    link_header: str | None,
+) -> int | None:
+    """Derive total count from GitHub ``per_page=1`` response using ``Link: rel="last"``."""
+    if link_header:
+        match = _GITHUB_LINK_LAST_RE.search(link_header)
+        if match is not None:
+            qs = parse_qs(urlsplit(match.group(1).strip()).query)
+            page_vals = qs.get("page")
+            if page_vals:
+                try:
+                    page_num = int(page_vals[-1])
+                    if page_num >= 0:
+                        return page_num
+                except ValueError:
+                    pass
+    if isinstance(parsed_json, list):
+        return len(parsed_json)
+    return None
+
+
+def _sanitize_ephemeral_github_token(raw: str | None) -> str | None:
+    cleaned = (raw or "").strip()
+    if cleaned and len(cleaned) <= 512 and not any(ch.isspace() for ch in cleaned):
+        return cleaned
+    return None
 
 
 def _guard_access_resolver(request: Request) -> WorkspaceAccessContext:
@@ -259,6 +320,12 @@ class HostedApiRuntime:
             if config.github_public_read_token and config.github_public_read_token.strip()
             else None
         )
+        self._repo_summary_cache_lock = threading.Lock()
+        self._repo_summary_cache: dict[str, _CachedRepoGitHubSummary] = {}
+        self._repo_summary_cache_ttl_seconds = REPO_SUMMARY_CACHE_TTL_SECONDS
+        self._repo_summary_budget_seconds = REPO_SUMMARY_PER_REPO_BUDGET_SECONDS
+        self._monotonic_clock: Callable[[], float] = time.monotonic
+        self._utc_now: Callable[[], datetime] = lambda: datetime.now(UTC)
         self.cache_registry = EphemeralCacheRegistry()
         self.pause_controller = pause_controller or ManualEdgePauseController()
 
@@ -428,6 +495,159 @@ class HostedApiRuntime:
             allowed_api_prefixes=DEFAULT_ALLOWED_API_PREFIXES | frozenset({"/v1/dev"}),
         )
 
+    def _fetch_repo_github_summary(
+        self,
+        repository_full_name: str,
+        *,
+        need_estimates: bool,
+    ) -> _CachedRepoGitHubSummary:
+        """Fetch non-raw public GitHub repo metadata & optional counts with 10m TTL cache and 2s budget."""
+        repo_key = repository_full_name.strip().lower()
+        now_mono = self._monotonic_clock()
+        with self._repo_summary_cache_lock:
+            cached = self._repo_summary_cache.get(repo_key)
+            if (
+                cached is not None
+                and (now_mono - cached.fetched_at_monotonic) < self._repo_summary_cache_ttl_seconds
+                and (not need_estimates or cached.has_estimates)
+            ):
+                return cached
+
+        if not _GITHUB_OWNER_REPO_RE.match(repository_full_name.strip()):
+            return _CachedRepoGitHubSummary(
+                fetched_at_monotonic=now_mono,
+                default_branch="",
+                description="",
+                primary_language="",
+                last_pushed_at=None,
+                has_estimates=False,
+                estimated_commits=None,
+                estimated_pull_requests=None,
+            )
+
+        owner, repo = repository_full_name.strip().split("/", 1)
+        deadline = self._monotonic_clock() + self._repo_summary_budget_seconds
+        has_token = bool(self._resolve_github_token(HOSTED_GITHUB_PUBLIC_SECRET_REF))
+        token_ref = HOSTED_GITHUB_PUBLIC_SECRET_REF if has_token else None
+
+        default_branch = cached.default_branch if cached is not None else ""
+        description = cached.description if cached is not None else ""
+        primary_language = cached.primary_language if cached is not None else ""
+        last_pushed_at = cached.last_pushed_at if cached is not None else None
+        meta_fetched = (
+            cached is not None
+            and (now_mono - cached.fetched_at_monotonic) < self._repo_summary_cache_ttl_seconds
+        )
+        any_success = meta_fetched
+
+        # 1. GET /repos/{owner}/{repo} for description, primary_language, default_branch, pushed_at
+        if not meta_fetched:
+            remaining = deadline - self._monotonic_clock()
+            if remaining > 0.05:
+                try:
+                    repo_data, _ = self.github_transport.get_json(
+                        f"https://api.github.com/repos/{owner}/{repo}",
+                        token_secret_ref=token_ref,
+                        timeout_seconds=max(0.1, min(remaining, 1.5)),
+                        max_bytes=256 * 1024,
+                        require_credentials=False,
+                    )
+                    if isinstance(repo_data, dict):
+                        raw_desc = repo_data.get("description")
+                        description = (
+                            raw_desc.strip()[:500]
+                            if isinstance(raw_desc, str) and raw_desc.strip()
+                            else ""
+                        )
+                        raw_lang = repo_data.get("language")
+                        primary_language = (
+                            raw_lang.strip()[:64]
+                            if isinstance(raw_lang, str) and raw_lang.strip()
+                            else ""
+                        )
+                        raw_branch = repo_data.get("default_branch")
+                        default_branch = (
+                            raw_branch.strip()[:128]
+                            if isinstance(raw_branch, str) and raw_branch.strip()
+                            else ""
+                        )
+                        raw_pushed = repo_data.get("pushed_at")
+                        last_pushed_at = (
+                            raw_pushed.strip()[:64]
+                            if isinstance(raw_pushed, str) and raw_pushed.strip()
+                            else None
+                        )
+                        any_success = True
+                except Exception:  # noqa: BLE001
+                    pass
+
+        estimated_commits: int | None = cached.estimated_commits if (cached and meta_fetched) else None
+        estimated_prs: int | None = cached.estimated_pull_requests if (cached and meta_fetched) else None
+        estimates_attempted = False
+
+        # 2. If not imported yet, estimate recent-12m commits and total PRs via per_page=1 + Link rel="last"
+        if need_estimates:
+            remaining = deadline - self._monotonic_clock()
+            if remaining > 0.05:
+                estimates_attempted = True
+                since_dt = self._utc_now() - timedelta(days=365)
+                since_iso = since_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                try:
+                    commits_json, commits_resp = self.github_transport.get_json(
+                        f"https://api.github.com/repos/{owner}/{repo}/commits?since={since_iso}&per_page=1",
+                        token_secret_ref=token_ref,
+                        timeout_seconds=max(0.1, min(remaining, 1.2)),
+                        max_bytes=256 * 1024,
+                        require_credentials=False,
+                    )
+                    estimated_commits = _parse_github_last_page_count(
+                        commits_json, commits_resp.get_header("Link")
+                    )
+                    if estimated_commits is not None:
+                        any_success = True
+                except GitHubProviderError as exc:
+                    if exc.http_status == 409:
+                        estimated_commits = 0
+                        any_success = True
+                except Exception:  # noqa: BLE001
+                    pass
+
+            remaining = deadline - self._monotonic_clock()
+            if remaining > 0.05:
+                estimates_attempted = True
+                try:
+                    prs_json, prs_resp = self.github_transport.get_json(
+                        f"https://api.github.com/repos/{owner}/{repo}/pulls?state=all&per_page=1",
+                        token_secret_ref=token_ref,
+                        timeout_seconds=max(0.1, min(remaining, 1.2)),
+                        max_bytes=256 * 1024,
+                        require_credentials=False,
+                    )
+                    estimated_prs = _parse_github_last_page_count(
+                        prs_json, prs_resp.get_header("Link")
+                    )
+                    if estimated_prs is not None:
+                        any_success = True
+                except Exception:  # noqa: BLE001
+                    pass
+
+        entry = _CachedRepoGitHubSummary(
+            fetched_at_monotonic=self._monotonic_clock(),
+            default_branch=default_branch,
+            description=description,
+            primary_language=primary_language,
+            last_pushed_at=last_pushed_at,
+            has_estimates=estimates_attempted and (
+                estimated_commits is not None or estimated_prs is not None
+            ),
+            estimated_commits=estimated_commits,
+            estimated_pull_requests=estimated_prs,
+        )
+        if any_success:
+            with self._repo_summary_cache_lock:
+                self._repo_summary_cache[repo_key] = entry
+        return entry
+
     def build_session_payload(
         self,
         *,
@@ -435,96 +655,234 @@ class HostedApiRuntime:
         workspace_name: str,
         user_display_name: str,
         user_email: str,
+        ephemeral_github_token: str | None = None,
     ) -> HostedSessionPayload:
-        """Read-only SELECT query building the ``GET /v1/session`` payload under RLS."""
-        accounts = self.github_connect_service.list_source_accounts(access)
-        active_acct = next((a for a in accounts if a.status == "ACTIVE"), None)
-        resources_raw = self.github_connect_service.list_source_resources(access)
+        """Read-only batched SELECT building ``GET /v1/session`` under RLS (O(1) SQL round-trips)."""
+        connected_account_id: str | None = None
+        github_login = ""
+        default_confirmed_event_id: str | None = None
+        repo_rows: list[tuple[Any, ...]] = []
+
+        # Single pooled transaction for ALL workspace session data (eliminates N+1 recover_latest checkouts).
+        with self.pool.connection() as conn:
+            with workspace_scoped_transaction(conn, access) as cur:
+                cur.execute("SET TRANSACTION READ ONLY")
+                cur.execute(
+                    """
+                    SELECT
+                        (
+                            SELECT sa.id::text
+                            FROM public.source_accounts sa
+                            WHERE sa.workspace_id = %s::uuid
+                              AND sa.status = 'ACTIVE'
+                            ORDER BY sa.created_at DESC, sa.id ASC
+                            LIMIT 1
+                        ) AS active_account_id,
+                        (
+                            SELECT m.username
+                            FROM public.external_identity_mappings m
+                            JOIN public.identities i
+                              ON i.workspace_id = m.workspace_id
+                             AND i.id = m.identity_id
+                            WHERE m.workspace_id = %s::uuid
+                              AND i.canonical_user_id = %s::uuid
+                              AND m.provider = 'GITHUB'
+                              AND m.status = 'VERIFIED'
+                            ORDER BY m.verified_at DESC NULLS LAST, m.created_at ASC
+                            LIMIT 1
+                        ) AS github_login,
+                        (
+                            SELECT we.id::text
+                            FROM public.work_events we
+                            WHERE we.workspace_id = %s::uuid
+                              AND we.status = 'CONFIRMED'
+                            ORDER BY we.updated_at DESC, we.created_at DESC
+                            LIMIT 1
+                        ) AS default_confirmed_event_id
+                    """,
+                    (
+                        access.workspace_id,
+                        access.workspace_id,
+                        access.user_id,
+                        access.workspace_id,
+                    ),
+                )
+                meta_row = cur.fetchone()
+                if meta_row is not None:
+                    connected_account_id = str(meta_row[0]) if meta_row[0] is not None else None
+                    github_login = str(meta_row[1]) if meta_row[1] is not None else ""
+                    default_confirmed_event_id = (
+                        str(meta_row[2]) if meta_row[2] is not None else None
+                    )
+
+                cur.execute(
+                    """
+                    SELECT
+                        sr.id::text,
+                        sr.source_account_id::text,
+                        sr.provider_resource_id,
+                        sr.name,
+                        sr.canonical_url,
+                        sr.visibility,
+                        sr.status,
+                        EXISTS (
+                            SELECT 1
+                            FROM public.deletion_jobs dj
+                            WHERE dj.workspace_id = sr.workspace_id
+                              AND dj.source_resource_id = sr.id
+                              AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+                        ) AS has_deletion_fence,
+                        latest_run.id::text AS latest_sync_run_id,
+                        latest_run.status AS latest_sync_run_status,
+                        latest_run.processing_status AS latest_processing_status,
+                        COALESCE(latest_run.import_ready, false) AS latest_import_ready,
+                        EXISTS (
+                            SELECT 1
+                            FROM public.sync_runs ok_run
+                            WHERE ok_run.workspace_id = sr.workspace_id
+                              AND ok_run.source_resource_id = sr.id
+                              AND ok_run.status = 'SUCCESS'
+                        ) AS has_successful_import,
+                        COALESCE(obj_counts.commit_count, 0)::integer AS imported_commits,
+                        COALESCE(obj_counts.pr_count, 0)::integer AS imported_prs
+                    FROM public.source_resources sr
+                    LEFT JOIN LATERAL (
+                        SELECT
+                            r.id,
+                            r.status,
+                            r.processing_status,
+                            r.import_ready
+                        FROM public.sync_runs r
+                        WHERE r.workspace_id = sr.workspace_id
+                          AND r.source_resource_id = sr.id
+                        ORDER BY
+                            CASE WHEN r.status IN ('PENDING', 'RUNNING') THEN 0 ELSE 1 END ASC,
+                            r.last_terminal_transition_at DESC NULLS LAST,
+                            r.created_at DESC
+                        LIMIT 1
+                    ) latest_run ON true
+                    LEFT JOIN LATERAL (
+                        SELECT
+                            COUNT(*) FILTER (WHERE so.object_type = 'COMMIT')::integer AS commit_count,
+                            COUNT(*) FILTER (WHERE so.object_type = 'PR')::integer AS pr_count
+                        FROM public.source_objects so
+                        WHERE so.workspace_id = sr.workspace_id
+                          AND so.source_resource_id = sr.id
+                          AND so.lifecycle_state = 'ACTIVE'
+                    ) obj_counts ON true
+                    WHERE sr.workspace_id = %s::uuid
+                      AND sr.status <> 'DELETED'
+                    ORDER BY sr.created_at DESC, sr.id ASC
+                    """,
+                    (access.workspace_id,),
+                )
+                repo_rows = list(cur.fetchall())
+
+        # DB connection is now released (connections_in_use == 0) BEFORE any GitHub API metadata calls.
+        tok_reset = _REQUEST_EPHEMERAL_GITHUB_TOKEN.set(
+            _sanitize_ephemeral_github_token(ephemeral_github_token)
+        )
+        try:
+            gh_summaries: dict[str, _CachedRepoGitHubSummary] = {}
+            fetch_targets: list[tuple[str, bool]] = []
+            for r in repo_rows:
+                repo_name = str(r[3])
+                has_fence = bool(r[7])
+                has_success = (not has_fence) and bool(r[12])
+                fetch_targets.append((repo_name, not has_success))
+
+            if len(fetch_targets) == 1:
+                rname, need_est = fetch_targets[0]
+                gh_summaries[rname] = self._fetch_repo_github_summary(
+                    rname, need_estimates=need_est
+                )
+            elif len(fetch_targets) > 1:
+                def _run_fetch(target: tuple[str, bool]) -> tuple[str, _CachedRepoGitHubSummary]:
+                    return target[0], self._fetch_repo_github_summary(
+                        target[0], need_estimates=target[1]
+                    )
+
+                with ThreadPoolExecutor(max_workers=min(4, len(fetch_targets))) as executor:
+                    futures = [
+                        executor.submit(contextvars.copy_context().run, _run_fetch, tgt)
+                        for tgt in fetch_targets
+                    ]
+                    for fut in futures:
+                        try:
+                            rname, summary_obj = fut.result(
+                                timeout=self._repo_summary_budget_seconds + 0.5
+                            )
+                            gh_summaries[rname] = summary_obj
+                        except Exception:  # noqa: BLE001
+                            pass
+        finally:
+            _REQUEST_EPHEMERAL_GITHUB_TOKEN.reset(tok_reset)
 
         resource_summaries: list[BootstrapResourceSummary] = []
-        for res in resources_raw:
-            if res.status == "DELETED":
-                continue
-            latest_id: str | None = None
-            latest_status: str | None = None
-            latest_proc: str | None = None
-            latest_ready = False
-            try:
-                recovered = self.sync_run_service.recover_latest(
-                    access, source_resource_id=res.id
-                )
-                items = recovered.get("items") or []
-                if items:
-                    first = items[0]
-                    latest_id = str(first.get("target_id") or "") or None
-                    imp = first.get("import_status") or {}
-                    latest_status = str(imp.get("status") or "") or None
-                    latest_proc = str(imp.get("processing_status") or "") or None
-                    latest_ready = bool(imp.get("import_ready"))
-            except Exception:  # noqa: BLE001
-                # Deleted or fenced resources conceal status; keep resource summary minimal
-                pass
+        for r in repo_rows:
+            res_id = str(r[0])
+            acct_id = str(r[1])
+            prov_res_id = str(r[2])
+            repo_name = str(r[3])
+            canonical_url = str(r[4])
+            visibility = str(r[5])
+            status = str(r[6])
+            has_fence = bool(r[7])
+            latest_id = None if has_fence else (str(r[8]) if r[8] is not None else None)
+            latest_status = None if has_fence else (str(r[9]) if r[9] is not None else None)
+            latest_proc = None if has_fence else (str(r[10]) if r[10] is not None else None)
+            latest_ready = False if has_fence else bool(r[11])
+            has_success = (not has_fence) and bool(r[12])
+            imported_commits = int(r[13] or 0)
+            imported_prs = int(r[14] or 0)
+
+            gh_info = gh_summaries.get(repo_name)
+            default_branch = gh_info.default_branch if gh_info is not None else ""
+            description = gh_info.description if gh_info is not None else ""
+            primary_language = gh_info.primary_language if gh_info is not None else ""
+            last_pushed_at = gh_info.last_pushed_at if gh_info is not None else None
+
+            estimated_commits: int | None
+            estimated_prs: int | None
+            count_source: ResourceCountSource
+            if has_success:
+                estimated_commits = imported_commits
+                estimated_prs = imported_prs
+                count_source = "IMPORTED"
+            elif gh_info is not None and (
+                gh_info.estimated_commits is not None
+                or gh_info.estimated_pull_requests is not None
+            ):
+                estimated_commits = gh_info.estimated_commits
+                estimated_prs = gh_info.estimated_pull_requests
+                count_source = "GITHUB_ESTIMATE"
+            else:
+                estimated_commits = None
+                estimated_prs = None
+                count_source = "UNKNOWN"
 
             resource_summaries.append(
                 BootstrapResourceSummary(
-                    source_resource_id=res.id,
-                    source_account_id=res.source_account_id,
-                    provider_resource_id=res.provider_resource_id,
-                    repository_full_name=res.name,
-                    canonical_url=res.canonical_url,
-                    visibility=res.visibility,
-                    status=res.status,
-                    default_branch="main",
-                    description=f"Allowlisted public GitHub repository ({res.name})",
-                    primary_language="Code",
-                    estimated_commits=0,
-                    estimated_pull_requests=0,
+                    source_resource_id=res_id,
+                    source_account_id=acct_id,
+                    provider_resource_id=prov_res_id,
+                    repository_full_name=repo_name,
+                    canonical_url=canonical_url,
+                    visibility=visibility,
+                    status=status,
+                    default_branch=default_branch,
+                    description=description,
+                    primary_language=primary_language,
+                    estimated_commits=estimated_commits,
+                    estimated_pull_requests=estimated_prs,
+                    count_source=count_source,
+                    last_pushed_at=last_pushed_at,
                     latest_sync_run_id=latest_id,
                     latest_sync_run_status=latest_status,
                     latest_processing_status=latest_proc,
                     latest_import_ready=latest_ready,
                 )
             )
-
-        github_login = ""
-        default_confirmed_event_id: str | None = None
-        with self.pool.connection() as conn:
-            with workspace_scoped_transaction(conn, access) as cur:
-                cur.execute("SET TRANSACTION READ ONLY")
-                cur.execute(
-                    """
-                    SELECT m.username
-                    FROM public.external_identity_mappings m
-                    JOIN public.identities i
-                      ON i.workspace_id = m.workspace_id
-                     AND i.id = m.identity_id
-                    WHERE m.workspace_id = %s::uuid
-                      AND i.canonical_user_id = %s::uuid
-                      AND m.provider = 'GITHUB'
-                      AND m.status = 'VERIFIED'
-                    ORDER BY m.verified_at DESC NULLS LAST, m.created_at ASC
-                    LIMIT 1
-                    """,
-                    (access.workspace_id, access.user_id),
-                )
-                gh_row = cur.fetchone()
-                if gh_row is not None and gh_row[0]:
-                    github_login = str(gh_row[0])
-
-                cur.execute(
-                    """
-                    SELECT id::text
-                    FROM public.work_events
-                    WHERE workspace_id = %s::uuid
-                      AND status = 'CONFIRMED'
-                    ORDER BY updated_at DESC, created_at DESC
-                    LIMIT 1
-                    """,
-                    (access.workspace_id,),
-                )
-                ev_row = cur.fetchone()
-                if ev_row is not None and ev_row[0]:
-                    default_confirmed_event_id = str(ev_row[0])
 
         default_source_resource_id = (
             resource_summaries[0].source_resource_id if resource_summaries else None
@@ -538,7 +896,7 @@ class HostedApiRuntime:
             user_display_name=user_display_name,
             user_email=user_email,
             github_login=github_login,
-            connected_account_id=active_acct.id if active_acct else None,
+            connected_account_id=connected_account_id,
             resources=tuple(resource_summaries),
             default_source_resource_id=default_source_resource_id,
             default_confirmed_event_id=default_confirmed_event_id,
@@ -727,6 +1085,9 @@ class HostedApiRuntime:
 
     def _resolve_github_token(self, secret_ref: str) -> str | None:
         if secret_ref == HOSTED_GITHUB_PUBLIC_SECRET_REF:
+            req_token = _REQUEST_EPHEMERAL_GITHUB_TOKEN.get()
+            if req_token:
+                return req_token
             return self._ephemeral_public_github_token
         return self.secret_store.get_secret(secret_ref)
 
@@ -936,11 +1297,15 @@ def create_hosted_api_app(
                 role=membership_info.role,
             ),
         )
+        ephemeral_gh_token = _sanitize_ephemeral_github_token(
+            request.headers.get(EPHEMERAL_GITHUB_PUBLIC_TOKEN_HEADER)
+        )
         payload = runtime.build_session_payload(
             access=access,
             workspace_name=membership_info.workspace_name,
             user_display_name=profile.display_name,
             user_email=profile.email,
+            ephemeral_github_token=ephemeral_gh_token,
         )
         response.headers["Cache-Control"] = PRIVATE_NO_STORE_HEADER
         response.headers["CDN-Cache-Control"] = "no-store"

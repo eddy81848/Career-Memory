@@ -54,7 +54,7 @@ export type ImportJourneyAction =
       type: "RECOVERY_LOOKUP_SYNCED";
       run: ImportRunViewModel | null;
       githubConnection?: GitHubConnectionViewModel;
-      recoveryNotice: RecoveryNoticeViewModel;
+      recoveryNotice: RecoveryNoticeViewModel | null;
       pendingRetry?: PendingUnconfirmedRetryViewModel | null;
     }
   | { type: "DUPLICATE_ATTEMPT_BLOCKED"; message: string }
@@ -128,6 +128,20 @@ function recordSucceededRepo(
     return existing;
   }
   return [...existing, run.repositoryId];
+}
+
+function collectServerConfirmedSucceededRepos(
+  repositories: PublicRepositoryOption[],
+  run: ImportRunViewModel | null | undefined
+): string[] {
+  const fromRepos = repositories
+    .filter(
+      (repo) =>
+        repo.latestImportReady === true ||
+        repo.latestSyncRunStatus === "SUCCESS"
+    )
+    .map((repo) => repo.repoId);
+  return recordSucceededRepo(fromRepos, run);
 }
 
 /**
@@ -447,7 +461,10 @@ export function importJourneyReducer(
         selectedRepoId,
         activeRun: effectiveLatestRun,
         succeededRepoIds: isScopeActive
-          ? recordSucceededRepo([], effectiveLatestRun)
+          ? collectServerConfirmedSucceededRepos(
+              effectiveRepos,
+              effectiveLatestRun
+            )
           : [],
         workspaceAccessRevoked,
         // Pending retry keys/bodies are NEVER persisted across reloads.
@@ -537,7 +554,7 @@ export function importJourneyReducer(
       }
 
       const nextSucceededRepoIds = isScopeActive
-        ? recordSucceededRepo([], nextRun)
+        ? collectServerConfirmedSucceededRepos(action.repositories, nextRun)
         : [];
 
       return {

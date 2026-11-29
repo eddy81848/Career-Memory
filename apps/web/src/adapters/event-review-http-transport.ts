@@ -1,4 +1,5 @@
 import type {
+  BulkConfirmWorkEventsInput,
   ConfirmWorkEventInput,
   DissolveWorkEventInput,
   EditWorkEventInput,
@@ -15,9 +16,13 @@ import {
   parseOptionalJsonBody,
 } from "@/adapters/synthetic-http-transport";
 import type {
+  ActivitySummaryDto,
   AllowedEventAction,
   AnchorMode,
   AnchorScopeDto,
+  BulkConfirmItemResult,
+  BulkConfirmOutcome,
+  BulkConfirmWorkEventsResponse,
   CannotLinkConstraintEntry,
   CannotLinkConstraintsDto,
   CompositeDetailsDto,
@@ -559,6 +564,107 @@ function normalizeAnchorScope(
   };
 }
 
+function asOptionalString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function asOptionalFiniteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function normalizeActivitySummary(
+  raw: unknown
+): ActivitySummaryDto | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+
+  const summaryVersion =
+    typeof obj.summary_version === "string" ||
+    (typeof obj.summary_version === "number" &&
+      Number.isFinite(obj.summary_version))
+      ? obj.summary_version
+      : null;
+
+  return {
+    activity_kind: asOptionalString(obj.activity_kind),
+    pr_number: asOptionalFiniteNumber(obj.pr_number),
+    pr_state: asOptionalString(obj.pr_state),
+    opened_at: asOptionalString(obj.opened_at),
+    merged_at: asOptionalString(obj.merged_at),
+    first_commit_at: asOptionalString(obj.first_commit_at),
+    last_commit_at: asOptionalString(obj.last_commit_at),
+    commit_count: asOptionalFiniteNumber(obj.commit_count),
+    changed_files: asOptionalFiniteNumber(obj.changed_files),
+    additions: asOptionalFiniteNumber(obj.additions),
+    deletions: asOptionalFiniteNumber(obj.deletions),
+    top_paths: Array.isArray(obj.top_paths) ? asStringArray(obj.top_paths) : null,
+    file_extensions: Array.isArray(obj.file_extensions)
+      ? asStringArray(obj.file_extensions)
+      : null,
+    labels: Array.isArray(obj.labels) ? asStringArray(obj.labels) : null,
+    linked_issue_count: asOptionalFiniteNumber(obj.linked_issue_count),
+    author_login: asOptionalString(obj.author_login),
+    html_url: asOptionalString(obj.html_url),
+    summary_line: asOptionalString(obj.summary_line),
+    summary_version: summaryVersion,
+  };
+}
+
+function normalizeBulkConfirmOutcome(raw: unknown): BulkConfirmOutcome {
+  if (
+    raw === "CONFIRMED" ||
+    raw === "ALREADY_CONFIRMED" ||
+    raw === "SKIPPED" ||
+    raw === "CONFLICT" ||
+    raw === "FAILED"
+  ) {
+    return raw;
+  }
+  return "FAILED";
+}
+
+export function normalizeBulkConfirmResponse(
+  raw: unknown
+): BulkConfirmWorkEventsResponse {
+  const obj = asRecord(raw) ?? {};
+  const rawResults = Array.isArray(obj.results) ? obj.results : [];
+  const results: BulkConfirmItemResult[] = rawResults.map((entry) => {
+    const r = asRecord(entry) ?? {};
+    return {
+      event_id: typeof r.event_id === "string" ? r.event_id : "",
+      outcome: normalizeBulkConfirmOutcome(r.outcome),
+      version: asOptionalFiniteNumber(r.version),
+      error_code: asOptionalString(r.error_code),
+    };
+  });
+
+  const computedConfirmed = results.filter(
+    (r) => r.outcome === "CONFIRMED"
+  ).length;
+  const computedSkipped = results.filter(
+    (r) => r.outcome === "ALREADY_CONFIRMED" || r.outcome === "SKIPPED"
+  ).length;
+  const computedFailed = results.filter(
+    (r) => r.outcome === "CONFLICT" || r.outcome === "FAILED"
+  ).length;
+
+  return {
+    results,
+    confirmed_count:
+      typeof obj.confirmed_count === "number"
+        ? obj.confirmed_count
+        : computedConfirmed,
+    skipped_count:
+      typeof obj.skipped_count === "number"
+        ? obj.skipped_count
+        : computedSkipped,
+    failed_count:
+      typeof obj.failed_count === "number" ? obj.failed_count : computedFailed,
+  };
+}
+
 export function normalizeWorkEventSummary(
   raw: unknown,
   etagFallback?: string | null
@@ -610,6 +716,7 @@ export function normalizeWorkEventSummary(
       typeof obj.context_count === "number" ? obj.context_count : 0,
     direct_commit_badge: normalizeDirectCommitBadge(obj.direct_commit_badge),
     composite_summary: normalizeCompositeSummary(obj.composite_summary),
+    activity_summary: normalizeActivitySummary(obj.activity_summary),
     policy_state: normalizePolicyState(obj.policy_state),
   };
 }
@@ -878,6 +985,19 @@ function classifyErrorResponse(
     };
   }
 
+  if (status === 504) {
+    return {
+      kind: "request_rejected",
+      httpStatus: status,
+      code: envelope?.code ?? "HTTP_504",
+      message:
+        envelope?.message ??
+        "서버 응답 시간이 초과되었습니다(HTTP 504). 자동 재전송하지 않았으니 '처리 여부 확인'으로 최신 상태를 확인해 주세요.",
+      requestId,
+      retryable: true,
+    };
+  }
+
   return {
     kind: "request_rejected",
     httpStatus: status,
@@ -895,6 +1015,10 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
   private readonly fetchImpl: typeof fetch;
   private readonly keyGenerator: () => string;
   private readonly defaultHeaders: Record<string, string>;
+  private readonly inFlightDetailRequests = new Map<
+    string,
+    Promise<EventReviewResult<WorkEventDetailResponse>>
+  >();
 
   constructor(options: EventReviewHttpTransportOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
@@ -1005,11 +1129,23 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
   public async getWorkEventDetail(
     eventId: string
   ): Promise<EventReviewResult<WorkEventDetailResponse>> {
-    return this.requestJson<WorkEventDetailResponse>({
+    const existing = this.inFlightDetailRequests.get(eventId);
+    if (existing) {
+      return existing;
+    }
+
+    const requestPromise = this.requestJson<WorkEventDetailResponse>({
       method: "GET",
       path: `/v1/work-events/${encodeURIComponent(eventId)}`,
       normalize: (raw, meta) => normalizeWorkEventDetail(raw, meta.etag),
+    }).finally(() => {
+      if (this.inFlightDetailRequests.get(eventId) === requestPromise) {
+        this.inFlightDetailRequests.delete(eventId);
+      }
     });
+
+    this.inFlightDetailRequests.set(eventId, requestPromise);
+    return requestPromise;
   }
 
   public async confirmWorkEvent(
@@ -1030,6 +1166,118 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
       },
       normalize: (raw, meta) => normalizeWorkEventDetail(raw, meta.etag),
     });
+  }
+
+  public async bulkConfirmWorkEvents(
+    input: BulkConfirmWorkEventsInput
+  ): Promise<EventReviewResult<BulkConfirmWorkEventsResponse>> {
+    if (input.items.length === 0) {
+      return {
+        ok: true,
+        data: {
+          results: [],
+          confirmed_count: 0,
+          skipped_count: 0,
+          failed_count: 0,
+        },
+        meta: { httpStatus: 200 },
+      };
+    }
+
+    const idempotencyKey = input.idempotency_key ?? this.keyGenerator();
+    const body: Record<string, unknown> = {
+      items: input.items.map((item) => ({
+        event_id: item.event_id,
+        expected_version: item.expected_version,
+      })),
+    };
+    if (input.reason) {
+      body.reason = input.reason;
+    }
+
+    const bulkRes = await this.requestJson<BulkConfirmWorkEventsResponse>({
+      method: "POST",
+      path: "/v1/work-events/actions/bulk-confirm",
+      headers: {
+        "Idempotency-Key": idempotencyKey,
+      },
+      body,
+      normalize: (raw) => normalizeBulkConfirmResponse(raw),
+    });
+
+    if (
+      bulkRes.ok ||
+      (bulkRes.meta?.httpStatus !== 404 && bulkRes.meta?.httpStatus !== 405)
+    ) {
+      return bulkRes;
+    }
+
+    // Legacy backend fallback (HTTP 404/405): invoke single confirm with concurrency = 2
+    const results: BulkConfirmItemResult[] = new Array(input.items.length);
+    let cursor = 0;
+    const concurrency = Math.min(2, input.items.length);
+
+    const runWorker = async () => {
+      while (true) {
+        const idx = cursor;
+        cursor += 1;
+        if (idx >= input.items.length) break;
+
+        const target = input.items[idx];
+        const singleRes = await this.confirmWorkEvent({
+          event_id: target.event_id,
+          expected_version: target.expected_version,
+          reason: input.reason,
+        });
+
+        if (singleRes.ok) {
+          results[idx] = {
+            event_id: target.event_id,
+            outcome: "CONFIRMED",
+            version: singleRes.data.version,
+            error_code: null,
+          };
+        } else if (singleRes.error.kind === "version_conflict") {
+          results[idx] = {
+            event_id: target.event_id,
+            outcome: "CONFLICT",
+            version: singleRes.error.conflictDetails?.current_version ?? null,
+            error_code: singleRes.error.code,
+          };
+        } else {
+          results[idx] = {
+            event_id: target.event_id,
+            outcome: "FAILED",
+            version: null,
+            error_code: singleRes.error.code,
+          };
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+
+    const confirmedCount = results.filter(
+      (r) => r.outcome === "CONFIRMED"
+    ).length;
+    const skippedCount = results.filter(
+      (r) => r.outcome === "ALREADY_CONFIRMED" || r.outcome === "SKIPPED"
+    ).length;
+    const failedCount = results.filter(
+      (r) => r.outcome === "CONFLICT" || r.outcome === "FAILED"
+    ).length;
+
+    return {
+      ok: true,
+      data: {
+        results,
+        confirmed_count: confirmedCount,
+        skipped_count: skippedCount,
+        failed_count: failedCount,
+        used_fallback: true,
+      },
+      meta: { httpStatus: 200 },
+    };
   }
 
   public async editWorkEvent(

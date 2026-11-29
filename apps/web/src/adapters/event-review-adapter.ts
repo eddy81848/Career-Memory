@@ -1,4 +1,5 @@
 import type {
+  BulkConfirmWorkEventsResponse,
   DissolveWorkEventResponse,
   EventReviewError,
   EventReviewScenarioId,
@@ -95,6 +96,17 @@ export interface DissolveWorkEventInput {
   idempotency_key?: string;
 }
 
+export interface BulkConfirmWorkEventItemInput {
+  event_id: string;
+  expected_version: number;
+}
+
+export interface BulkConfirmWorkEventsInput {
+  items: BulkConfirmWorkEventItemInput[];
+  reason?: string;
+  idempotency_key?: string;
+}
+
 export interface EventReviewAdapter {
   listWorkEvents(
     query?: ListWorkEventsQuery
@@ -108,6 +120,11 @@ export interface EventReviewAdapter {
   confirmWorkEvent(
     input: ConfirmWorkEventInput
   ): Promise<EventReviewResult<WorkEventDetailResponse>>;
+
+  /** Bulk confirm (일괄 확정) -> POST /v1/work-events/actions/bulk-confirm (404/405 fallback to single confirm) */
+  bulkConfirmWorkEvents(
+    input: BulkConfirmWorkEventsInput
+  ): Promise<EventReviewResult<BulkConfirmWorkEventsResponse>>;
 
   /** Edit (편집) -> PATCH /v1/work-events/{id} */
   editWorkEvent(

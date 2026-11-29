@@ -5,12 +5,16 @@ import {
   SYNTHETIC_PUBLIC_REPOSITORIES,
   SYNTHETIC_REVOKED_GITHUB,
 } from "@/adapters/fixtures";
+import { mapBootstrapResourceToPublicOption } from "@/adapters/live-runtime-client";
 import {
   computeImportProgress,
   describeFailureReason,
   formatElapsedTime,
+  formatRelativeUpdatedAt,
+  formatRepositoryActivityCounts,
   isPolicyOrSourceBlockedRun,
   resolveContractStatus,
+  sanitizePrimaryLanguage,
   sanitizeRepoDescription,
   sanitizeUserDisplayName,
 } from "./import-status-presenter";
@@ -967,5 +971,178 @@ describe("importJourneyReducer & domain guards (UI view-model fixtures)", () => 
     expect(
       sanitizeRepoDescription("합성 예제 공개 저장소: 정산 원장 엔진")
     ).toBe("정산 원장 엔진");
+  });
+
+  it("maps Contract C3 repository fields (IMPORTED, GITHUB_ESTIMATE, UNKNOWN, legacy server missing fields) and strips placeholders", () => {
+    const imported = mapBootstrapResourceToPublicOption({
+      source_resource_id: "res-imported",
+      source_account_id: "acc-1",
+      provider_resource_id: "101",
+      repository_full_name: "seoyeon/ledger-engine",
+      canonical_url: "https://github.com/seoyeon/ledger-engine",
+      visibility: "PUBLIC",
+      status: "ACTIVE",
+      default_branch: "main",
+      description: "Settlement ledger engine",
+      primary_language: "TypeScript",
+      estimated_commits: 48,
+      estimated_pull_requests: 12,
+      count_source: "IMPORTED",
+      last_pushed_at: "2026-11-26T02:00:00.000Z",
+      latest_sync_run_id: "run-101",
+      latest_sync_run_status: "SUCCESS",
+      latest_processing_status: "COMPLETE",
+      latest_import_ready: true,
+    });
+    expect(imported.countSource).toBe("IMPORTED");
+    expect(imported.primaryLanguage).toBe("TypeScript");
+    expect(imported.description).toBe("Settlement ledger engine");
+    expect(imported.lastPushedAt).toBe("2026-11-26T02:00:00.000Z");
+    expect(imported.latestImportReady).toBe(true);
+    expect(formatRepositoryActivityCounts(imported)).toBe(
+      "불러온 커밋 48개 · PR 12개"
+    );
+
+    const estimated = mapBootstrapResourceToPublicOption({
+      source_resource_id: "res-est",
+      source_account_id: "acc-1",
+      provider_resource_id: "102",
+      repository_full_name: "seoyeon/design-kit",
+      canonical_url: "https://github.com/seoyeon/design-kit",
+      visibility: "PUBLIC",
+      status: "ACTIVE",
+      default_branch: "main",
+      description: "",
+      primary_language: "",
+      estimated_commits: 120,
+      estimated_pull_requests: 19,
+      count_source: "GITHUB_ESTIMATE",
+      last_pushed_at: "2026-11-28T10:00:00.000Z",
+      latest_sync_run_id: null,
+      latest_sync_run_status: null,
+      latest_processing_status: null,
+      latest_import_ready: false,
+    });
+    expect(estimated.description).toBe("");
+    expect(estimated.primaryLanguage).toBe("");
+    expect(formatRepositoryActivityCounts(estimated)).toBe(
+      "최근 12개월 커밋 약 120개 · PR 약 19개"
+    );
+
+    const unknown = mapBootstrapResourceToPublicOption({
+      source_resource_id: "res-unknown",
+      source_account_id: "acc-1",
+      provider_resource_id: "103",
+      repository_full_name: "seoyeon/minimal",
+      canonical_url: "https://github.com/seoyeon/minimal",
+      visibility: "PUBLIC",
+      status: "ACTIVE",
+      default_branch: "",
+      description: "",
+      primary_language: "",
+      estimated_commits: null,
+      estimated_pull_requests: null,
+      count_source: "UNKNOWN",
+      last_pushed_at: null,
+      latest_sync_run_id: null,
+      latest_sync_run_status: null,
+      latest_processing_status: null,
+      latest_import_ready: false,
+    });
+    expect(unknown.countSource).toBe("UNKNOWN");
+    expect(unknown.lastPushedAt).toBeNull();
+    expect(formatRepositoryActivityCounts(unknown)).toBeNull();
+
+    // Legacy server response omitting count_source/last_pushed_at and sending placeholders
+    const legacy = mapBootstrapResourceToPublicOption({
+      source_resource_id: "res-legacy",
+      source_account_id: "acc-1",
+      provider_resource_id: "104",
+      repository_full_name: "seoyeon/legacy",
+      canonical_url: "https://github.com/seoyeon/legacy",
+      visibility: "PUBLIC",
+      status: "ACTIVE",
+      default_branch: "main",
+      description: "Allowlisted public GitHub repository (seoyeon/legacy)",
+      primary_language: "Code",
+      estimated_commits: 0,
+      estimated_pull_requests: 0,
+    });
+    expect(legacy.description).toBe("");
+    expect(legacy.primaryLanguage).toBe("");
+    expect(legacy.lastPushedAt).toBeNull();
+    expect(legacy.countSource).toBe("UNKNOWN");
+    expect(formatRepositoryActivityCounts(legacy)).toBeNull();
+    expect(sanitizePrimaryLanguage("Code")).toBe("");
+    expect(sanitizePrimaryLanguage("Python")).toBe("Python");
+    expect(
+      sanitizeRepoDescription("Allowlisted public repository (owner/repo)")
+    ).toBe("");
+  });
+
+  it("formats repository update timestamps as human-readable ko-KR relative/local dates and never raw ISO", () => {
+    const nowMs = Date.parse("2026-11-29T12:00:00.000Z");
+
+    expect(formatRelativeUpdatedAt("2026-11-29T11:59:30.000Z", nowMs)).toBe(
+      "방금 업데이트"
+    );
+    expect(formatRelativeUpdatedAt("2026-11-29T11:45:00.000Z", nowMs)).toBe(
+      "15분 전 업데이트"
+    );
+    expect(formatRelativeUpdatedAt("2026-11-29T09:00:00.000Z", nowMs)).toBe(
+      "3시간 전 업데이트"
+    );
+    expect(formatRelativeUpdatedAt("2026-11-26T02:36:42.041Z", nowMs)).toBe(
+      "3일 전 업데이트"
+    );
+    expect(formatRelativeUpdatedAt("2026-09-20T00:00:00.000Z", nowMs)).toBe(
+      "2개월 전 업데이트"
+    );
+
+    const overYear = formatRelativeUpdatedAt("2025-03-10T00:00:00.000Z", nowMs);
+    expect(overYear).toContain("2025년");
+    expect(overYear).toContain("업데이트");
+    expect(overYear).not.toContain("T00:00:00");
+
+    expect(formatRelativeUpdatedAt(null, nowMs)).toBeNull();
+    expect(formatRelativeUpdatedAt("", nowMs)).toBeNull();
+    expect(formatRelativeUpdatedAt("not-a-date", nowMs)).toBeNull();
+  });
+
+  it("seeds succeededRepoIds from server-confirmed latestImportReady / latestSyncRunStatus repositories during bootstrap", () => {
+    const repos = [
+      {
+        ...SYNTHETIC_PUBLIC_REPOSITORIES[0],
+        latestImportReady: true,
+        latestSyncRunStatus: "SUCCESS",
+      },
+      {
+        ...SYNTHETIC_PUBLIC_REPOSITORIES[1],
+        latestImportReady: false,
+        latestSyncRunStatus: null,
+      },
+    ];
+    const state = importJourneyReducer(createInitialImportJourneyState(), {
+      type: "BOOTSTRAP_SUCCESS",
+      payload: {
+        serviceAuth: SYNTHETIC_AUTHENTICATED_AUTH,
+        githubConnection: SYNTHETIC_CONNECTED_GITHUB,
+        repositories: repos,
+        selectedRepoId: repos[0].repoId,
+        latestRun: null,
+        scenarioId: "success_full",
+        recoveredFromReload: false,
+        checkedAt: "2026-11-29T00:00:00Z",
+      },
+    });
+    expect(isSelectedRepositoryImportSucceeded(state)).toBe(true);
+    expect(canSubmitInitialImport(state)).toBe(false);
+
+    const switched = importJourneyReducer(state, {
+      type: "SELECT_REPO",
+      repoId: repos[1].repoId,
+    });
+    expect(isSelectedRepositoryImportSucceeded(switched)).toBe(false);
+    expect(canSubmitInitialImport(switched)).toBe(true);
   });
 });

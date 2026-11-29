@@ -23,7 +23,10 @@ from career_memory_api.github_provider import (
     SafeGitHubHttpTransport,
     WireHttpRequest,
     WireHttpResponse,
+    aggregate_changed_paths,
     build_frozen_import_plan,
+    sanitize_single_line_title,
+    validate_github_normalized_metadata,
 )
 from career_memory_api.schema_contracts.enums import (
     PrAssociationState,
@@ -32,7 +35,7 @@ from career_memory_api.schema_contracts.enums import (
 )
 from career_memory_api.schema_contracts.metadata_guard import (
     assert_no_forbidden_raw_keys,
-    validate_normalized_metadata,
+    assert_no_forbidden_secret_keys,
 )
 
 _NOW = datetime(2026, 11, 27, 14, 0, 0, tzinfo=UTC)
@@ -610,7 +613,15 @@ def test_import_client_extracts_strict_non_raw_revisions_across_all_streams_and_
             assert issue_rev.stream_kind is GitHubStreamKind.REFERENCED_ISSUES
             assert issue_rev.provider_object_id == "77"
 
-            # Verify EVERY single ObservedGitHubRevision passes strict whitelist & has 0 canary bytes
+            # Verify PR single-line title and commit subject (first line ONLY) are captured,
+            # while raw bodies, commit message bodies (line 2+), review/comment bodies, and secrets
+            # NEVER appear in any revision metadata or repr.
+            assert pr_rev.normalized_metadata["title"] == _CANARY_TITLE
+            assert pr_detail.normalized_metadata["title"] == _CANARY_TITLE
+            assert commit_rev.normalized_metadata["subject"] == "feat: deterministic adapter"
+            assert _CANARY_COMMIT_MSG not in commit_rev.normalized_metadata["subject"]
+
+            # Verify EVERY single ObservedGitHubRevision passes Plan C whitelist & has 0 raw-body canary bytes
             all_revisions = (
                 pr_rev,
                 pr_detail,
@@ -622,7 +633,6 @@ def test_import_client_extracts_strict_non_raw_revisions_across_all_streams_and_
             )
             canaries = (
                 _CANARY_BODY,
-                _CANARY_TITLE,
                 _CANARY_COMMIT_MSG,
                 _CANARY_REVIEW_BODY,
                 _CANARY_COMMENT_BODY,
@@ -630,8 +640,11 @@ def test_import_client_extracts_strict_non_raw_revisions_across_all_streams_and_
                 _SECRET_TOKEN,
             )
             for rev in all_revisions:
-                validate_normalized_metadata(rev.normalized_metadata, strict_whitelist=True)
+                validate_github_normalized_metadata(rev.normalized_metadata)
                 assert_no_forbidden_raw_keys(rev.normalized_metadata, field_name="normalized_metadata")
+                assert_no_forbidden_secret_keys(
+                    rev.normalized_metadata, field_name="normalized_metadata"
+                )
                 serialized = json.dumps(rev.to_metadata_record_dict(), sort_keys=True)
                 for canary in canaries:
                     assert canary not in serialized
@@ -832,6 +845,117 @@ def test_retry_after_http_date_redirect_limit_and_hostile_nul_body_skip() -> Non
     rev = client.fetch_pull_request_detail(plan, pr_number=9, token_secret_ref=token_ref)
     assert rev.canonicalization_status == "SKIPPED"
     assert rev.skip_reason_code == "BINARY_CONTENT"
-    validate_normalized_metadata(rev.normalized_metadata, strict_whitelist=True)
+    validate_github_normalized_metadata(rev.normalized_metadata)
     assert _CANARY_BODY not in json.dumps(rev.to_metadata_record_dict())
+
+
+def test_single_line_title_sanitization_and_path_aggregation() -> None:
+    # Multi-line commit message: ONLY line 1 kept, control chars stripped, secrets redacted, <= 200 chars
+    raw_msg = (
+        f"\x00\x07feat(api):   add\tcache   with ghp_1234567890abcdef123456\n"
+        f"\n"
+        f"{_CANARY_COMMIT_MSG}\nSecond body line"
+    )
+    sanitized = sanitize_single_line_title(raw_msg)
+    assert sanitized is not None
+    assert "\n" not in sanitized
+    assert "\x00" not in sanitized
+    assert "\x07" not in sanitized
+    assert "ghp_1234567890abcdef123456" not in sanitized
+    assert "[REDACTED]" in sanitized
+    assert _CANARY_COMMIT_MSG not in sanitized
+    assert len(sanitized) <= 200
+
+    # Length cap enforced at 200
+    long_title = "a" * 350 + "\nbody line that must never appear"
+    capped = sanitize_single_line_title(long_title)
+    assert capped is not None and len(capped) == 200
+
+    # Directory prefix aggregation: max depth 2, <= 5 paths, <= 5 extensions
+    paths = [
+        "apps/web/src/components/Card.tsx",
+        "apps/web/src/pages/Review.tsx",
+        "apps/web/src/lib/api.ts",
+        "apps/api/src/career_memory_api/event_candidates/postgres_builder.py",
+        "apps/api/tests/test_summary.py",
+        "scripts/run_ci.py",
+        "db/migrations/0010_init.sql",
+        "infra/terraform/main.tf",
+        "docs/design/plan.md",
+        "README.md",
+    ]
+    top_paths, file_exts = aggregate_changed_paths(paths)
+    assert len(top_paths) <= 5
+    assert len(file_exts) <= 5
+    assert top_paths[0] == "apps/web"
+    assert "apps/api" in top_paths
+    assert all(p.count("/") <= 1 for p in top_paths)
+    assert file_exts[0] == ".py"
+    assert ".tsx" in file_exts
+
+
+def test_fetch_pr_files_and_commit_detail_extract_aggregated_stats_without_raw_patches() -> None:
+    store, token_ref = _store_with_token()
+    repo_id = "777001"
+    commit_sha = "a" * 40
+    secret_patch = "@@ -1,3 +1,5 @@\n+CANARY_RAW_PATCH_NEVER_PERSIST\n"
+
+    def _handler(request: WireHttpRequest) -> WireHttpResponse:
+        if request.url.startswith(f"https://api.github.com/repositories/{repo_id}/pulls/86/files"):
+            return _json_response(
+                [
+                    {"filename": "apps/web/src/a.tsx", "patch": secret_patch},
+                    {"filename": "apps/web/src/b.tsx", "patch": secret_patch},
+                    {"filename": "apps/api/src/c.py", "patch": secret_patch},
+                ]
+            )
+        if request.url == f"https://api.github.com/repositories/{repo_id}/commits/{commit_sha}":
+            return _json_response(
+                {
+                    "sha": commit_sha,
+                    "commit": {
+                        "message": f"fix(worker): handle empty page\n\n{_CANARY_COMMIT_MSG}\n",
+                        "author": {"date": "2026-10-12T08:00:00Z"},
+                        "committer": {"date": "2026-10-12T08:05:00Z"},
+                    },
+                    "author": {"id": 55, "login": "alice"},
+                    "committer": {"id": 55, "login": "alice"},
+                    "html_url": f"https://github.com/acme/app/commit/{commit_sha}",
+                    "stats": {"additions": 42, "deletions": 7, "total": 49},
+                    "files": [
+                        {"filename": "apps/api/src/worker.py", "patch": secret_patch},
+                        {"filename": "apps/api/tests/test_worker.py", "patch": secret_patch},
+                    ],
+                }
+            )
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    client = HttpGitHubImportClient(
+        transport=SafeGitHubHttpTransport(
+            wire_transport=InMemoryWireTransport(_handler),
+            secret_store=store,
+            clock=lambda: _NOW,
+        ),
+        clock=lambda: _NOW,
+    )
+    top_paths, file_exts = client.fetch_pull_request_files_summary_by_resource(
+        provider_resource_id=repo_id, pr_number=86, token_secret_ref=token_ref
+    )
+    assert top_paths == ["apps/web", "apps/api"]
+    assert file_exts == [".tsx", ".py"]
+
+    commit_meta = client.fetch_commit_metadata_by_resource(
+        provider_resource_id=repo_id, commit_sha=commit_sha, token_secret_ref=token_ref
+    )
+    validate_github_normalized_metadata(commit_meta)
+    assert commit_meta["subject"] == "fix(worker): handle empty page"
+    assert commit_meta["additions"] == 42
+    assert commit_meta["deletions"] == 7
+    assert commit_meta["changed_files_count"] == 2
+    assert commit_meta["top_paths"] == ["apps/api"]
+    assert commit_meta["file_extensions"] == [".py"]
+    serialized = json.dumps(commit_meta)
+    assert _CANARY_COMMIT_MSG not in serialized
+    assert "CANARY_RAW_PATCH_NEVER_PERSIST" not in serialized
+
 

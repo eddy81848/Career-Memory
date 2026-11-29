@@ -10,6 +10,7 @@ from typing import Annotated, Any, Protocol
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from career_memory_api.auth.http import install_auth_error_handlers
 from career_memory_api.auth.redaction import redact_text
@@ -26,6 +27,9 @@ from career_memory_api.dependencies import (
 from career_memory_api.schema_contracts.enums import ContributionRole, WorkEventStatus
 from career_memory_api.work_events.models import (
     WORK_EVENTS_NO_STORE_HEADER,
+    BulkConfirmResultItem,
+    BulkConfirmWorkEventsRequest,
+    BulkConfirmWorkEventsResponse,
     ConfirmWorkEventRequest,
     DissolveWorkEventRequest,
     DissolveWorkEventResponse,
@@ -85,6 +89,14 @@ class WorkEventsMutationPort(Protocol):
         idempotency_key_header: str | None = None,
         if_match_header: str | None = None,
     ) -> WorkEventDetailResponse: ...
+
+    def bulk_confirm_work_events(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        request: BulkConfirmWorkEventsRequest,
+        idempotency_key_header: str | None = None,
+    ) -> BulkConfirmWorkEventsResponse: ...
 
     def edit_work_event(
         self,
@@ -194,6 +206,40 @@ class InMemoryWorkEventsMutationService:
                 message="If-Match version does not match expected_version.",
             )
         raise WorkspaceResourceNotFoundError()
+
+    def bulk_confirm_work_events(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        request: BulkConfirmWorkEventsRequest,
+        idempotency_key_header: str | None = None,
+    ) -> BulkConfirmWorkEventsResponse:
+        del access, idempotency_key_header
+        seen: set[str] = set()
+        results: list[BulkConfirmResultItem] = []
+        for item in request.items:
+            key = item.event_id.strip().lower()
+            if key in seen:
+                raise WorkEventError(
+                    status_code=422,
+                    code="DUPLICATE_BULK_CONFIRM_EVENT_ID",
+                    message=f"Duplicate event_id in bulk-confirm request: {item.event_id}.",
+                )
+            seen.add(key)
+            results.append(
+                BulkConfirmResultItem(
+                    event_id=item.event_id.strip(),
+                    outcome="SKIPPED",
+                    version=None,
+                    error_code="RESOURCE_NOT_FOUND",
+                )
+            )
+        return BulkConfirmWorkEventsResponse(
+            results=results,
+            confirmed_count=0,
+            skipped_count=len(results),
+            failed_count=0,
+        )
 
     def edit_work_event(
         self,
@@ -459,7 +505,8 @@ def create_work_events_router(
         assert_no_prohibited_project_id(dict(request.query_params))
 
         request_id = _resolve_request_id(request)
-        result = bound_service.list_work_events(
+        result = await run_in_threadpool(
+            bound_service.list_work_events,
             access,
             limit=limit,
             cursor=cursor,
@@ -468,6 +515,40 @@ def create_work_events_router(
             from_date=from_date,
             to_date=to_date,
             role=role,
+        )
+        response.headers["Cache-Control"] = WORK_EVENTS_NO_STORE_HEADER
+        response.headers["X-Request-ID"] = request_id
+        return result
+
+    # -------------------------------------------------------------------------
+    # Static-path Mutation Endpoint: BULK CONFIRM (C2, hidden from frozen schema)
+    # -------------------------------------------------------------------------
+    @router.post(
+        "/v1/work-events/actions/bulk-confirm",
+        status_code=200,
+        response_model=BulkConfirmWorkEventsResponse,
+        include_in_schema=False,
+    )
+    async def bulk_confirm_work_events_route(
+        request: Request,
+        response: Response,
+        idempotency_key: Annotated[
+            str | None,
+            Header(alias="Idempotency-Key"),
+        ] = None,
+        access: WorkspaceAccessContext = Depends(_get_access),
+    ) -> BulkConfirmWorkEventsResponse:
+        assert_no_prohibited_project_id(dict(request.query_params))
+        raw = await _parse_json_object(request)
+        parsed: BulkConfirmWorkEventsRequest = _validate_mutation_body(
+            raw, BulkConfirmWorkEventsRequest, error_code="INVALID_BULK_CONFIRM_REQUEST"
+        )
+        request_id = _resolve_request_id(request)
+        result = await run_in_threadpool(
+            bound_mutation_service.bulk_confirm_work_events,
+            access,
+            request=parsed,
+            idempotency_key_header=idempotency_key,
         )
         response.headers["Cache-Control"] = WORK_EVENTS_NO_STORE_HEADER
         response.headers["X-Request-ID"] = request_id
@@ -532,7 +613,8 @@ def create_work_events_router(
             raw, MergeWorkEventsRequest, error_code="INVALID_MERGE_REQUEST"
         )
         request_id = _resolve_request_id(request)
-        result = bound_mutation_service.merge_work_events(
+        result = await run_in_threadpool(
+            bound_mutation_service.merge_work_events,
             access,
             request=parsed,
             idempotency_key_header=idempotency_key,
@@ -571,7 +653,9 @@ def create_work_events_router(
         assert_no_prohibited_project_id(dict(request.query_params))
 
         request_id = _resolve_request_id(request)
-        detail = bound_service.get_work_event_detail(access, event_id=id)
+        detail = await run_in_threadpool(
+            bound_service.get_work_event_detail, access, event_id=id
+        )
         response.headers["Cache-Control"] = WORK_EVENTS_NO_STORE_HEADER
         response.headers["X-Request-ID"] = request_id
         response.headers["ETag"] = detail.etag
@@ -631,7 +715,8 @@ def create_work_events_router(
             raw, EditWorkEventRequest, error_code="INVALID_EDIT_REQUEST"
         )
         request_id = _resolve_request_id(request)
-        detail = bound_mutation_service.edit_work_event(
+        detail = await run_in_threadpool(
+            bound_mutation_service.edit_work_event,
             access,
             event_id=id,
             request=parsed,
@@ -697,7 +782,8 @@ def create_work_events_router(
             raw, ConfirmWorkEventRequest, error_code="INVALID_CONFIRM_REQUEST"
         )
         request_id = _resolve_request_id(request)
-        detail = bound_mutation_service.confirm_work_event(
+        detail = await run_in_threadpool(
+            bound_mutation_service.confirm_work_event,
             access,
             event_id=id,
             request=parsed,
@@ -763,7 +849,8 @@ def create_work_events_router(
             raw, RejectWorkEventRequest, error_code="INVALID_REJECT_REQUEST"
         )
         request_id = _resolve_request_id(request)
-        detail = bound_mutation_service.reject_work_event(
+        detail = await run_in_threadpool(
+            bound_mutation_service.reject_work_event,
             access,
             event_id=id,
             request=parsed,
@@ -832,7 +919,8 @@ def create_work_events_router(
             raw, SplitWorkEventRequest, error_code="INVALID_SPLIT_SCOPE"
         )
         request_id = _resolve_request_id(request)
-        result = bound_mutation_service.split_work_event(
+        result = await run_in_threadpool(
+            bound_mutation_service.split_work_event,
             access,
             event_id=id,
             request=parsed,
@@ -898,7 +986,8 @@ def create_work_events_router(
             raw, DissolveWorkEventRequest, error_code="INVALID_DISSOLVE_REQUEST"
         )
         request_id = _resolve_request_id(request)
-        result = bound_mutation_service.dissolve_work_event(
+        result = await run_in_threadpool(
+            bound_mutation_service.dissolve_work_event,
             access,
             event_id=id,
             request=parsed,

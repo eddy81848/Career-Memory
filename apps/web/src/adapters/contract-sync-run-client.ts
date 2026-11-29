@@ -704,39 +704,47 @@ export class ContractSyncRunClient {
       };
     }
 
-    if (envelope.code === "SYNC_ALREADY_RUNNING") {
-      const existingRunId = envelope.existingRunId;
-      // Navigate to the existing run ONLY when a valid existing_run_id is explicitly provided!
-      if (params.attachExistingRunOnConflict && isSafeRunId(existingRunId)) {
-        const existingStatusUrl = `/v1/sync-runs/${encodeURIComponent(existingRunId)}`;
-        this.statusUrlByRunId.set(existingRunId, existingStatusUrl);
-        this.runMetadata.set(existingRunId, {
-          repo: params.repo,
-          attemptNumber: params.fallbackAttemptNumber,
-          startedAt: this.nowProvider(),
-        });
+    const existingRunId = envelope.existingRunId;
+    // Navigate to the existing run ONLY when a valid existing_run_id is explicitly provided!
+    // Supports SYNC_ALREADY_RUNNING as well as already-completed conflict codes.
+    if (params.attachExistingRunOnConflict && isSafeRunId(existingRunId)) {
+      const existingStatusUrl = `/v1/sync-runs/${encodeURIComponent(existingRunId)}`;
+      this.statusUrlByRunId.set(existingRunId, existingStatusUrl);
+      this.runMetadata.set(existingRunId, {
+        repo: params.repo,
+        attemptNumber: params.fallbackAttemptNumber,
+        startedAt: this.nowProvider(),
+      });
 
-        const followUp = await this.getImportStatus({
-          runId: existingRunId,
-          repo: params.repo,
-        });
-        if (!followUp.ok) {
-          return followUp as AdapterResult<T>;
-        }
-        return {
-          ok: true,
-          data: {
-            run: followUp.data.run,
-            recoveryNotice: {
-              kind: "attached_existing_run",
-              message: `이미 진행 중인 기존 실행(${existingRunId})이 반환되어 해당 실행 상태 조회로 이동했습니다.`,
-              restoredAt: this.nowProvider(),
-            },
-            pendingRetry: this.getPendingRetrySummary(),
-          } as T,
-        };
+      const followUp = await this.getImportStatus({
+        runId: existingRunId,
+        repo: params.repo,
+      });
+      if (!followUp.ok) {
+        return followUp as AdapterResult<T>;
       }
+      const attachedRun = followUp.data.run;
+      const noticeMessage =
+        attachedRun.status === "succeeded"
+          ? `이미 불러온 프로젝트라 기존 결과를 보여드려요 (${existingRunId}).`
+          : attachedRun.status === "running"
+            ? `이미 진행 중인 가져오기 작업에 연결했습니다 (${existingRunId}).`
+            : `이미 기록된 프로젝트 불러오기 결과를 불러왔습니다 (${existingRunId}).`;
+      return {
+        ok: true,
+        data: {
+          run: attachedRun,
+          recoveryNotice: {
+            kind: "attached_existing_run",
+            message: noticeMessage,
+            restoredAt: this.nowProvider(),
+          },
+          pendingRetry: this.getPendingRetrySummary(),
+        } as T,
+      };
+    }
 
+    if (envelope.code === "SYNC_ALREADY_RUNNING") {
       // SYNC_ALREADY_RUNNING without existing_run_id -> do NOT fabricate or move!
       return {
         ok: false,

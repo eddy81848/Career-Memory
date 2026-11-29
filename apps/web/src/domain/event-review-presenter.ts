@@ -1,6 +1,9 @@
 import type { BadgeTone } from "@/components/ui";
 import type {
+  ActivitySummaryDto,
   AnchorMode,
+  BulkConfirmOutcome,
+  EventReviewError,
   EventReviewScenarioMeta,
   ReviewFlagCode,
   SplitPartitionInput,
@@ -444,4 +447,294 @@ export function validateSplitPartitions(
   }
 
   return { valid: true, reason: null };
+}
+
+// =============================================================================
+// Round 3: Activity Summary (C1), Bulk Selection/Confirm (C2), Timeout Helpers
+// =============================================================================
+
+export interface ActivityListChip {
+  kind: "path" | "label";
+  text: string;
+}
+
+export interface ActivitySummaryView {
+  hasSummary: boolean;
+  kindLabel: string;
+  kindTone: BadgeTone;
+  prNumber: number | null;
+  prStateLabel: string | null;
+  summaryLine: string | null;
+  commitCount: number | null;
+  changedFiles: number | null;
+  additions: number | null;
+  deletions: number | null;
+  metricChips: string[];
+  compactDateRange: string | null;
+  detailDateRange: string | null;
+  topPaths: string[];
+  fileExtensions: string[];
+  labels: string[];
+  listPreviewChips: ActivityListChip[];
+  hiddenPreviewChipCount: number;
+  linkedIssueCount: number | null;
+  authorLogin: string | null;
+  githubUrl: string | null;
+}
+
+export function sanitizeGithubActivityUrl(
+  raw: string | null | undefined
+): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "github.com" && host !== "www.github.com") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function formatPrStateLabel(
+  prState: string | null | undefined
+): string | null {
+  if (!prState) return null;
+  switch (prState.toUpperCase()) {
+    case "MERGED":
+      return "병합됨";
+    case "CLOSED":
+      return "닫힘";
+    case "OPEN":
+      return "열림";
+    default:
+      return null;
+  }
+}
+
+export function formatActivityKindBadge(
+  event: Pick<WorkEventSummaryItem, "anchor_mode" | "activity_summary">
+): { label: string; tone: BadgeTone } {
+  if (event.anchor_mode === "USER_COMPOSITE") {
+    return { label: "직접 묶은 활동", tone: "info" };
+  }
+  if (event.anchor_mode === "PR_SEGMENT") {
+    return { label: "Pull Request 분할", tone: "info" };
+  }
+  const kind = event.activity_summary?.activity_kind;
+  if (kind === "PULL_REQUEST" || event.anchor_mode === "PR") {
+    return { label: "Pull Request", tone: "neutral" };
+  }
+  if (kind === "DIRECT_COMMIT" || event.anchor_mode === "DIRECT_COMMIT") {
+    return { label: "커밋", tone: "warning" };
+  }
+  return { label: "Pull Request", tone: "neutral" };
+}
+
+function formatCompactRange(
+  startIso: string | null | undefined,
+  endIso: string | null | undefined
+): string | null {
+  const start = startIso ? formatShortDate(startIso) : null;
+  const end = endIso ? formatShortDate(endIso) : null;
+  if (!start && !end) return null;
+  if (start && (!end || start === end)) return start;
+  if (!start && end) return end;
+  if (start && end && start.slice(0, 5) === end.slice(0, 5)) {
+    return `${start}~${end.slice(5)}`;
+  }
+  return `${start}~${end}`;
+}
+
+export function hasActivitySummaryContent(
+  summary: ActivitySummaryDto | null | undefined
+): boolean {
+  if (!summary) return false;
+  return Boolean(
+    (summary.summary_line && summary.summary_line.trim()) ||
+      typeof summary.commit_count === "number" ||
+      typeof summary.changed_files === "number" ||
+      typeof summary.additions === "number" ||
+      typeof summary.deletions === "number" ||
+      (summary.top_paths && summary.top_paths.length > 0) ||
+      (summary.labels && summary.labels.length > 0) ||
+      (summary.author_login && summary.author_login.trim()) ||
+      sanitizeGithubActivityUrl(summary.html_url) ||
+      typeof summary.linked_issue_count === "number" ||
+      summary.opened_at ||
+      summary.merged_at ||
+      summary.first_commit_at ||
+      summary.last_commit_at
+  );
+}
+
+export function buildActivitySummaryView(
+  event: Pick<
+    WorkEventSummaryItem,
+    "anchor_mode" | "activity_summary" | "occurred_start_at" | "occurred_end_at"
+  >
+): ActivitySummaryView {
+  const summary = event.activity_summary ?? null;
+  const kindBadge = formatActivityKindBadge(event);
+  const hasSummary = hasActivitySummaryContent(summary);
+
+  const summaryLine =
+    summary?.summary_line && summary.summary_line.trim()
+      ? summary.summary_line.trim()
+      : null;
+
+  const commitCount =
+    typeof summary?.commit_count === "number" ? summary.commit_count : null;
+  const changedFiles =
+    typeof summary?.changed_files === "number" ? summary.changed_files : null;
+  const additions =
+    typeof summary?.additions === "number" ? summary.additions : null;
+  const deletions =
+    typeof summary?.deletions === "number" ? summary.deletions : null;
+
+  const startIso =
+    summary?.opened_at ??
+    summary?.first_commit_at ??
+    (hasSummary ? event.occurred_start_at : null);
+  const endIso =
+    summary?.merged_at ??
+    summary?.last_commit_at ??
+    (hasSummary ? event.occurred_end_at : null);
+
+  const compactDateRange = formatCompactRange(startIso, endIso);
+  const detailStart = startIso
+    ? formatShortDate(startIso)
+    : formatShortDate(event.occurred_start_at);
+  const detailEnd = endIso
+    ? formatShortDate(endIso)
+    : formatShortDate(event.occurred_end_at);
+  const detailDateRange =
+    detailStart === detailEnd ? detailStart : `${detailStart} ~ ${detailEnd}`;
+
+  const metricChips: string[] = [];
+  if (commitCount !== null) metricChips.push(`커밋 ${commitCount}`);
+  if (changedFiles !== null) metricChips.push(`파일 ${changedFiles}`);
+  if (additions !== null || deletions !== null) {
+    const parts: string[] = [];
+    if (additions !== null) parts.push(`+${additions}`);
+    if (deletions !== null) parts.push(`−${deletions}`);
+    metricChips.push(parts.join(" / "));
+  }
+  if (compactDateRange) metricChips.push(compactDateRange);
+
+  const topPaths = (summary?.top_paths ?? []).filter((p) => p.trim().length > 0);
+  const fileExtensions = (summary?.file_extensions ?? []).filter(
+    (ext) => ext.trim().length > 0
+  );
+  const labels = (summary?.labels ?? []).filter((l) => l.trim().length > 0);
+
+  const allPreviewChips: ActivityListChip[] = [
+    ...topPaths.map((text): ActivityListChip => ({ kind: "path", text })),
+    ...labels.map((text): ActivityListChip => ({ kind: "label", text })),
+  ];
+  const listPreviewChips = allPreviewChips.slice(0, 3);
+  const hiddenPreviewChipCount = Math.max(0, allPreviewChips.length - 3);
+
+  return {
+    hasSummary,
+    kindLabel: kindBadge.label,
+    kindTone: kindBadge.tone,
+    prNumber: typeof summary?.pr_number === "number" ? summary.pr_number : null,
+    prStateLabel: formatPrStateLabel(summary?.pr_state),
+    summaryLine,
+    commitCount,
+    changedFiles,
+    additions,
+    deletions,
+    metricChips,
+    compactDateRange,
+    detailDateRange,
+    topPaths,
+    fileExtensions,
+    labels,
+    listPreviewChips,
+    hiddenPreviewChipCount,
+    linkedIssueCount:
+      typeof summary?.linked_issue_count === "number"
+        ? summary.linked_issue_count
+        : null,
+    authorLogin:
+      summary?.author_login && summary.author_login.trim()
+        ? summary.author_login.trim()
+        : null,
+    githubUrl: sanitizeGithubActivityUrl(summary?.html_url),
+  };
+}
+
+export function isEventSelectableInList(
+  event: Pick<WorkEventSummaryItem, "status" | "policy_state">
+): boolean {
+  if (isEventMutationBlockedByPolicyOrDeletion(event)) return false;
+  return event.status !== "SUPERSEDED" && event.status !== "REJECTED";
+}
+
+export function isEventBulkConfirmable(
+  event: Pick<
+    WorkEventSummaryItem,
+    "status" | "policy_state" | "allowed_actions"
+  >
+): boolean {
+  if (!isEventSelectableInList(event)) return false;
+  if (event.status === "CONFIRMED") return false;
+  return event.allowed_actions.includes("CONFIRM");
+}
+
+export function getSelectableEvents(
+  items: WorkEventSummaryItem[]
+): WorkEventSummaryItem[] {
+  return items.filter(isEventSelectableInList);
+}
+
+export function getBulkConfirmableEvents(
+  items: WorkEventSummaryItem[]
+): WorkEventSummaryItem[] {
+  return items.filter(isEventBulkConfirmable);
+}
+
+export function chunkItems<T>(items: T[], chunkSize = 50): T[][] {
+  if (chunkSize <= 0) return items.length > 0 ? [items] : [];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+export function formatBulkConfirmOutcomeLabel(outcome: BulkConfirmOutcome): {
+  label: string;
+  tone: BadgeTone;
+} {
+  switch (outcome) {
+    case "CONFIRMED":
+      return { label: "확정됨", tone: "success" };
+    case "ALREADY_CONFIRMED":
+      return { label: "이미 확정됨", tone: "neutral" };
+    case "SKIPPED":
+      return { label: "건너뜀", tone: "neutral" };
+    case "CONFLICT":
+      return { label: "버전 충돌", tone: "warning" };
+    case "FAILED":
+    default:
+      return { label: "실패", tone: "danger" };
+  }
+}
+
+export function isUnconfirmedTimeoutOrNetworkError(
+  error: EventReviewError | null | undefined
+): boolean {
+  if (!error) return false;
+  return (
+    error.kind === "network_error" ||
+    error.httpStatus === 504 ||
+    error.code === "HTTP_504" ||
+    error.code === "GATEWAY_TIMEOUT"
+  );
 }

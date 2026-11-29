@@ -290,4 +290,47 @@ describe("Live career_memory_api FastAPI + PG18 <-> FetchEventReviewHttpTranspor
     await user.click(screen.getByTestId("event-technical-details-trigger"));
     expect(screen.getByTestId("detail-version-badge")).toHaveTextContent("v2");
   }, 30_000);
+
+  it("bulk-confirms live PG18 events via 404 fallback when backend lacks /actions/bulk-confirm and handles missing activity_summary", async () => {
+    const ctx = await resetLiveBackend();
+    const transport = new FetchEventReviewHttpTransport({
+      baseUrl: ctx.baseUrl,
+    });
+
+    // Current backend may omit activity_summary -> must normalize cleanly to null without crashing
+    const listBefore = await transport.listWorkEvents({
+      limit: 50,
+      source_resource_id: ctx.source_resource_id,
+    });
+    expect(listBefore.ok).toBe(true);
+    if (!listBefore.ok) return;
+    expect(listBefore.data.items).toHaveLength(2);
+    expect(listBefore.data.items[0].activity_summary ?? null).toBeNull();
+
+    // Call bulkConfirmWorkEvents -> falls back on 404 (or succeeds directly if B1 is merged)
+    const bulkRes = await transport.bulkConfirmWorkEvents({
+      items: [
+        { event_id: ctx.pr_event_id, expected_version: 1 },
+        { event_id: ctx.dc_event_id, expected_version: 1 },
+      ],
+      reason: "Live backend bulk confirm fallback test",
+    });
+    expect(bulkRes.ok).toBe(true);
+    if (!bulkRes.ok) return;
+    expect(bulkRes.data.confirmed_count).toBe(2);
+    expect(bulkRes.data.failed_count).toBe(0);
+
+    // Verify both events are now CONFIRMED at v2 in PostgreSQL 18
+    const listAfter = await transport.listWorkEvents({
+      limit: 50,
+      source_resource_id: ctx.source_resource_id,
+    });
+    expect(listAfter.ok).toBe(true);
+    if (!listAfter.ok) return;
+    expect(
+      listAfter.data.items.every(
+        (item) => item.status === "CONFIRMED" && item.version === 2
+      )
+    ).toBe(true);
+  }, 30_000);
 });

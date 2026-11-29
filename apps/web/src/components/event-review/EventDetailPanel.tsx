@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import {
   ArrowRight,
   Check,
+  ExternalLink,
   GitBranch,
   Pencil,
   Scissors,
@@ -20,6 +21,7 @@ import {
 } from "@/components/ui";
 import type { WorkEventDetailResponse } from "@/domain/event-review-models";
 import {
+  buildActivitySummaryView,
   formatAnchorModeBadge,
   formatContextRelationLabel,
   formatEventStatusLabel,
@@ -29,6 +31,7 @@ import {
   isEventMutationBlockedByPolicyOrDeletion,
   REVIEW_FLAG_CATALOG,
 } from "@/domain/event-review-presenter";
+import styles from "./EventReview.module.css";
 
 interface EventDetailPanelProps {
   event: WorkEventDetailResponse | null;
@@ -89,8 +92,27 @@ export function EventDetailPanel({
 
   if (isLoadingDetail && !event) {
     return (
-      <div className="subcard" role="status" data-testid="event-detail-loading">
-        선택한 활동의 상세 정보를 불러오고 있습니다...
+      <div
+        className={styles.skeletonCard}
+        role="status"
+        aria-busy="true"
+        aria-label="활동 상세 정보를 불러오고 있습니다"
+        data-testid="event-detail-loading"
+      >
+        <div className={styles.skeletonRow} data-testid="event-detail-skeleton">
+          <span className={`${styles.skeletonBar} ${styles.skeletonBadge}`} />
+          <span className={`${styles.skeletonBar} ${styles.skeletonBadge}`} />
+        </div>
+        <div className={`${styles.skeletonBar} ${styles.skeletonTitle}`} />
+        <div className={styles.skeletonBar} style={{ width: "42%" }} />
+        <div className={styles.skeletonGrid}>
+          <div className={`${styles.skeletonBar} ${styles.skeletonBlock}`} />
+          <div className={`${styles.skeletonBar} ${styles.skeletonBlock}`} />
+        </div>
+        <div className={`${styles.skeletonBar} ${styles.skeletonBlock}`} />
+        <span className="sr-only">
+          선택한 활동의 상세 정보를 불러오고 있습니다...
+        </span>
       </div>
     );
   }
@@ -571,33 +593,203 @@ export function EventDetailPanel({
             </div>
           )}
 
-          {/* Problem / Action / Outcome Summary */}
-          <div className="subcard" data-testid="event-summary-fields">
-            <h4 className="subcard__title">활동 요약</h4>
-            <dl className="meta-list">
-              <div>
-                <dt>배경 및 문제</dt>
-                <dd>
-                  {event.problem ??
-                    "아직 작성되지 않았습니다. '내용 편집'으로 보완할 수 있습니다."}
-                </dd>
+          {/* Activity Summary (Factual activity_summary + GitHub link + Compact User Narrative) */}
+          {(() => {
+            const summaryView = buildActivitySummaryView(event);
+            const filledNarratives = [
+              { key: "problem", label: "배경 및 문제", value: event.problem?.trim() || null },
+              { key: "action", label: "진행한 작업", value: event.action?.trim() || null },
+              { key: "outcome", label: "결과 및 성과", value: event.outcome?.trim() || null },
+            ];
+            const presentNarratives = filledNarratives.filter((f) => Boolean(f.value));
+            const missingNarrativeLabels = filledNarratives
+              .filter((f) => !f.value)
+              .map((f) => f.label);
+
+            const hasChangeMetrics =
+              summaryView.commitCount !== null ||
+              summaryView.changedFiles !== null ||
+              summaryView.additions !== null ||
+              summaryView.deletions !== null;
+
+            return (
+              <div className="subcard" data-testid="event-summary-fields">
+                <div className="subcard__header">
+                  <div className="section-header__title-wrap">
+                    <h4 className="subcard__title">활동 요약</h4>
+                    {summaryView.prNumber !== null && (
+                      <Badge tone="neutral" className="mono">
+                        #{summaryView.prNumber}
+                      </Badge>
+                    )}
+                    {summaryView.prStateLabel && (
+                      <Badge tone="neutral">{summaryView.prStateLabel}</Badge>
+                    )}
+                  </div>
+                  {summaryView.githubUrl && (
+                    <Button asChild variant="outline" size="sm">
+                      <a
+                        href={summaryView.githubUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-testid="detail-github-link"
+                      >
+                        GitHub에서 보기
+                        <ExternalLink className="ui-icon-xs" aria-hidden="true" />
+                      </a>
+                    </Button>
+                  )}
+                </div>
+
+                {summaryView.hasSummary ? (
+                  <div data-testid="detail-activity-summary">
+                    {summaryView.summaryLine && (
+                      <p
+                        className={styles.summaryLead}
+                        data-testid="detail-activity-summary-line"
+                      >
+                        {summaryView.summaryLine}
+                      </p>
+                    )}
+                    <dl className={styles.factGrid}>
+                      {summaryView.authorLogin && (
+                        <div className={styles.factGridItem}>
+                          <dt>작성자</dt>
+                          <dd className="mono" data-testid="detail-summary-author">
+                            @{summaryView.authorLogin}
+                          </dd>
+                        </div>
+                      )}
+                      {summaryView.detailDateRange && (
+                        <div className={styles.factGridItem}>
+                          <dt>기간</dt>
+                          <dd className="mono" data-testid="detail-summary-period">
+                            {summaryView.detailDateRange}
+                          </dd>
+                        </div>
+                      )}
+                      {hasChangeMetrics && (
+                        <div className={styles.factGridItem}>
+                          <dt>변경 규모</dt>
+                          <dd className="mono" data-testid="detail-summary-metrics">
+                            {summaryView.commitCount !== null && (
+                              <span>커밋 {summaryView.commitCount}건</span>
+                            )}
+                            {summaryView.changedFiles !== null && (
+                              <span>파일 {summaryView.changedFiles}개</span>
+                            )}
+                            {(summaryView.additions !== null ||
+                              summaryView.deletions !== null) && (
+                              <span>
+                                {summaryView.additions !== null && (
+                                  <span className={styles.diffAdd}>
+                                    +{summaryView.additions}
+                                  </span>
+                                )}
+                                {summaryView.additions !== null &&
+                                  summaryView.deletions !== null &&
+                                  " / "}
+                                {summaryView.deletions !== null && (
+                                  <span className={styles.diffDel}>
+                                    −{summaryView.deletions}
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+                      )}
+                      {summaryView.linkedIssueCount !== null && (
+                        <div className={styles.factGridItem}>
+                          <dt>연결 이슈</dt>
+                          <dd
+                            className="mono"
+                            data-testid="detail-summary-linked-issues"
+                          >
+                            {summaryView.linkedIssueCount}건
+                          </dd>
+                        </div>
+                      )}
+                      {summaryView.topPaths.length > 0 && (
+                        <div
+                          className={`${styles.factGridItem} ${styles.factGridItemFull}`}
+                        >
+                          <dt>주요 경로</dt>
+                          <dd data-testid="detail-summary-top-paths">
+                            {summaryView.topPaths.map((filePath) => (
+                              <span key={filePath} className={styles.pathChip}>
+                                {filePath}
+                              </span>
+                            ))}
+                          </dd>
+                        </div>
+                      )}
+                      {summaryView.labels.length > 0 && (
+                        <div
+                          className={`${styles.factGridItem} ${styles.factGridItemFull}`}
+                        >
+                          <dt>라벨</dt>
+                          <dd data-testid="detail-summary-labels">
+                            {summaryView.labels.map((label) => (
+                              <span key={label} className={styles.labelChip}>
+                                {label}
+                              </span>
+                            ))}
+                          </dd>
+                        </div>
+                      )}
+                    </dl>
+                  </div>
+                ) : (
+                  <p
+                    className={styles.summaryEmptyNotice}
+                    data-testid="detail-activity-summary-empty"
+                  >
+                    요약 정보 없음
+                  </p>
+                )}
+
+                <div className={styles.narrativeSection}>
+                  {presentNarratives.length > 0 && (
+                    <dl className="meta-list" data-testid="detail-narrative-fields">
+                      {presentNarratives.map((field) => (
+                        <div key={field.key}>
+                          <dt>{field.label}</dt>
+                          <dd>{field.value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  )}
+
+                  {missingNarrativeLabels.length > 0 && (
+                    <div
+                      className={styles.narrativeHint}
+                      data-testid="detail-narrative-empty-hint"
+                    >
+                      <span>
+                        {presentNarratives.length === 0
+                          ? "배경·진행·결과 메모는 내용 편집으로 직접 작성할 수 있습니다."
+                          : `${missingNarrativeLabels.join(" · ")} 항목은 내용 편집으로 직접 작성할 수 있습니다.`}
+                      </span>
+                      {canEdit && !isEditing && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => {
+                            setShowExcludeConfirm(false);
+                            setIsEditing(true);
+                          }}
+                        >
+                          <Pencil className="ui-icon-xs" aria-hidden="true" />
+                          작성하기
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
-              <div>
-                <dt>진행한 작업</dt>
-                <dd>
-                  {event.action ??
-                    "아직 작성되지 않았습니다. '내용 편집'으로 보완할 수 있습니다."}
-                </dd>
-              </div>
-              <div>
-                <dt>결과 및 성과</dt>
-                <dd>
-                  {event.outcome ??
-                    "아직 작성되지 않았습니다. '내용 편집'으로 보완할 수 있습니다."}
-                </dd>
-              </div>
-            </dl>
-          </div>
+            );
+          })()}
 
           {/* Deterministic Review Hints (7 types) */}
           {event.review_flags.length > 0 && (

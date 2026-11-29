@@ -394,70 +394,231 @@ class PostgresSearchIndexer:
         raise_on_fence: bool = False,
         now: datetime | None = None,
     ) -> bool:
-        """Upsert or remove a single WorkEvent projection in ``public.search_entries``."""
-        if self.skip_index_update or not _search_entries_table_exists(cur):
+        """Upsert or remove a single WorkEvent projection in ``public.search_entries`` (2 SQL round-trips)."""
+        if self.skip_index_update:
             return False
         ts = now or self._now_fn()
 
         cur.execute(
             """
+            WITH ev AS (
+                SELECT
+                    we.id::text AS event_id,
+                    we.version,
+                    we.status,
+                    we.anchor_mode,
+                    we.title,
+                    we.problem,
+                    we.action,
+                    we.outcome,
+                    we.primary_anchor_source_object_id,
+                    EXISTS (
+                        SELECT 1
+                        FROM public.event_composite_memberships ecm
+                        INNER JOIN public.work_events comp
+                            ON comp.workspace_id = ecm.workspace_id
+                           AND comp.id = ecm.composite_event_id
+                        WHERE ecm.workspace_id = we.workspace_id
+                          AND ecm.member_event_id = we.id
+                          AND ecm.status = 'ACTIVE'
+                          AND comp.status IN ('CANDIDATE', 'CONFIRMED', 'STALE')
+                    ) AS is_active_composite_member
+                FROM public.work_events we
+                WHERE we.workspace_id = %s::uuid
+                  AND we.id = %s::uuid
+            ),
+            direct_objs AS (
+                SELECT ev.primary_anchor_source_object_id AS obj_id
+                FROM ev
+                WHERE ev.primary_anchor_source_object_id IS NOT NULL
+                UNION
+                SELECT em.source_object_id AS obj_id
+                FROM public.event_memberships em
+                WHERE em.workspace_id = %s::uuid
+                  AND em.event_id = %s::uuid
+                  AND em.status = 'ACTIVE'
+                  AND em.relation_class = 'MUST_LINK'
+                UNION
+                SELECT m_we.primary_anchor_source_object_id AS obj_id
+                FROM public.event_composite_memberships ecm
+                INNER JOIN public.work_events m_we
+                    ON m_we.workspace_id = ecm.workspace_id
+                   AND m_we.id = ecm.member_event_id
+                WHERE ecm.workspace_id = %s::uuid
+                  AND ecm.composite_event_id = %s::uuid
+                  AND ecm.status = 'ACTIVE'
+                  AND m_we.primary_anchor_source_object_id IS NOT NULL
+                UNION
+                SELECT m_em.source_object_id AS obj_id
+                FROM public.event_composite_memberships ecm
+                INNER JOIN public.event_memberships m_em
+                    ON m_em.workspace_id = ecm.workspace_id
+                   AND m_em.event_id = ecm.member_event_id
+                WHERE ecm.workspace_id = %s::uuid
+                  AND ecm.composite_event_id = %s::uuid
+                  AND ecm.status = 'ACTIVE'
+                  AND m_em.status = 'ACTIVE'
+                  AND m_em.relation_class = 'MUST_LINK'
+            ),
+            linked_objs AS (
+                SELECT DISTINCT
+                    so.source_resource_id,
+                    so.provider_object_id
+                FROM direct_objs d
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = %s::uuid
+                   AND so.id = d.obj_id
+            ),
+            linked_res AS (
+                SELECT DISTINCT source_resource_id
+                FROM linked_objs
+                WHERE source_resource_id IS NOT NULL
+            ),
+            res_checks AS (
+                SELECT
+                    lr.source_resource_id::text AS resource_id,
+                    (
+                        sr.id IS NOT NULL
+                        AND sr.status = 'ACTIVE'
+                        AND sr.visibility = 'PUBLIC'
+                        AND sa.status = 'ACTIVE'
+                    ) AS is_indexable,
+                    (
+                        sr.status = 'DELETED'
+                        OR EXISTS (
+                            SELECT 1
+                            FROM public.deletion_jobs dj
+                            WHERE dj.workspace_id = %s::uuid
+                              AND dj.source_resource_id = lr.source_resource_id
+                              AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+                        )
+                    ) AS is_fenced
+                FROM linked_res lr
+                LEFT JOIN public.source_resources sr
+                    ON sr.workspace_id = %s::uuid
+                   AND sr.id = lr.source_resource_id
+                LEFT JOIN public.source_accounts sa
+                    ON sa.workspace_id = sr.workspace_id
+                   AND sa.id = sr.source_account_id
+            )
             SELECT
-                we.id::text,
-                we.version,
-                we.status,
-                we.anchor_mode,
-                we.title,
-                we.problem,
-                we.action,
-                we.outcome,
-                EXISTS (
-                    SELECT 1
-                    FROM public.event_composite_memberships ecm
-                    INNER JOIN public.work_events comp
-                        ON comp.workspace_id = ecm.workspace_id
-                       AND comp.id = ecm.composite_event_id
-                    WHERE ecm.workspace_id = we.workspace_id
-                      AND ecm.member_event_id = we.id
-                      AND ecm.status = 'ACTIVE'
-                      AND comp.status IN ('CANDIDATE', 'CONFIRMED', 'STALE')
-                ) AS is_active_composite_member
-            FROM public.work_events we
-            WHERE we.workspace_id = %s::uuid
-              AND we.id = %s::uuid
+                (to_regclass('public.search_entries') IS NOT NULL) AS has_search_table,
+                ev.event_id,
+                ev.version,
+                ev.status,
+                ev.anchor_mode,
+                ev.title,
+                ev.problem,
+                ev.action,
+                ev.outcome,
+                ev.is_active_composite_member,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(rc.resource_id ORDER BY rc.resource_id ASC)
+                        FROM res_checks rc
+                    ),
+                    '[]'::jsonb
+                ) AS linked_resources,
+                COALESCE(
+                    (
+                        SELECT bool_and(rc.is_indexable)
+                        FROM res_checks rc
+                    ),
+                    false
+                ) AS all_indexable,
+                COALESCE(
+                    (
+                        SELECT bool_or(rc.is_fenced)
+                        FROM res_checks rc
+                    ),
+                    false
+                ) AS any_fenced,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(lo.provider_object_id ORDER BY lo.source_resource_id::text ASC, lo.provider_object_id ASC)
+                        FROM linked_objs lo
+                        WHERE lo.provider_object_id IS NOT NULL
+                    ),
+                    '[]'::jsonb
+                ) AS provider_tokens,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_array(m_we.title, m_we.problem, m_we.action, m_we.outcome)
+                            ORDER BY m_we.id ASC
+                        )
+                        FROM public.event_composite_memberships ecm
+                        INNER JOIN public.work_events m_we
+                            ON m_we.workspace_id = ecm.workspace_id
+                           AND m_we.id = ecm.member_event_id
+                        WHERE ecm.workspace_id = %s::uuid
+                          AND ecm.composite_event_id = %s::uuid
+                          AND ecm.status = 'ACTIVE'
+                    ),
+                    '[]'::jsonb
+                ) AS member_texts
+            FROM (SELECT 1) AS _probe
+            LEFT JOIN ev ON true
             """,
-            (workspace_id, event_id),
+            (
+                workspace_id,
+                event_id,
+                workspace_id,
+                event_id,
+                workspace_id,
+                event_id,
+                workspace_id,
+                event_id,
+                workspace_id,
+                workspace_id,
+                workspace_id,
+                workspace_id,
+                event_id,
+            ),
         )
         row = cur.fetchone()
-        if row is None:
-            self.delete_entity_in_tx(
-                cur,
-                workspace_id=workspace_id,
-                entity_type=SearchEntityType.WORK_EVENT,
-                entity_id=event_id,
+        if row is None or not bool(row[0]):
+            return False
+
+        if row[1] is None:
+            cur.execute(
+                """
+                DELETE FROM public.search_entries
+                WHERE workspace_id = %s::uuid
+                  AND entity_type = %s
+                  AND entity_id = %s::uuid
+                """,
+                (workspace_id, SearchEntityType.WORK_EVENT.value, event_id),
             )
             return False
 
-        ev_version = int(row[1])
-        ev_status = str(row[2])
-        anchor_mode = str(row[3])
-        title = str(row[4])
-        problem = str(row[5]) if row[5] is not None else ""
-        action = str(row[6]) if row[6] is not None else ""
-        outcome = str(row[7]) if row[7] is not None else ""
-        is_member = bool(row[8])
+        ev_version = int(row[2])
+        ev_status = str(row[3])
+        anchor_mode = str(row[4])
+        title = str(row[5])
+        problem = str(row[6]) if row[6] is not None else ""
+        action = str(row[7]) if row[7] is not None else ""
+        outcome = str(row[8]) if row[8] is not None else ""
+        is_member = bool(row[9])
+        linked_resources = [str(r) for r in (row[10] or [])]
+        all_indexable = bool(row[11]) and len(linked_resources) > 0
+        any_fenced = bool(row[12])
+        extra_tokens: list[str] = [str(t) for t in (row[13] or []) if t]
+        for parts in (row[14] or []):
+            if isinstance(parts, list):
+                for part in parts:
+                    if part:
+                        extra_tokens.append(str(part))
 
-        linked_resources, extra_tokens = _get_work_event_linked_resources_and_tokens(
-            cur, workspace_id=workspace_id, event_id=event_id
-        )
-        indexable, fenced = _resources_all_indexable(
-            cur, workspace_id=workspace_id, resource_ids=linked_resources
-        )
-        if fenced:
-            self.delete_entity_in_tx(
-                cur,
-                workspace_id=workspace_id,
-                entity_type=SearchEntityType.WORK_EVENT,
-                entity_id=event_id,
+        if any_fenced:
+            cur.execute(
+                """
+                DELETE FROM public.search_entries
+                WHERE workspace_id = %s::uuid
+                  AND entity_type = %s
+                  AND entity_id = %s::uuid
+                """,
+                (workspace_id, SearchEntityType.WORK_EVENT.value, event_id),
             )
             if raise_on_fence:
                 raise DeletionFenceActiveError(
@@ -465,12 +626,15 @@ class PostgresSearchIndexer:
                 )
             return False
 
-        if ev_status != "CONFIRMED" or is_member or not indexable:
-            self.delete_entity_in_tx(
-                cur,
-                workspace_id=workspace_id,
-                entity_type=SearchEntityType.WORK_EVENT,
-                entity_id=event_id,
+        if ev_status != "CONFIRMED" or is_member or not all_indexable:
+            cur.execute(
+                """
+                DELETE FROM public.search_entries
+                WHERE workspace_id = %s::uuid
+                  AND entity_type = %s
+                  AND entity_id = %s::uuid
+                """,
+                (workspace_id, SearchEntityType.WORK_EVENT.value, event_id),
             )
             return False
 
@@ -499,6 +663,314 @@ class PostgresSearchIndexer:
             now=ts,
         )
         return True
+
+    def sync_work_events_batch_in_tx(
+        self,
+        cur: psycopg.Cursor,
+        *,
+        workspace_id: str,
+        event_ids: list[str],
+        now: datetime | None = None,
+    ) -> int:
+        """Batch-sync multiple WorkEvents into ``public.search_entries`` in O(1) SQL round-trips."""
+        unique_ids = sorted(set(event_ids))
+        if self.skip_index_update or not unique_ids:
+            return 0
+        if len(unique_ids) == 1:
+            return 1 if self.sync_work_event_in_tx(
+                cur, workspace_id=workspace_id, event_id=unique_ids[0], now=now
+            ) else 0
+        ts = now or self._now_fn()
+
+        cur.execute(
+            """
+            WITH ev AS (
+                SELECT
+                    we.id AS event_uuid,
+                    we.id::text AS event_id,
+                    we.version,
+                    we.status,
+                    we.anchor_mode,
+                    we.title,
+                    we.problem,
+                    we.action,
+                    we.outcome,
+                    we.primary_anchor_source_object_id,
+                    EXISTS (
+                        SELECT 1
+                        FROM public.event_composite_memberships ecm
+                        INNER JOIN public.work_events comp
+                            ON comp.workspace_id = ecm.workspace_id
+                           AND comp.id = ecm.composite_event_id
+                        WHERE ecm.workspace_id = we.workspace_id
+                          AND ecm.member_event_id = we.id
+                          AND ecm.status = 'ACTIVE'
+                          AND comp.status IN ('CANDIDATE', 'CONFIRMED', 'STALE')
+                    ) AS is_active_composite_member
+                FROM public.work_events we
+                WHERE we.workspace_id = %s::uuid
+                  AND we.id = ANY(%s::uuid[])
+            ),
+            direct_objs AS (
+                SELECT ev.event_uuid, ev.primary_anchor_source_object_id AS obj_id
+                FROM ev
+                WHERE ev.primary_anchor_source_object_id IS NOT NULL
+                UNION
+                SELECT em.event_id AS event_uuid, em.source_object_id AS obj_id
+                FROM public.event_memberships em
+                WHERE em.workspace_id = %s::uuid
+                  AND em.event_id = ANY(%s::uuid[])
+                  AND em.status = 'ACTIVE'
+                  AND em.relation_class = 'MUST_LINK'
+                UNION
+                SELECT ecm.composite_event_id AS event_uuid, m_we.primary_anchor_source_object_id AS obj_id
+                FROM public.event_composite_memberships ecm
+                INNER JOIN public.work_events m_we
+                    ON m_we.workspace_id = ecm.workspace_id
+                   AND m_we.id = ecm.member_event_id
+                WHERE ecm.workspace_id = %s::uuid
+                  AND ecm.composite_event_id = ANY(%s::uuid[])
+                  AND ecm.status = 'ACTIVE'
+                  AND m_we.primary_anchor_source_object_id IS NOT NULL
+                UNION
+                SELECT ecm.composite_event_id AS event_uuid, m_em.source_object_id AS obj_id
+                FROM public.event_composite_memberships ecm
+                INNER JOIN public.event_memberships m_em
+                    ON m_em.workspace_id = ecm.workspace_id
+                   AND m_em.event_id = ecm.member_event_id
+                WHERE ecm.workspace_id = %s::uuid
+                  AND ecm.composite_event_id = ANY(%s::uuid[])
+                  AND ecm.status = 'ACTIVE'
+                  AND m_em.status = 'ACTIVE'
+                  AND m_em.relation_class = 'MUST_LINK'
+            ),
+            linked_objs AS (
+                SELECT DISTINCT
+                    d.event_uuid,
+                    so.source_resource_id,
+                    so.provider_object_id
+                FROM direct_objs d
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = %s::uuid
+                   AND so.id = d.obj_id
+            ),
+            linked_res AS (
+                SELECT DISTINCT event_uuid, source_resource_id
+                FROM linked_objs
+                WHERE source_resource_id IS NOT NULL
+            ),
+            res_checks AS (
+                SELECT
+                    lr.event_uuid,
+                    lr.source_resource_id::text AS resource_id,
+                    (
+                        sr.id IS NOT NULL
+                        AND sr.status = 'ACTIVE'
+                        AND sr.visibility = 'PUBLIC'
+                        AND sa.status = 'ACTIVE'
+                    ) AS is_indexable,
+                    (
+                        sr.status = 'DELETED'
+                        OR EXISTS (
+                            SELECT 1
+                            FROM public.deletion_jobs dj
+                            WHERE dj.workspace_id = %s::uuid
+                              AND dj.source_resource_id = lr.source_resource_id
+                              AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+                        )
+                    ) AS is_fenced
+                FROM linked_res lr
+                LEFT JOIN public.source_resources sr
+                    ON sr.workspace_id = %s::uuid
+                   AND sr.id = lr.source_resource_id
+                LEFT JOIN public.source_accounts sa
+                    ON sa.workspace_id = sr.workspace_id
+                   AND sa.id = sr.source_account_id
+            )
+            SELECT
+                (to_regclass('public.search_entries') IS NOT NULL) AS has_search_table,
+                ev.event_id,
+                ev.version,
+                ev.status,
+                ev.anchor_mode,
+                ev.title,
+                ev.problem,
+                ev.action,
+                ev.outcome,
+                ev.is_active_composite_member,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(rc.resource_id ORDER BY rc.resource_id ASC)
+                        FROM res_checks rc
+                        WHERE rc.event_uuid = ev.event_uuid
+                    ),
+                    '[]'::jsonb
+                ) AS linked_resources,
+                COALESCE(
+                    (
+                        SELECT bool_and(rc.is_indexable)
+                        FROM res_checks rc
+                        WHERE rc.event_uuid = ev.event_uuid
+                    ),
+                    false
+                ) AS all_indexable,
+                COALESCE(
+                    (
+                        SELECT bool_or(rc.is_fenced)
+                        FROM res_checks rc
+                        WHERE rc.event_uuid = ev.event_uuid
+                    ),
+                    false
+                ) AS any_fenced,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(lo.provider_object_id ORDER BY lo.source_resource_id::text ASC, lo.provider_object_id ASC)
+                        FROM linked_objs lo
+                        WHERE lo.event_uuid = ev.event_uuid
+                          AND lo.provider_object_id IS NOT NULL
+                    ),
+                    '[]'::jsonb
+                ) AS provider_tokens,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_array(m_we.title, m_we.problem, m_we.action, m_we.outcome)
+                            ORDER BY m_we.id ASC
+                        )
+                        FROM public.event_composite_memberships ecm
+                        INNER JOIN public.work_events m_we
+                            ON m_we.workspace_id = ecm.workspace_id
+                           AND m_we.id = ecm.member_event_id
+                        WHERE ecm.workspace_id = %s::uuid
+                          AND ecm.composite_event_id = ev.event_uuid
+                          AND ecm.status = 'ACTIVE'
+                    ),
+                    '[]'::jsonb
+                ) AS member_texts
+            FROM (SELECT 1) AS _probe
+            LEFT JOIN ev ON true
+            """,
+            (
+                workspace_id,
+                unique_ids,
+                workspace_id,
+                unique_ids,
+                workspace_id,
+                unique_ids,
+                workspace_id,
+                unique_ids,
+                workspace_id,
+                workspace_id,
+                workspace_id,
+                workspace_id,
+            ),
+        )
+        rows = cur.fetchall()
+        if not rows or not bool(rows[0][0]):
+            return 0
+
+        found_ids: set[str] = set()
+        delete_ids: list[str] = []
+        upsert_rows: list[tuple[Any, ...]] = []
+
+        for row in rows:
+            if row[1] is None:
+                continue
+            eid = str(row[1])
+            found_ids.add(eid)
+            ev_version = int(row[2])
+            ev_status = str(row[3])
+            anchor_mode = str(row[4])
+            title = str(row[5])
+            problem = str(row[6]) if row[6] is not None else ""
+            action = str(row[7]) if row[7] is not None else ""
+            outcome = str(row[8]) if row[8] is not None else ""
+            is_member = bool(row[9])
+            linked_resources = [str(r) for r in (row[10] or [])]
+            all_indexable = bool(row[11]) and len(linked_resources) > 0
+            any_fenced = bool(row[12])
+            extra_tokens: list[str] = [str(t) for t in (row[13] or []) if t]
+            for parts in (row[14] or []):
+                if isinstance(parts, list):
+                    for part in parts:
+                        if part:
+                            extra_tokens.append(str(part))
+
+            if any_fenced or ev_status != "CONFIRMED" or is_member or not all_indexable:
+                delete_ids.append(eid)
+                continue
+
+            title_or_summary = _truncate_clean(title, MAX_TITLE_OR_SUMMARY_LEN)
+            token_parts = [title, problem, action, outcome, *extra_tokens]
+            search_tokens_text = _truncate_clean(
+                " ".join(p for p in token_parts if p and p.strip()),
+                MAX_SEARCH_TOKENS_LEN,
+            )
+            single_resource_id = linked_resources[0] if len(linked_resources) == 1 else None
+            meta = {
+                "anchor_mode": anchor_mode,
+                "linked_resource_ids": linked_resources,
+            }
+            assert_no_forbidden_raw_keys(meta, field_name="search_entries.projection_metadata")
+            assert_no_forbidden_secret_keys(meta, field_name="search_entries.projection_metadata")
+            upsert_rows.append(
+                (
+                    str(uuid.uuid4()),
+                    workspace_id,
+                    single_resource_id,
+                    SearchEntityType.WORK_EVENT.value,
+                    eid,
+                    ev_version,
+                    ev_status,
+                    title_or_summary,
+                    search_tokens_text,
+                    self.index_version,
+                    Jsonb(meta),
+                    ts,
+                )
+            )
+
+        for missing_id in unique_ids:
+            if missing_id not in found_ids:
+                delete_ids.append(missing_id)
+
+        if delete_ids:
+            cur.execute(
+                """
+                DELETE FROM public.search_entries
+                WHERE workspace_id = %s::uuid
+                  AND entity_type = %s
+                  AND entity_id = ANY(%s::uuid[])
+                """,
+                (workspace_id, SearchEntityType.WORK_EVENT.value, delete_ids),
+            )
+
+        if upsert_rows:
+            cur.executemany(
+                """
+                INSERT INTO public.search_entries (
+                    id, workspace_id, source_resource_id, entity_type, entity_id,
+                    entity_version, status_projection, title_or_summary,
+                    search_tokens_text, index_version, projection_metadata, updated_at
+                ) VALUES (
+                    %s::uuid, %s::uuid, %s::uuid, %s, %s::uuid,
+                    %s, %s, %s,
+                    %s, %s, %s, %s
+                )
+                ON CONFLICT (workspace_id, entity_type, entity_id)
+                DO UPDATE SET
+                    source_resource_id = EXCLUDED.source_resource_id,
+                    entity_version = EXCLUDED.entity_version,
+                    status_projection = EXCLUDED.status_projection,
+                    title_or_summary = EXCLUDED.title_or_summary,
+                    search_tokens_text = EXCLUDED.search_tokens_text,
+                    index_version = EXCLUDED.index_version,
+                    projection_metadata = EXCLUDED.projection_metadata,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                upsert_rows,
+            )
+        return len(upsert_rows)
 
     def sync_fact_in_tx(
         self,

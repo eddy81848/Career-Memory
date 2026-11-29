@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import type {
   EventReviewAdapter,
   EventReviewHarnessControls,
@@ -12,7 +13,13 @@ import type {
 import { MockFixtureImportAdapter } from "@/adapters/mock-fixture-adapter";
 import {
   Button,
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
   WizardStepper,
+  WorkspaceLoadingSkeleton,
   type WizardStepItem,
 } from "@/components/ui";
 import {
@@ -34,6 +41,7 @@ import { EventInboxApp } from "./event-review/EventInboxApp";
 import { ImportStatusPanel } from "./ImportStatusPanel";
 import { PrototypeScenarioBar } from "./PrototypeScenarioBar";
 import { RepositorySelector } from "./RepositorySelector";
+import { BrandMark } from "@/components/ui/brand-mark";
 
 export interface ImportJourneyAppProps {
   /** Optional injected adapter for testing or future contract implementation. */
@@ -48,6 +56,16 @@ export interface ImportJourneyAppProps {
   pollIntervalMs?: number;
   /** True when rendered inside LiveFullstackShell so the top header is not duplicated. */
   embeddedInShell?: boolean;
+  /** Optional test ID forwarded to the unified loading skeleton while bootstrapping. */
+  loadingTestId?: string;
+  /** Optional timestamp (ms) when shell loading started for continuous 8s delay detection. */
+  loadingStartedAtMs?: number;
+  /** Optional threshold (ms) before showing slow-loading guidance (defaults to 8000ms). */
+  loadingSlowThresholdMs?: number;
+  /** Optional shell-level retry callback when user retries from the loading skeleton. */
+  onShellRetry?: () => void;
+  /** Notifies parent shell once initial bootstrap settles so header and body appear together. */
+  onBootstrapSettled?: () => void;
 }
 
 export function ImportJourneyApp({
@@ -57,6 +75,11 @@ export function ImportJourneyApp({
   eventReviewHarness,
   pollIntervalMs = 500,
   embeddedInShell = false,
+  loadingTestId,
+  loadingStartedAtMs,
+  loadingSlowThresholdMs,
+  onShellRetry,
+  onBootstrapSettled,
 }: ImportJourneyAppProps) {
   const defaultAdapterRef = useRef<MockFixtureImportAdapter | null>(null);
   if (!injectedAdapter && !defaultAdapterRef.current) {
@@ -83,9 +106,13 @@ export function ImportJourneyApp({
   // Optional real-time progress snapshot returned by GET /v1/sync-runs/{id}/progress
   const [serverProgress, setServerProgress] =
     useState<ImportRunProgressSnapshot | null>(null);
+  const [localLoadStartedAtMs, setLocalLoadStartedAtMs] = useState(() =>
+    Date.now()
+  );
 
   // Lifecycle, concurrency, and stale-response guards
   const isMountedRef = useRef(true);
+  const hasSucceededBootstrapRef = useRef(false);
   const inFlightSubmitTokenRef = useRef<number | null>(null);
   const inFlightPollRef = useRef(false);
   const pollTimerRef = useRef<number | null>(null);
@@ -93,6 +120,8 @@ export function ImportJourneyApp({
   const activeRunIdRef = useRef<string | null>(null);
   const selectedRepoIdRef = useRef<string | null>(null);
   const isAuthScopeReadyRef = useRef(false);
+  const onBootstrapSettledRef = useRef(onBootstrapSettled);
+  onBootstrapSettledRef.current = onBootstrapSettled;
 
   const clearPollTimer = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -131,6 +160,7 @@ export function ImportJourneyApp({
         return;
       }
       if (result.ok) {
+        hasSucceededBootstrapRef.current = true;
         const isScopeReady =
           !result.data.workspaceAccessRevoked &&
           result.data.serviceAuth.status === "authenticated" &&
@@ -149,8 +179,10 @@ export function ImportJourneyApp({
           ? result.data.latestRun?.runId ?? null
           : null;
         dispatch({ type: "BOOTSTRAP_SUCCESS", payload: result.data });
+        onBootstrapSettledRef.current?.();
       } else {
         dispatch({ type: "BOOTSTRAP_NETWORK_ERROR", fault: result.fault });
+        onBootstrapSettledRef.current?.();
       }
     },
     [adapter, invalidateInFlightOperations]
@@ -309,13 +341,85 @@ export function ImportJourneyApp({
     dispatch({ type: "SET_SCENARIO", scenarioId });
   };
 
+  const loadKnownRepositoryRun = useCallback(
+    async (repoId: string, token: number) => {
+      if (!adapter.recoverRepositoryRun || !isAuthScopeReadyRef.current) {
+        return;
+      }
+      dispatch({
+        type: "REFRESH_STATUS_START",
+        label: "선택한 저장소의 기존 불러오기 상태를 확인하고 있습니다.",
+      });
+      const result = await adapter.recoverRepositoryRun({
+        repoId,
+        knownRunId: null,
+      });
+      if (
+        !isMountedRef.current ||
+        token !== operationTokenRef.current ||
+        !isAuthScopeReadyRef.current ||
+        selectedRepoIdRef.current !== repoId
+      ) {
+        return;
+      }
+      if (result.ok) {
+        const recoveredRun = result.data.run;
+        activeRunIdRef.current = recoveredRun?.runId ?? null;
+        if (recoveredRun) {
+          selectedRepoIdRef.current = recoveredRun.repositoryId;
+        } else {
+          setServerProgress(null);
+        }
+        dispatch({
+          type: "RECOVERY_LOOKUP_SYNCED",
+          run: recoveredRun,
+          githubConnection: result.data.githubConnection,
+          recoveryNotice:
+            recoveredRun?.status === "running"
+              ? {
+                  kind: "attached_existing_run",
+                  message: `이미 진행 중인 가져오기 작업에 연결했습니다 (${recoveredRun.runId}).`,
+                  restoredAt: result.data.checkedAt,
+                }
+              : null,
+          pendingRetry: result.data.pendingRetry,
+        });
+      } else {
+        if (
+          (result.serviceAuth &&
+            result.serviceAuth.status !== "authenticated") ||
+          result.workspaceAccessRevoked
+        ) {
+          isAuthScopeReadyRef.current = false;
+          activeRunIdRef.current = null;
+          selectedRepoIdRef.current = null;
+          setServerProgress(null);
+        } else if (result.clearActiveRun) {
+          activeRunIdRef.current = null;
+          setServerProgress(null);
+        }
+        dispatch({
+          type: "UNCONFIRMED_FAULT",
+          fault: result.fault,
+          serviceAuth: result.serviceAuth,
+          workspaceAccessRevoked: result.workspaceAccessRevoked,
+          clearActiveRun: result.clearActiveRun,
+          pendingRetry: result.pendingRetry,
+        });
+      }
+    },
+    [adapter]
+  );
+
   const handleSelectRepo = (repoId: string) => {
     if (isImportRequestLocked(state)) {
       dispatch({ type: "SELECT_REPO", repoId });
       return;
     }
-    if (selectedRepoIdRef.current !== repoId) {
-      invalidateInFlightOperations();
+    const switchedDifferentRepo = selectedRepoIdRef.current !== repoId;
+    let token = operationTokenRef.current;
+    if (switchedDifferentRepo) {
+      token = invalidateInFlightOperations();
       selectedRepoIdRef.current = repoId;
       adapter.selectRepository?.(repoId);
       setServerProgress(null);
@@ -324,6 +428,20 @@ export function ImportJourneyApp({
       }
     }
     dispatch({ type: "SELECT_REPO", repoId });
+
+    if (switchedDifferentRepo && isAuthScopeReadyRef.current) {
+      const targetRepo = state.repositories.find((r) => r.repoId === repoId);
+      const hasServerKnownRun = Boolean(
+        targetRepo?.latestImportReady ||
+          targetRepo?.latestSyncRunStatus === "SUCCESS" ||
+          targetRepo?.latestSyncRunStatus === "RUNNING" ||
+          targetRepo?.latestSyncRunStatus === "PENDING" ||
+          targetRepo?.latestSyncRunId
+      );
+      if (hasServerKnownRun && adapter.recoverRepositoryRun) {
+        void loadKnownRepositoryRun(repoId, token);
+      }
+    }
   };
 
   const handleRecoverStatus = useCallback(async () => {
@@ -721,6 +839,69 @@ export function ImportJourneyApp({
           pendingRetry: result.data.pendingRetry,
         });
       } else {
+        const isRecoverableConflict =
+          result.fault.httpStatus === 409 &&
+          result.fault.errorCode !== "IDEMPOTENCY_CONFLICT" &&
+          result.fault.errorCode !== "IDEMPOTENCY_KEY_EXPIRED" &&
+          result.fault.errorCode !== "RESOURCE_VERSION_CONFLICT";
+
+        if (
+          isRecoverableConflict &&
+          adapter.recoverRepositoryRun &&
+          isAuthScopeReadyRef.current &&
+          state.selectedRepoId
+        ) {
+          const recovery = await adapter.recoverRepositoryRun({
+            repoId: state.selectedRepoId,
+            knownRunId: null,
+          });
+          if (!isMountedRef.current || token !== operationTokenRef.current) {
+            return;
+          }
+          if (recovery.ok && recovery.data.run) {
+            const recoveredRun = recovery.data.run;
+            activeRunIdRef.current = recoveredRun.runId;
+            selectedRepoIdRef.current = recoveredRun.repositoryId;
+            const noticeMessage =
+              recoveredRun.status === "succeeded"
+                ? `이미 불러온 프로젝트라 기존 결과를 보여드려요 (${recoveredRun.runId}).`
+                : recoveredRun.status === "running"
+                  ? `이미 진행 중인 가져오기 작업에 연결했습니다 (${recoveredRun.runId}).`
+                  : `이미 기록된 프로젝트 불러오기 결과를 불러왔습니다 (${recoveredRun.runId}).`;
+            dispatch({
+              type: "RUN_UPDATED_FROM_SERVER",
+              run: recoveredRun,
+              githubConnection: recovery.data.githubConnection,
+              recoveryNotice: {
+                kind: "attached_existing_run",
+                message: noticeMessage,
+                restoredAt: recovery.data.checkedAt,
+              },
+              pendingRetry: recovery.data.pendingRetry,
+            });
+            return;
+          }
+          if (
+            !recovery.ok &&
+            ((recovery.serviceAuth &&
+              recovery.serviceAuth.status !== "authenticated") ||
+              recovery.workspaceAccessRevoked)
+          ) {
+            isAuthScopeReadyRef.current = false;
+            activeRunIdRef.current = null;
+            selectedRepoIdRef.current = null;
+            dispatch({
+              type: "UNCONFIRMED_FAULT",
+              fault: recovery.fault,
+              serviceAuth: recovery.serviceAuth,
+              workspaceAccessRevoked: recovery.workspaceAccessRevoked,
+              clearActiveRun: recovery.clearActiveRun,
+              pendingRetry: recovery.pendingRetry,
+            });
+            return;
+          }
+        }
+
         if (
           (result.serviceAuth &&
             result.serviceAuth.status !== "authenticated") ||
@@ -972,6 +1153,57 @@ export function ImportJourneyApp({
     },
   ];
 
+  const handleRetryBootstrapFromSkeleton = useCallback(() => {
+    setLocalLoadStartedAtMs(Date.now());
+    if (onShellRetry) {
+      onShellRetry();
+      return;
+    }
+    void runBootstrap(false);
+  }, [onShellRetry, runBootstrap]);
+
+  if (state.phase === "bootstrapping") {
+    return (
+      <WorkspaceLoadingSkeleton
+        testId={loadingTestId ?? "import-journey-loading"}
+        showHeader={!embeddedInShell}
+        startedAtMs={loadingStartedAtMs ?? localLoadStartedAtMs}
+        slowThresholdMs={loadingSlowThresholdMs}
+        onRetry={handleRetryBootstrapFromSkeleton}
+      />
+    );
+  }
+
+  if (
+    !hasSucceededBootstrapRef.current &&
+    state.serviceAuth.status === "authenticating" &&
+    state.unconfirmedFault
+  ) {
+    return (
+      <div className="saas-state-card">
+        <Card role="alert" data-testid="import-bootstrap-error">
+          <CardHeader>
+            <CardTitle>작업 공간을 불러오지 못했습니다</CardTitle>
+            <CardDescription>{state.unconfirmedFault.message}</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="action-row">
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="import-bootstrap-retry-button"
+                onClick={handleRetryBootstrapFromSkeleton}
+              >
+                <RefreshCw className="ui-icon-xs" aria-hidden="true" />
+                다시 시도
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
   return (
     <div className="page-shell">
       <a href="#main-content" className="skip-link">
@@ -989,9 +1221,7 @@ export function ImportJourneyApp({
           >
             <div className="page-header__nav-row">
               <div className="brand-row">
-                <span className="brand-mark" aria-hidden="true">
-                  CM
-                </span>
+                <BrandMark />
                 <div>
                   <p className="brand-kicker">Career Memory</p>
                   <h1 className="page-title">GitHub 프로젝트 불러오기</h1>
@@ -1097,16 +1327,20 @@ export function ImportJourneyApp({
               workspaceAccessRevoked={state.workspaceAccessRevoked}
               repositories={state.repositories}
               selectedRepoId={state.selectedRepoId}
+              succeededRepoIds={state.succeededRepoIds}
+              activeRun={state.activeRun}
               isSubmitting={
                 state.phase === "submitting_import" ||
                 state.phase === "retrying_import"
               }
               isRunActive={state.activeRun?.status === "running"}
               isSelectedRepoSucceeded={repoSucceeded}
+              canOpenEventInbox={eventInboxEligible}
               canSubmit={canSubmitInitialImport(state)}
               duplicateGuardNotice={state.duplicateGuardNotice}
               onSelectRepo={handleSelectRepo}
               onSubmitImport={() => void handleSubmitImport()}
+              onEnterEventInbox={() => setActiveWorkspaceTab("event_inbox")}
             />
 
             <ImportStatusPanel
@@ -1131,7 +1365,6 @@ export function ImportJourneyApp({
               <PrototypeScenarioBar
                 scenarioId={state.scenarioId}
                 disabled={
-                  state.phase === "bootstrapping" ||
                   state.phase === "submitting_import" ||
                   state.phase === "retrying_import"
                 }

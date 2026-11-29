@@ -797,6 +797,9 @@ jobs:
           SUPABASE_URL: ${{ vars.STAGING_SUPABASE_URL }}
           ALLOWED_WEB_ORIGINS: ${{ vars.STAGING_ALLOWED_WEB_ORIGINS }}
           STAGING_SUPABASE_ANON_KEY: ${{ secrets.STAGING_SUPABASE_ANON_KEY }}
+          CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
+          CF_ACCESS_AUD: ${{ vars.CF_ACCESS_AUD }}
+          DEV_ALLOWED_EMAILS: ${{ vars.DEV_ALLOWED_EMAILS }}
         run: |
           if ! [[ "$WEB_IMAGE_DIGEST" =~ ^us-central1-docker\.pkg\.dev/[a-z0-9._/\-]+@sha256:[0-9a-f]{64}$ ]]; then
             echo "ERROR: WEB_IMAGE_DIGEST must be a pinned us-central1 @sha256 digest." >&2
@@ -816,7 +819,7 @@ jobs:
               --allow-unauthenticated \
               "${EXTRA_TRAFFIC_ARGS[@]}" \
               --tag candidate \
-              --set-env-vars "^|^SUPABASE_URL=${SUPABASE_URL}|SUPABASE_ANON_KEY=${STAGING_SUPABASE_ANON_KEY}|CAREER_MEMORY_API_ORIGIN=${API_URL}|CAREER_MEMORY_PUBLIC_WEB_ORIGIN=${ALLOWED_WEB_ORIGINS}|CAREER_MEMORY_REQUIRE_EDGE_AUTH=true" \
+              --set-env-vars "^|^SUPABASE_URL=${SUPABASE_URL}|SUPABASE_ANON_KEY=${STAGING_SUPABASE_ANON_KEY}|CAREER_MEMORY_API_ORIGIN=${API_URL}|CAREER_MEMORY_PUBLIC_WEB_ORIGIN=${ALLOWED_WEB_ORIGINS}|CAREER_MEMORY_REQUIRE_EDGE_AUTH=true|CAREER_MEMORY_DEV_ACCESS_MODE=cloudflare_access|CAREER_MEMORY_CF_ACCESS_TEAM_DOMAIN=${CF_ACCESS_TEAM_DOMAIN}|CAREER_MEMORY_CF_ACCESS_AUD=${CF_ACCESS_AUD}|CAREER_MEMORY_DEV_ALLOWED_EMAILS=${DEV_ALLOWED_EMAILS}" \
               --set-secrets "CAREER_MEMORY_ORIGIN_HMAC_SECRET=cm-origin-hmac-secret:latest,CAREER_MEMORY_BFF_COOKIE_SECRET=cm-bff-session-secret:latest" \
               --min-instances 0 \
               --max-instances 2 \

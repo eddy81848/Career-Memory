@@ -121,6 +121,19 @@ async function resetStub(): Promise<void> {
   if (!res.ok) throw new Error(`reset failed: ${res.status}`);
 }
 
+async function configureStub(config: {
+  disable_bulk_confirm?: boolean;
+  detail_delay_ms?: number;
+  next_confirm_status?: number | null;
+}): Promise<void> {
+  const res = await fetch(`${baseUrl}/__control/config`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(config),
+  });
+  if (!res.ok) throw new Error(`config failed: ${res.status}`);
+}
+
 async function bumpServerVersion(
   eventId: string,
   status = "CONFIRMED"
@@ -315,5 +328,112 @@ describe("M3 Event Review real 127.0.0.1 FastAPI HTTP wire contract", () => {
     );
     await user.click(screen.getByTestId("event-technical-details-trigger"));
     expect(screen.getByTestId("detail-version-badge")).toHaveTextContent("v2");
+  });
+
+  it("normalizes activity_summary, supports C2 bulk-confirm mixed outcomes, falls back on 404 sequentially, dedupes concurrent detail GETs, and never auto-retries on 504", async () => {
+    await resetStub();
+    const transport = new FetchEventReviewHttpTransport({ baseUrl });
+
+    // 1. Verify activity_summary (present on evt_pr_104, null on evt_dc_209)
+    const listRes = await transport.listWorkEvents({ limit: 50 });
+    expect(listRes.ok).toBe(true);
+    if (!listRes.ok) return;
+    const prItem = listRes.data.items.find((i) => i.event_id === "evt_pr_104");
+    const dcItem = listRes.data.items.find((i) => i.event_id === "evt_dc_209");
+    expect(prItem?.activity_summary?.pr_number).toBe(104);
+    expect(prItem?.activity_summary?.summary_line).toContain("멱등성");
+    expect(dcItem?.activity_summary).toBeNull();
+
+    // 2. Concurrent detail GET deduplication -> strictly 1 wire GET recorded!
+    await configureStub({ detail_delay_ms: 80 });
+    const [d1, d2, d3] = await Promise.all([
+      transport.getWorkEventDetail("evt_pr_104"),
+      transport.getWorkEventDetail("evt_pr_104"),
+      transport.getWorkEventDetail("evt_pr_104"),
+    ]);
+    expect(d1.ok && d2.ok && d3.ok).toBe(true);
+    await configureStub({ detail_delay_ms: 0 });
+    const logsAfterDedupe = await getRecordedRequests();
+    const detailGets = logsAfterDedupe.filter(
+      (r) => r.method === "GET" && r.path === "/v1/work-events/evt_pr_104"
+    );
+    expect(detailGets).toHaveLength(1);
+
+    // 3. C2 POST /v1/work-events/actions/bulk-confirm with mixed results (1 CONFIRMED + 1 CONFLICT)
+    const bulkMixed = await transport.bulkConfirmWorkEvents({
+      items: [
+        { event_id: "evt_pr_104", expected_version: 1 },
+        { event_id: "evt_dc_209", expected_version: 99 },
+      ],
+      reason: "Contract bulk mixed test",
+    });
+    expect(bulkMixed.ok).toBe(true);
+    if (!bulkMixed.ok) return;
+    expect(bulkMixed.data.confirmed_count).toBe(1);
+    expect(bulkMixed.data.failed_count).toBe(1);
+    expect(bulkMixed.data.results).toEqual([
+      {
+        event_id: "evt_pr_104",
+        outcome: "CONFIRMED",
+        version: 2,
+        error_code: null,
+      },
+      {
+        event_id: "evt_dc_209",
+        outcome: "CONFLICT",
+        version: 1,
+        error_code: "EVENT_VERSION_CONFLICT",
+      },
+    ]);
+
+    // 4. 404 fallback on /bulk-confirm -> falls back to single /actions/confirm (concurrency <= 2)
+    await resetStub();
+    await configureStub({ disable_bulk_confirm: true });
+    const fallbackRes = await transport.bulkConfirmWorkEvents({
+      items: [
+        { event_id: "evt_pr_104", expected_version: 1 },
+        { event_id: "evt_dc_209", expected_version: 1 },
+      ],
+      reason: "Fallback test",
+    });
+    expect(fallbackRes.ok).toBe(true);
+    if (!fallbackRes.ok) return;
+    expect(fallbackRes.data.used_fallback).toBe(true);
+    expect(fallbackRes.data.confirmed_count).toBe(2);
+    expect(fallbackRes.data.failed_count).toBe(0);
+
+    const fallbackLogs = await getRecordedRequests();
+    const bulkPost = fallbackLogs.find(
+      (r) => r.method === "POST" && r.path === "/v1/work-events/actions/bulk-confirm"
+    );
+    expect(bulkPost?.status).toBe(404);
+    const singleConfirms = fallbackLogs.filter(
+      (r) =>
+        r.method === "POST" &&
+        r.path.startsWith("/v1/work-events/") &&
+        r.path.endsWith("/actions/confirm")
+    );
+    expect(singleConfirms).toHaveLength(2);
+
+    // 5. Real HTTP 504 on confirm -> ZERO auto-retry, exactly 1 POST recorded
+    await resetStub();
+    await configureStub({ next_confirm_status: 504 });
+    const timeoutRes = await transport.confirmWorkEvent({
+      event_id: "evt_pr_104",
+      expected_version: 1,
+    });
+    expect(timeoutRes.ok).toBe(false);
+    if (!timeoutRes.ok) {
+      expect(timeoutRes.error.httpStatus).toBe(504);
+      expect(timeoutRes.error.code).toBe("HTTP_504");
+    }
+    const timeoutLogs = await getRecordedRequests();
+    const timeoutPosts = timeoutLogs.filter(
+      (r) =>
+        r.method === "POST" &&
+        r.path === "/v1/work-events/evt_pr_104/actions/confirm"
+    );
+    expect(timeoutPosts).toHaveLength(1);
+    expect(timeoutPosts[0].status).toBe(504);
   });
 });

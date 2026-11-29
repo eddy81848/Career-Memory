@@ -151,4 +151,57 @@ test.describe("Career Memory Event Review (browser E2E)", () => {
     ).toBeVisible();
     await expect(page.getByTestId("action-keep-button")).toBeDisabled();
   });
+
+  test("displays activity summary, safe GitHub link, Select All, and bulk confirm flow to Claim Review CTA", async ({
+    page,
+  }) => {
+    await page.goto("/event-review");
+    await expect(page.getByTestId("event-inbox-root")).toBeVisible();
+
+    // 1. Activity summary on list row & detail panel + safe GitHub link
+    await expect(
+      page.getByTestId("event-list-summary-evt_pr_104")
+    ).toContainText("커밋 2");
+    await expect(
+      page.getByTestId("event-list-no-summary-evt_dc_215")
+    ).toContainText("요약 정보 없음");
+
+    const ghLink = page.getByTestId("detail-github-link");
+    await expect(ghLink).toBeVisible();
+    await expect(ghLink).toHaveAttribute("target", "_blank");
+    await expect(ghLink).toHaveAttribute("rel", "noopener noreferrer");
+
+    // 2. Select evt_dc_215 -> empty narrative collapsed into short hint
+    await page.getByTestId("select-event-evt_dc_215").click();
+    await expect(
+      page.getByTestId("detail-activity-summary-empty")
+    ).toContainText("요약 정보 없음");
+    await expect(
+      page.getByTestId("detail-narrative-empty-hint")
+    ).toContainText("내용 편집으로 직접 작성할 수 있습니다");
+
+    // 3. Select All -> Bulk Confirm selected (4 candidates) -> completion summary & Claim Review CTA
+    await page.getByTestId("select-all-events-checkbox").check();
+    await expect(
+      page.getByTestId("bulk-confirm-selected-button")
+    ).toContainText("선택 항목 확정 (4)");
+    await page.getByTestId("bulk-confirm-selected-button").click();
+
+    await expect(page.getByTestId("bulk-confirm-modal")).toBeVisible();
+    await page.getByTestId("confirm-bulk-confirm-submit-button").click();
+
+    await expect(
+      page.getByTestId("bulk-confirm-result-summary")
+    ).toBeVisible();
+    await expect(
+      page.getByTestId("bulk-result-confirmed-count")
+    ).toContainText("확정 4건");
+    await expect(
+      page.getByTestId("bulk-confirm-go-claim-review-link")
+    ).toHaveAttribute("href", "/claim-review");
+
+    await page.getByTestId("bulk-confirm-close-button").click();
+    await expect(page.getByTestId("candidate-event-count")).toContainText("0건");
+    await expect(page.getByTestId("confirmed-event-count")).toContainText("5건");
+  });
 });

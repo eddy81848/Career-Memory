@@ -1313,7 +1313,15 @@ class FullstackPostgresRuntime:
         if confirmed_id is None and events_resp.items:
             # Prefer PR #101 (webhook replay latency p99 180ms -> 42ms)
             target_ev = next(
-                (e for e in events_resp.items if "101" in e.title),
+                (
+                    e
+                    for e in events_resp.items
+                    if (
+                        e.activity_summary is not None
+                        and e.activity_summary.pr_number == 101
+                    )
+                    or "101" in e.title
+                ),
                 events_resp.items[0],
             )
             edited = self.work_events_mutation_service.edit_work_event(

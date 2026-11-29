@@ -49,3 +49,9 @@ export {
   DialogDescription,
   DialogFooter,
 } from "./dialog";
+export {
+  Skeleton,
+  WorkspaceLoadingSkeleton,
+  type SkeletonProps,
+  type WorkspaceLoadingSkeletonProps,
+} from "./skeleton";

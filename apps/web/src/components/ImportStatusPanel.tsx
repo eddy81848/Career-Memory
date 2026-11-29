@@ -231,7 +231,11 @@ export function ImportStatusPanel({
             >
               <strong>
                 {recoveryNotice.kind === "attached_existing_run"
-                  ? "진행 중인 작업 연결:"
+                  ? activeRun?.status === "succeeded"
+                    ? "기존 결과 안내:"
+                    : activeRun?.status === "running"
+                      ? "진행 중인 작업 연결:"
+                      : "기존 실행 안내:"
                   : "상태 복구:"}
               </strong>{" "}
               {recoveryNotice.message}

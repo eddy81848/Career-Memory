@@ -2208,5 +2208,48 @@ describe("ContractSyncRunClient (OpenAPI 0.2.0-draft synthetic HTTP)", () => {
         expect(success.data.run.completedAt).toBe("2026-10-05T09:00:00Z");
       }
     });
+
+    it("attaches existing completed run on 409 already-imported conflict with existing_run_id using friendly non-error notice", async () => {
+      const { transport, requests } = createScriptedTransport([
+        () => ({
+          status: 409,
+          rawBody: JSON.stringify({
+            error: {
+              code: "INITIAL_IMPORT_ALREADY_COMPLETED",
+              details: { existing_run_id: "run-completed-77" },
+            },
+          }),
+        }),
+        () => ({
+          status: 200,
+          rawBody: JSON.stringify({
+            status: "SUCCESS",
+            run_version: 2,
+            plan_id: "plan-completed-77",
+            import_ready: true,
+            processing_status: "COMPLETE",
+            observed_at: "2026-11-28T10:00:00Z",
+            source_drift: false,
+            retry: { allowed: false },
+          }),
+        }),
+      ]);
+
+      const client = new ContractSyncRunClient({ transport });
+      const res = await client.createInitialImport({ repo: REPO_A });
+
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.data.run.runId).toBe("run-completed-77");
+        expect(res.data.run.status).toBe("succeeded");
+        expect(res.data.recoveryNotice?.kind).toBe("attached_existing_run");
+        expect(res.data.recoveryNotice?.message).toContain(
+          "이미 불러온 프로젝트라 기존 결과를 보여드려요"
+        );
+      }
+      expect(requests).toHaveLength(2);
+      expect(requests[1].method).toBe("GET");
+      expect(requests[1].path).toBe("/v1/sync-runs/run-completed-77");
+    });
   });
 });

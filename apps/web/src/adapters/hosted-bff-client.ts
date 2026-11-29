@@ -399,6 +399,17 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
         name: string;
         visibility: string;
         status: string;
+        default_branch?: string | null;
+        description?: string | null;
+        primary_language?: string | null;
+        estimated_commits?: number | null;
+        estimated_pull_requests?: number | null;
+        count_source?: string | null;
+        last_pushed_at?: string | null;
+        latest_sync_run_id?: string | null;
+        latest_sync_run_status?: string | null;
+        latest_processing_status?: string | null;
+        latest_import_ready?: boolean | null;
       }>;
     };
     if (!Array.isArray(data.items)) return;
@@ -410,18 +421,38 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
       .filter((item) => item.status !== "DELETED")
       .map((item) => {
         const meta = existingMeta.get(item.id);
-        return {
-          repoId: item.id,
-          fullName: item.name,
-          visibility: "public" as const,
-          defaultBranch: meta?.default_branch ?? "main",
-          primaryLanguage: meta?.primary_language ?? "Code",
-          description:
-            meta?.description ?? `Allowlisted public repository (${item.name})`,
-          lastPushedAt: new Date().toISOString(),
-          estimatedCommits: meta?.estimated_commits ?? 0,
-          estimatedPullRequests: meta?.estimated_pull_requests ?? 0,
-        };
+        return mapBootstrapResourceToPublicOption({
+          source_resource_id: item.id,
+          source_account_id: meta?.source_account_id ?? "",
+          provider_resource_id: meta?.provider_resource_id ?? "",
+          repository_full_name: item.name,
+          canonical_url: meta?.canonical_url ?? "",
+          visibility: item.visibility,
+          status: item.status,
+          default_branch: item.default_branch ?? meta?.default_branch ?? "",
+          description: item.description ?? meta?.description ?? "",
+          primary_language: item.primary_language ?? meta?.primary_language ?? "",
+          estimated_commits:
+            item.estimated_commits !== undefined
+              ? item.estimated_commits
+              : meta?.estimated_commits ?? null,
+          estimated_pull_requests:
+            item.estimated_pull_requests !== undefined
+              ? item.estimated_pull_requests
+              : meta?.estimated_pull_requests ?? null,
+          count_source: item.count_source ?? meta?.count_source ?? null,
+          last_pushed_at: item.last_pushed_at ?? meta?.last_pushed_at ?? null,
+          latest_sync_run_id:
+            item.latest_sync_run_id ?? meta?.latest_sync_run_id ?? null,
+          latest_sync_run_status:
+            item.latest_sync_run_status ?? meta?.latest_sync_run_status ?? null,
+          latest_processing_status:
+            item.latest_processing_status ??
+            meta?.latest_processing_status ??
+            null,
+          latest_import_ready:
+            item.latest_import_ready ?? meta?.latest_import_ready ?? false,
+        });
       });
   }
 

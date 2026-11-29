@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, GitBranch, Loader2, LogOut, RefreshCw } from "lucide-react";
+import { ArrowRight, GitBranch, LogOut, RefreshCw } from "lucide-react";
 import {
   createHostedBffFetch,
   createHostedClaimReviewTransport,
@@ -39,6 +39,7 @@ import {
   DisclosureAccordion,
   InfoTooltip,
   WizardStepper,
+  WorkspaceLoadingSkeleton,
   type WizardStepItem,
 } from "@/components/ui";
 import type {
@@ -191,13 +192,30 @@ function LivePg18Container({
   const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
   const [resolvedClaimEvent, setResolvedClaimEvent] =
     useState<ResolvedClaimEventMeta | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [loadStartedAtMs, setLoadStartedAtMs] = useState(() => Date.now());
+  const [importBootstrapSettled, setImportBootstrapSettled] = useState(false);
   const isMountedRef = useRef(true);
+
+  const handleRetryBootstrap = useCallback(() => {
+    setBootstrap(null);
+    setBootstrapError(null);
+    setImportBootstrapSettled(false);
+    setLoadStartedAtMs(Date.now());
+    setReloadNonce((n) => n + 1);
+  }, []);
+
+  const handleImportBootstrapSettled = useCallback(() => {
+    setImportBootstrapSettled(true);
+  }, []);
 
   useEffect(() => {
     isMountedRef.current = true;
     let active = true;
+    setImportBootstrapSettled(false);
 
     async function load() {
+      setBootstrapError(null);
       try {
         const data = await fetchLocalDevBootstrap(effectiveFetch);
         if (!active || !isMountedRef.current) return;
@@ -278,7 +296,7 @@ function LivePg18Container({
       active = false;
       isMountedRef.current = false;
     };
-  }, [effectiveFetch, requestedEventId, route]);
+  }, [effectiveFetch, reloadNonce, requestedEventId, route]);
 
   const adapters = useMemo(() => {
     if (!bootstrap) return null;
@@ -344,22 +362,20 @@ function LivePg18Container({
       <div className="saas-state-card">
         <Card role="alert" data-testid="live-fullstack-error">
           <CardHeader>
-            <CardTitle>워크스페이스 연결에 실패했습니다</CardTitle>
+            <CardTitle>작업 공간을 불러오지 못했습니다</CardTitle>
             <CardDescription>{bootstrapError}</CardDescription>
           </CardHeader>
-        </Card>
-      </div>
-    );
-  }
-
-  if (!bootstrap || !adapters) {
-    return (
-      <div className="saas-state-card">
-        <Card data-testid="live-fullstack-loading">
           <CardContent>
-            <div className="onboarding-row__title-line">
-              <Loader2 className="ui-icon-sm ui-spin" aria-hidden="true" />
-              <span>워크스페이스 정보를 불러오고 있습니다...</span>
+            <div className="action-row">
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="live-fullstack-retry-button"
+                onClick={handleRetryBootstrap}
+              >
+                <RefreshCw className="ui-icon-xs" aria-hidden="true" />
+                다시 시도
+              </Button>
             </div>
           </CardContent>
         </Card>
@@ -367,66 +383,85 @@ function LivePg18Container({
     );
   }
 
+  if (!bootstrap || !adapters) {
+    return (
+      <WorkspaceLoadingSkeleton
+        testId="live-fullstack-loading"
+        showHeader
+        startedAtMs={loadStartedAtMs}
+        onRetry={handleRetryBootstrap}
+      />
+    );
+  }
+
+  const showLiveTopbar = route !== "import" || importBootstrapSettled;
+
   return (
     <div>
-      <header className="saas-topbar" data-testid="live-fullstack-status-bar">
-        <div className="saas-topbar__inner">
-          <div className="saas-topbar__left">
-            <Link href="/" className="saas-topbar__brand">
-              <BrandMark />
-              <span>Career Memory</span>
-            </Link>
-            <span className="saas-topbar__divider" aria-hidden="true" />
-            <span className="saas-topbar__workspace">
-              {bootstrap.workspace_name}
-            </span>
-            {bootstrap.resources.length > 0 && (
-              <select
-                aria-label="Active workspace repository"
-                className="saas-topbar__repo-select"
-                value={selectedResourceId ?? ""}
-                onChange={(e) => setSelectedResourceId(e.target.value || null)}
-              >
-                {bootstrap.resources.map((res) => (
-                  <option
-                    key={res.source_resource_id}
-                    value={res.source_resource_id}
-                  >
-                    {res.repository_full_name}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-
-          <nav
-            aria-label="Career Memory Navigation"
-            className="saas-topbar__nav"
-          >
-            {NAV_LINKS.map((item) => {
-              const active = item.route === route;
-              return (
-                <Link
-                  key={item.route}
-                  href={item.href}
-                  className={`saas-topbar__link ${
-                    active ? "saas-topbar__link--active" : ""
-                  }`}
+      {showLiveTopbar && (
+        <header className="saas-topbar" data-testid="live-fullstack-status-bar">
+          <div className="saas-topbar__inner">
+            <div className="saas-topbar__left">
+              <Link href="/" className="saas-topbar__brand">
+                <BrandMark />
+                <span>Career Memory</span>
+              </Link>
+              <span className="saas-topbar__divider" aria-hidden="true" />
+              <span className="saas-topbar__workspace">
+                {bootstrap.workspace_name}
+              </span>
+              {bootstrap.resources.length > 0 && (
+                <select
+                  aria-label="Active workspace repository"
+                  className="saas-topbar__repo-select"
+                  value={selectedResourceId ?? ""}
+                  onChange={(e) => setSelectedResourceId(e.target.value || null)}
                 >
-                  {item.label}
-                </Link>
-              );
-            })}
-          </nav>
-        </div>
-      </header>
+                  {bootstrap.resources.map((res) => (
+                    <option
+                      key={res.source_resource_id}
+                      value={res.source_resource_id}
+                    >
+                      {res.repository_full_name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <nav
+              aria-label="Career Memory Navigation"
+              className="saas-topbar__nav"
+            >
+              {NAV_LINKS.map((item) => {
+                const active = item.route === route;
+                return (
+                  <Link
+                    key={item.route}
+                    href={item.href}
+                    className={`saas-topbar__link ${
+                      active ? "saas-topbar__link--active" : ""
+                    }`}
+                  >
+                    {item.label}
+                  </Link>
+                );
+              })}
+            </nav>
+          </div>
+        </header>
+      )}
 
       {route === "import" && (
         <ImportJourneyApp
-          embeddedInShell
+          embeddedInShell={showLiveTopbar}
           adapter={adapters.importAdapter}
           eventReviewAdapter={adapters.eventReviewAdapter}
           pollIntervalMs={500}
+          loadingTestId="live-fullstack-loading"
+          loadingStartedAtMs={loadStartedAtMs}
+          onShellRetry={handleRetryBootstrap}
+          onBootstrapSettled={handleImportBootstrapSettled}
         />
       )}
 
@@ -504,7 +539,19 @@ function HostedBffContainer({
   const [resolvedClaimEvent, setResolvedClaimEvent] =
     useState<ResolvedClaimEventMeta | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [loadStartedAtMs, setLoadStartedAtMs] = useState(() => Date.now());
+  const [importBootstrapSettled, setImportBootstrapSettled] = useState(false);
   const isMountedRef = useRef(true);
+
+  const handleRetrySession = useCallback(() => {
+    setImportBootstrapSettled(false);
+    setLoadStartedAtMs(Date.now());
+    setReloadNonce((n) => n + 1);
+  }, []);
+
+  const handleImportBootstrapSettled = useCallback(() => {
+    setImportBootstrapSettled(true);
+  }, []);
 
   const handleSignedOutState = useCallback(() => {
     setAuthenticated(false);
@@ -512,11 +559,13 @@ function HostedBffContainer({
     setSession(null);
     setSelectedResourceId(null);
     setResolvedClaimEvent(null);
+    setImportBootstrapSettled(false);
   }, []);
 
   useEffect(() => {
     isMountedRef.current = true;
     let active = true;
+    setImportBootstrapSettled(false);
 
     async function loadSession() {
       setLoading(true);
@@ -701,16 +750,12 @@ function HostedBffContainer({
 
   if (loading) {
     return (
-      <div className="saas-state-card">
-        <Card data-testid="hosted-bff-loading">
-          <CardContent>
-            <div className="onboarding-row__title-line">
-              <Loader2 className="ui-icon-sm ui-spin" aria-hidden="true" />
-              <span>로그인 상태를 확인하고 있습니다...</span>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
+      <WorkspaceLoadingSkeleton
+        testId="hosted-bff-loading"
+        showHeader
+        startedAtMs={loadStartedAtMs}
+        onRetry={handleRetrySession}
+      />
     );
   }
 
@@ -719,7 +764,7 @@ function HostedBffContainer({
       <div className="saas-state-card">
         <Card role="alert" data-testid="hosted-bff-error">
           <CardHeader>
-            <CardTitle>인증 확인이 일시적으로 지연되고 있습니다</CardTitle>
+            <CardTitle>작업 공간을 불러오지 못했습니다</CardTitle>
             <CardDescription>{sessionError}</CardDescription>
           </CardHeader>
           <CardContent>
@@ -727,10 +772,11 @@ function HostedBffContainer({
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => setReloadNonce((n) => n + 1)}
+                data-testid="hosted-bff-retry-button"
+                onClick={handleRetrySession}
               >
                 <RefreshCw className="ui-icon-xs" aria-hidden="true" />
-                다시 확인
+                다시 시도
               </Button>
             </div>
           </CardContent>
@@ -794,78 +840,86 @@ function HostedBffContainer({
     );
   }
 
+  const showHostedTopbar = route !== "import" || importBootstrapSettled;
+
   return (
     <div>
-      <header className="saas-topbar" data-testid="hosted-bff-status-bar">
-        <div className="saas-topbar__inner">
-          <div className="saas-topbar__left">
-            <Link href="/" className="saas-topbar__brand">
-              <BrandMark />
-              <span>Career Memory</span>
-            </Link>
-            <span className="saas-topbar__divider" aria-hidden="true" />
-            <span className="saas-topbar__workspace">
-              {session.workspace_name}
-            </span>
-            {session.resources.length > 0 && (
-              <select
-                aria-label="Active workspace repository"
-                className="saas-topbar__repo-select"
-                value={selectedResourceId ?? ""}
-                onChange={(e) => setSelectedResourceId(e.target.value || null)}
-              >
-                {session.resources.map((res) => (
-                  <option
-                    key={res.source_resource_id}
-                    value={res.source_resource_id}
-                  >
-                    {res.repository_full_name}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-
-          <nav
-            aria-label="Career Memory Navigation"
-            className="saas-topbar__nav"
-          >
-            {NAV_LINKS.map((item) => {
-              const active = item.route === route;
-              return (
-                <Link
-                  key={item.route}
-                  href={item.href}
-                  className={`saas-topbar__link ${
-                    active ? "saas-topbar__link--active" : ""
-                  }`}
+      {showHostedTopbar && (
+        <header className="saas-topbar" data-testid="hosted-bff-status-bar">
+          <div className="saas-topbar__inner">
+            <div className="saas-topbar__left">
+              <Link href="/" className="saas-topbar__brand">
+                <BrandMark />
+                <span>Career Memory</span>
+              </Link>
+              <span className="saas-topbar__divider" aria-hidden="true" />
+              <span className="saas-topbar__workspace">
+                {session.workspace_name}
+              </span>
+              {session.resources.length > 0 && (
+                <select
+                  aria-label="Active workspace repository"
+                  className="saas-topbar__repo-select"
+                  value={selectedResourceId ?? ""}
+                  onChange={(e) => setSelectedResourceId(e.target.value || null)}
                 >
-                  {item.label}
-                </Link>
-              );
-            })}
-            <Button
-              variant="outline"
-              size="sm"
-              data-testid="hosted-logout-button"
-              disabled={logoutPending}
-              onClick={() => {
-                void handleLogoutClick();
-              }}
+                  {session.resources.map((res) => (
+                    <option
+                      key={res.source_resource_id}
+                      value={res.source_resource_id}
+                    >
+                      {res.repository_full_name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <nav
+              aria-label="Career Memory Navigation"
+              className="saas-topbar__nav"
             >
-              <LogOut className="ui-icon-xs" aria-hidden="true" />
-              {logoutPending ? "로그아웃 중..." : "로그아웃"}
-            </Button>
-          </nav>
-        </div>
-      </header>
+              {NAV_LINKS.map((item) => {
+                const active = item.route === route;
+                return (
+                  <Link
+                    key={item.route}
+                    href={item.href}
+                    className={`saas-topbar__link ${
+                      active ? "saas-topbar__link--active" : ""
+                    }`}
+                  >
+                    {item.label}
+                  </Link>
+                );
+              })}
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="hosted-logout-button"
+                disabled={logoutPending}
+                onClick={() => {
+                  void handleLogoutClick();
+                }}
+              >
+                <LogOut className="ui-icon-xs" aria-hidden="true" />
+                {logoutPending ? "로그아웃 중..." : "로그아웃"}
+              </Button>
+            </nav>
+          </div>
+        </header>
+      )}
 
       {route === "import" && (
         <ImportJourneyApp
-          embeddedInShell
+          embeddedInShell={showHostedTopbar}
           adapter={adapters.importAdapter}
           eventReviewAdapter={adapters.eventReviewAdapter}
           pollIntervalMs={500}
+          loadingTestId="hosted-bff-loading"
+          loadingStartedAtMs={loadStartedAtMs}
+          onShellRetry={handleRetrySession}
+          onBootstrapSettled={handleImportBootstrapSettled}
         />
       )}
 

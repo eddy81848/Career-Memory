@@ -1978,32 +1978,18 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     });
     expect(adapter.startImportCallCount).toBe(1);
 
-    // Button remains visible (not hidden), disabled, and aria-disabled for the same succeeded repo
-    expect(startButton).toBeVisible();
-    expect(startButton).toBeDisabled();
-    expect(startButton).toHaveAttribute("aria-disabled", "true");
-
-    // Clicking disabled CTA emits 0 additional startInitialImport calls
-    await user.click(startButton);
-    expect(adapter.startImportCallCount).toBe(1);
-
-    // Invoke React onClick handler directly to prove handleSubmitImport also guards
-    // even if button disabled state were bypassed -> 0 additional calls!
-    const reactPropsKey = Object.keys(startButton).find((key) =>
-      key.startsWith("__reactProps$")
+    // Completed repo swaps primary CTA to "결과 보기 · 경력 이벤트 검토로 이동" and removes re-import CTA
+    expect(screen.queryByTestId("start-import-button")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("unconfirmed-fault-banner")).not.toBeInTheDocument();
+    expect(
+      screen.getByTestId("repo-imported-badge-repo_demo_ledger_01")
+    ).toHaveTextContent("불러오기 완료");
+    const viewResultsCta = screen.getByTestId("view-import-results-cta");
+    expect(viewResultsCta).toBeVisible();
+    expect(viewResultsCta).toBeEnabled();
+    expect(viewResultsCta).toHaveTextContent(
+      "결과 보기 · 경력 이벤트 검토로 이동"
     );
-    expect(reactPropsKey).toBeDefined();
-    const onClick = (
-      startButton as unknown as Record<string, { onClick?: () => void }>
-    )[reactPropsKey!].onClick;
-    expect(typeof onClick).toBe("function");
-    await act(async () => {
-      onClick!();
-    });
-    expect(screen.getByTestId("duplicate-guard-alert")).toHaveTextContent(
-      "이미 성공"
-    );
-    expect(adapter.startImportCallCount).toBe(1);
 
     // Manual status GET remains unblocked on the succeeded repository
     const pollsBeforeManual = adapter.pollCallCount;
@@ -2017,9 +2003,10 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     await user.click(
       screen.getByRole("radio", { name: /design-tokens-kit/i })
     );
-    expect(startButton).toBeEnabled();
-    expect(startButton).toHaveAttribute("aria-disabled", "false");
-    await user.click(startButton);
+    const repoBStartButton = screen.getByTestId("start-import-button");
+    expect(repoBStartButton).toBeEnabled();
+    expect(repoBStartButton).toHaveAttribute("aria-disabled", "false");
+    await user.click(repoBStartButton);
 
     await waitFor(() => {
       expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
@@ -2111,7 +2098,7 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     });
     const startButton = screen.getByTestId("start-import-button");
 
-    // 1. A succeeds
+    // 1. A succeeds -> shows "결과 보기" CTA instead of re-import button
     await user.click(startButton);
     await waitFor(() => {
       expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
@@ -2120,17 +2107,19 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
       );
     });
     expect(adapter.startImportCallCount).toBe(1);
-    expect(startButton).toBeDisabled();
+    expect(screen.queryByTestId("start-import-button")).not.toBeInTheDocument();
+    expect(screen.getByTestId("view-import-results-cta")).toBeVisible();
 
     // 2. Switch to B -> B is allowed and can submit its own import
     await user.click(repoBRadio);
     expect(repoBRadio).toBeChecked();
     expect(screen.queryByTestId("import-run-details")).not.toBeInTheDocument();
-    expect(startButton).toBeEnabled();
+    const repoBStartButton = screen.getByTestId("start-import-button");
+    expect(repoBStartButton).toBeEnabled();
     expect(adapter.startImportCallCount).toBe(1);
 
     // Run B to completion so we also verify B's details NEVER appear on A
-    await user.click(startButton);
+    await user.click(repoBStartButton);
     await waitFor(() => {
       expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
         "design-tokens-kit"
@@ -2147,23 +2136,24 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     expect(repoARadio).toBeChecked();
     expect(screen.queryByTestId("import-run-details")).not.toBeInTheDocument();
     expect(screen.queryByText(/design-tokens-kit.*완료/)).not.toBeInTheDocument();
-    expect(startButton).toBeVisible();
-    expect(startButton).toBeDisabled();
-    expect(startButton).toHaveAttribute("aria-disabled", "true");
+    const repoAReimportButton = screen.getByTestId("start-import-button");
+    expect(repoAReimportButton).toBeVisible();
+    expect(repoAReimportButton).toBeDisabled();
+    expect(repoAReimportButton).toHaveAttribute("aria-disabled", "true");
     expect(adapter.startImportCallCount).toBe(2);
 
     // Clicking disabled CTA -> 0 additional startInitialImport calls
-    await user.click(startButton);
+    await user.click(repoAReimportButton);
     expect(adapter.startImportCallCount).toBe(2);
 
     // Directly invoke handleSubmitImport while activeRun is null to prove it
     // NEVER throws (no activeRun! dereference) and emits 0 additional calls!
-    const reactPropsKey = Object.keys(startButton).find((key) =>
+    const reactPropsKey = Object.keys(repoAReimportButton).find((key) =>
       key.startsWith("__reactProps$")
     );
     expect(reactPropsKey).toBeDefined();
     const onClick = (
-      startButton as unknown as Record<string, { onClick?: () => void }>
+      repoAReimportButton as unknown as Record<string, { onClick?: () => void }>
     )[reactPropsKey!].onClick;
     expect(typeof onClick).toBe("function");
     await act(async () => {
@@ -2279,7 +2269,8 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     const acct1RunId =
       screen.getByTestId("run-status-banner").getAttribute("data-run-id") ?? "";
     expect(acct1RunId).toMatch(/run_demo_\d+/);
-    expect(startButton).toBeDisabled();
+    expect(screen.queryByTestId("start-import-button")).not.toBeInTheDocument();
+    expect(screen.getByTestId("view-import-results-cta")).toBeVisible();
 
     // Start a slow manual detail poll for Account 1's run, then expire session mid-flight
     latePollGate = createControlledDeferred<void>();
@@ -3361,5 +3352,204 @@ describe("ImportJourneyApp — UI fixture journey verification", () => {
     expect(screen.getByTestId("import-stage-pull_requests_analysis")).toHaveTextContent(
       "62%"
     );
+  });
+
+  it("renders unified skeleton with zero unauthenticated copy during bootstrapping and supports bootstrap error retry", async () => {
+    const adapter = new MockFixtureImportAdapter({
+      latencyMs: 0,
+      disableBrowserStorage: true,
+    });
+    const originalBootstrap = adapter.bootstrapSession.bind(adapter);
+    const hold = createControlledDeferred<void>();
+    let calls = 0;
+
+    adapter.bootstrapSession = async (opts) => {
+      calls += 1;
+      if (calls === 1) {
+        await hold.promise;
+        return {
+          ok: false,
+          kind: "network_error",
+          fault: {
+            kind: "network_error",
+            title: "연결 실패",
+            message: "일시적인 네트워크 오류로 작업 공간을 불러오지 못했습니다.",
+            serverConfirmed: false,
+            actionGuidance: "잠시 후 다시 시도해 주세요.",
+          },
+        };
+      }
+      return originalBootstrap(opts);
+    };
+
+    const { container } = render(
+      <ImportJourneyApp adapter={adapter} pollIntervalMs={20} />
+    );
+
+    const skeleton = screen.getByTestId("import-journey-loading");
+    expect(skeleton).toHaveAttribute("role", "status");
+    expect(skeleton).toHaveAttribute("aria-busy", "true");
+    expect(skeleton).toHaveTextContent("작업 공간을 불러오는 중입니다");
+    for (const forbidden of [
+      "로그인 필요",
+      "미연결",
+      "서비스 로그인을 완료하면",
+      "상태 확인 중",
+    ]) {
+      expect(container.textContent).not.toContain(forbidden);
+    }
+
+    // Initial bootstrap fails -> short cause + retry button (still no unauthenticated ConnectionStatusPanel)
+    hold.resolve();
+    await waitFor(() => {
+      expect(screen.getByTestId("import-bootstrap-error")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("import-bootstrap-error")).toHaveTextContent(
+      "일시적인 네트워크 오류"
+    );
+    expect(screen.queryByTestId("github-connection-badge")).not.toBeInTheDocument();
+
+    // Clicking retry reloads and shows confirmed ready UI
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("import-bootstrap-retry-button"));
+    expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
+      "로그인됨"
+    );
+  });
+
+  it("auto-attaches on 409 with existing_run_id (friendly guidance, zero error banner) and recovers cleanly on bodyless 409 via GET", async () => {
+    const user = userEvent.setup();
+
+    // Case 1: 409 INITIAL_IMPORT_ALREADY_COMPLETED with details.existing_run_id -> auto-attaches with zero error banner
+    const adapterWithExistingId = new MockFixtureImportAdapter({
+      latencyMs: 0,
+      disableBrowserStorage: true,
+      syncRunTransport: {
+        async send(req) {
+          if (req.method === "GET" && req.path.startsWith("/v1/sync-runs?")) {
+            return { status: 200, rawBody: JSON.stringify({ items: [] }) };
+          }
+          if (req.method === "POST" && req.path === "/v1/sync-runs") {
+            return {
+              status: 409,
+              rawBody: JSON.stringify({
+                error: {
+                  code: "INITIAL_IMPORT_ALREADY_COMPLETED",
+                  details: { existing_run_id: "run-existing-complete-1" },
+                },
+              }),
+            };
+          }
+          if (
+            req.method === "GET" &&
+            req.path === "/v1/sync-runs/run-existing-complete-1"
+          ) {
+            return {
+              status: 200,
+              rawBody: JSON.stringify({
+                status: "SUCCESS",
+                run_version: 2,
+                plan_id: "plan-existing-1",
+                import_ready: true,
+                processing_status: "COMPLETE",
+                source_drift: false,
+                retry: { allowed: false },
+              }),
+            };
+          }
+          return { status: 404, rawBody: "" };
+        },
+      },
+    });
+
+    const r1 = render(
+      <ImportJourneyApp adapter={adapterWithExistingId} pollIntervalMs={20} />
+    );
+    await screen.findByRole("radio", { name: /ledger-engine/i });
+    await user.click(screen.getByTestId("start-import-button"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-status",
+        "succeeded"
+      );
+    });
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-id",
+      "run-existing-complete-1"
+    );
+    expect(screen.getByTestId("reload-recovery-notice")).toHaveTextContent(
+      "이미 불러온 프로젝트라 기존 결과를 보여드려요"
+    );
+    expect(screen.queryByTestId("unconfirmed-fault-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("view-import-results-cta")).toHaveTextContent(
+      "결과 보기 · 경력 이벤트 검토로 이동"
+    );
+    r1.unmount();
+
+    // Case 2: Bodyless 409 (no body / no existing_run_id) -> re-queries GET /v1/sync-runs? and auto-attaches existing run
+    let recoveryLookupCount = 0;
+    const adapterBodyless409 = new MockFixtureImportAdapter({
+      latencyMs: 0,
+      disableBrowserStorage: true,
+      syncRunTransport: {
+        async send(req) {
+          if (req.method === "GET" && req.path.startsWith("/v1/sync-runs?")) {
+            recoveryLookupCount += 1;
+            if (recoveryLookupCount === 1) {
+              // Empty at initial mount (race condition: another tab finishes before submit)
+              return { status: 200, rawBody: JSON.stringify({ items: [] }) };
+            }
+            return {
+              status: 200,
+              rawBody: JSON.stringify({
+                items: [
+                  {
+                    target_id: "run-bodyless-recovered-2",
+                    status_url: "/v1/sync-runs/run-bodyless-recovered-2",
+                    import_status: {
+                      status: "SUCCESS",
+                      run_version: 3,
+                      plan_id: "plan-recovered-2",
+                      import_ready: true,
+                      processing_status: "COMPLETE",
+                      source_drift: false,
+                      retry: { allowed: false },
+                    },
+                  },
+                ],
+              }),
+            };
+          }
+          if (req.method === "POST" && req.path === "/v1/sync-runs") {
+            return { status: 409, rawBody: "" };
+          }
+          return { status: 404, rawBody: "" };
+        },
+      },
+    });
+
+    render(<ImportJourneyApp adapter={adapterBodyless409} pollIntervalMs={20} />);
+    await screen.findByRole("radio", { name: /ledger-engine/i });
+    await user.click(screen.getByTestId("start-import-button"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
+        "run-bodyless-recovered-2"
+      );
+    });
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-status",
+      "succeeded"
+    );
+    expect(screen.getByTestId("reload-recovery-notice")).toHaveTextContent(
+      "이미 불러온 프로젝트라 기존 결과를 보여드려요"
+    );
+    expect(screen.queryByTestId("unconfirmed-fault-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("view-import-results-cta")).toHaveTextContent(
+      "결과 보기 · 경력 이벤트 검토로 이동"
+    );
+    expect(recoveryLookupCount).toBe(2);
   });
 });

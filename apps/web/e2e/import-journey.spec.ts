@@ -82,6 +82,19 @@ test.describe("Career Memory initial import wizard & real-time progress (browser
       "경력 이벤트 정리 완료"
     );
     await expect(page.getByTestId("retry-import-button")).toHaveCount(0);
+    await expect(page.getByTestId("unconfirmed-fault-banner")).toHaveCount(0);
+    await expect(
+      page.getByTestId("repo-imported-badge-repo_demo_tokens_02")
+    ).toHaveText("불러오기 완료");
+    await expect(page.getByTestId("view-import-results-cta")).toContainText(
+      "결과 보기 · 경력 이벤트 검토로 이동"
+    );
+
+    // Repository metadata must use human-readable Korean copy without raw ISO timestamps
+    const repoMetaText = await page.locator(".repo-list").innerText();
+    expect(repoMetaText).toContain("최근 12개월 커밋 약");
+    expect(repoMetaText).toContain("업데이트");
+    expect(repoMetaText).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
 
     await maybeCapture(page, "01_normal_success.png");
   });

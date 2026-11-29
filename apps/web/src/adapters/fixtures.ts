@@ -83,6 +83,7 @@ export const SYNTHETIC_PUBLIC_REPOSITORIES: PublicRepositoryOption[] = [
     lastPushedAt: "2026-11-18",
     estimatedCommits: 142,
     estimatedPullRequests: 28,
+    countSource: "GITHUB_ESTIMATE",
   },
   {
     repoId: "repo_demo_tokens_02",
@@ -95,6 +96,7 @@ export const SYNTHETIC_PUBLIC_REPOSITORIES: PublicRepositoryOption[] = [
     lastPushedAt: "2026-11-12",
     estimatedCommits: 64,
     estimatedPullRequests: 11,
+    countSource: "GITHUB_ESTIMATE",
   },
   {
     repoId: "repo_demo_telemetry_03",
@@ -107,6 +109,7 @@ export const SYNTHETIC_PUBLIC_REPOSITORIES: PublicRepositoryOption[] = [
     lastPushedAt: "2026-10-29",
     estimatedCommits: 490,
     estimatedPullRequests: 76,
+    countSource: "GITHUB_ESTIMATE",
     advisoryNote: "초기 스냅샷 한도(MVP 캡) 초과 시나리오 확인용 합성 저장소",
   },
 ];

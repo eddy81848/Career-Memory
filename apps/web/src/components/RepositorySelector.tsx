@@ -16,10 +16,14 @@ import {
   DEFAULT_PLAN_BACKFILL_FROM,
   DEFAULT_PLAN_CUTOFF_AT,
   DEFAULT_PLAN_MAX_OBJECTS,
+  formatRelativeUpdatedAt,
+  formatRepositoryActivityCounts,
+  sanitizePrimaryLanguage,
   sanitizeRepoDescription,
 } from "@/domain/import-status-presenter";
 import type {
   GitHubConnectionViewModel,
+  ImportRunViewModel,
   PublicRepositoryOption,
   ServiceAuthViewModel,
 } from "@/domain/view-models";
@@ -30,13 +34,17 @@ interface RepositorySelectorProps {
   workspaceAccessRevoked?: boolean;
   repositories: PublicRepositoryOption[];
   selectedRepoId: string | null;
+  succeededRepoIds?: string[];
+  activeRun?: ImportRunViewModel | null;
   isSubmitting: boolean;
   isRunActive: boolean;
   isSelectedRepoSucceeded?: boolean;
+  canOpenEventInbox?: boolean;
   canSubmit: boolean;
   duplicateGuardNotice: string | null;
   onSelectRepo: (repoId: string) => void;
   onSubmitImport: () => void;
+  onEnterEventInbox?: () => void;
 }
 
 export function RepositorySelector({
@@ -45,13 +53,17 @@ export function RepositorySelector({
   workspaceAccessRevoked = false,
   repositories,
   selectedRepoId,
+  succeededRepoIds = [],
+  activeRun = null,
   isSubmitting,
   isRunActive,
   isSelectedRepoSucceeded = false,
+  canOpenEventInbox = false,
   canSubmit,
   duplicateGuardNotice,
   onSelectRepo,
   onSubmitImport,
+  onEnterEventInbox,
 }: RepositorySelectorProps) {
   const isConnectionReady =
     !workspaceAccessRevoked &&
@@ -124,6 +136,28 @@ export function RepositorySelector({
                 {repositories.map((repo) => {
                   const checked = selectedRepoId === repo.repoId;
                   const inputId = `repo-option-${repo.repoId}`;
+                  const language = sanitizePrimaryLanguage(repo.primaryLanguage);
+                  const branch = repo.defaultBranch.trim();
+                  const description = sanitizeRepoDescription(repo.description);
+                  const countsLabel = formatRepositoryActivityCounts(repo);
+                  const updatedLabel = formatRelativeUpdatedAt(repo.lastPushedAt);
+                  const metaLine = [countsLabel, updatedLabel]
+                    .filter(Boolean)
+                    .join(" · ");
+                  const isRepoImported =
+                    repo.latestImportReady === true ||
+                    repo.latestSyncRunStatus === "SUCCESS" ||
+                    succeededRepoIds.includes(repo.repoId) ||
+                    (activeRun?.repositoryId === repo.repoId &&
+                      activeRun.status === "succeeded" &&
+                      activeRun.readiness.importReady);
+                  const isRepoRunning =
+                    !isRepoImported &&
+                    ((activeRun?.repositoryId === repo.repoId &&
+                      activeRun.status === "running") ||
+                      repo.latestSyncRunStatus === "RUNNING" ||
+                      repo.latestSyncRunStatus === "PENDING");
+
                   return (
                     <label
                       key={repo.repoId}
@@ -146,20 +180,38 @@ export function RepositorySelector({
                           </span>
                           <div className="repo-option__badges">
                             <Badge tone="neutral">공개</Badge>
-                            <Badge tone="neutral">{repo.primaryLanguage}</Badge>
-                            <Badge tone="neutral" className="mono">
-                              {repo.defaultBranch}
-                            </Badge>
+                            {language && (
+                              <Badge tone="neutral">{language}</Badge>
+                            )}
+                            {branch && (
+                              <Badge tone="neutral" className="mono">
+                                {branch}
+                              </Badge>
+                            )}
+                            {isRepoImported && (
+                              <Badge
+                                tone="success"
+                                data-testid={`repo-imported-badge-${repo.repoId}`}
+                              >
+                                불러오기 완료
+                              </Badge>
+                            )}
+                            {isRepoRunning && (
+                              <Badge
+                                tone="info"
+                                data-testid={`repo-running-badge-${repo.repoId}`}
+                              >
+                                불러오는 중
+                              </Badge>
+                            )}
                           </div>
                         </div>
-                        <p className="repo-option__desc">
-                          {sanitizeRepoDescription(repo.description)}
-                        </p>
-                        <p className="repo-option__meta">
-                          커밋 약 {repo.estimatedCommits}건 · PR 약{" "}
-                          {repo.estimatedPullRequests}건 · 최근 업데이트{" "}
-                          {repo.lastPushedAt}
-                        </p>
+                        {description && (
+                          <p className="repo-option__desc">{description}</p>
+                        )}
+                        {metaLine && (
+                          <p className="repo-option__meta">{metaLine}</p>
+                        )}
                       </div>
                     </label>
                   );
@@ -180,47 +232,71 @@ export function RepositorySelector({
           )}
 
           <div className="submit-bar">
-            <p className="field-help" id="submit-confirm-policy">
-              {!isConnectionReady
-                ? "계정과 GitHub 연결이 완료되면 버튼이 활성화됩니다."
-                : isSelectedRepoSucceeded
-                  ? "이미 불러오기가 완료된 저장소입니다. 다른 저장소를 선택하거나 아래에서 상태를 다시 확인하세요."
-                  : "요청이 서버에 정상 접수되면 실시간 진행률이 표시됩니다."}
-            </p>
+            {isConnectionReady &&
+            isSelectedRepoSucceeded &&
+            canOpenEventInbox &&
+            onEnterEventInbox ? (
+              <>
+                <p className="field-help" id="submit-confirm-policy">
+                  이미 불러온 프로젝트입니다. 기존 결과를 바로 확인할 수 있습니다.
+                </p>
 
-            <Button
-              variant={isConnectionReady ? "primary" : "secondary"}
-              data-testid="start-import-button"
-              aria-disabled={!canSubmit}
-              aria-busy={isSubmitting}
-              disabled={
-                isSelectedRepoSucceeded ||
-                (!isConnectionReady && !isLockedByActiveRequest)
-              }
-              onClick={onSubmitImport}
-            >
-              {isSubmitting ? (
-                <>
-                  <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
-                  불러오기 요청 전송 중...
-                </>
-              ) : isRunActive ? (
-                <>
-                  <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
-                  프로젝트 불러오는 중...
-                </>
-              ) : isSelectedRepoSucceeded ? (
-                <>
-                  <Check className="ui-icon-xs" aria-hidden="true" />
-                  프로젝트 불러오기 완료
-                </>
-              ) : (
-                <>
-                  GitHub 프로젝트 불러오기
+                <Button
+                  key="view-import-results-cta"
+                  variant="primary"
+                  data-testid="view-import-results-cta"
+                  onClick={onEnterEventInbox}
+                >
+                  결과 보기 · 경력 이벤트 검토로 이동
                   <ArrowRight className="ui-icon-xs" aria-hidden="true" />
-                </>
-              )}
-            </Button>
+                </Button>
+              </>
+            ) : (
+              <>
+                <p className="field-help" id="submit-confirm-policy">
+                  {!isConnectionReady
+                    ? "계정과 GitHub 연결이 완료되면 버튼이 활성화됩니다."
+                    : isSelectedRepoSucceeded
+                      ? "이미 불러오기가 완료된 저장소입니다. 다른 저장소를 선택하거나 아래에서 상태를 다시 확인하세요."
+                      : "요청이 서버에 정상 접수되면 실시간 진행률이 표시됩니다."}
+                </p>
+
+                <Button
+                  key="start-import-button"
+                  variant={isConnectionReady ? "primary" : "secondary"}
+                  data-testid="start-import-button"
+                  aria-disabled={!canSubmit}
+                  aria-busy={isSubmitting}
+                  disabled={
+                    isSelectedRepoSucceeded ||
+                    (!isConnectionReady && !isLockedByActiveRequest)
+                  }
+                  onClick={onSubmitImport}
+                >
+                  {isSubmitting ? (
+                    <>
+                      <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                      불러오기 요청 전송 중...
+                    </>
+                  ) : isRunActive ? (
+                    <>
+                      <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                      프로젝트 불러오는 중...
+                    </>
+                  ) : isSelectedRepoSucceeded ? (
+                    <>
+                      <Check className="ui-icon-xs" aria-hidden="true" />
+                      프로젝트 불러오기 완료
+                    </>
+                  ) : (
+                    <>
+                      GitHub 프로젝트 불러오기
+                      <ArrowRight className="ui-icon-xs" aria-hidden="true" />
+                    </>
+                  )}
+                </Button>
+              </>
+            )}
           </div>
 
           {/* Progressive Disclosure: Fixed Plan Scope & Non-Storage Technical Spec */}

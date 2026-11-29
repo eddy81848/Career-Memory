@@ -448,7 +448,22 @@ class PostgresSyncRunService:
                                 existing_run_id=readable_id,
                             )
                     if existing_runs:
-                        raise SyncRunApiError(status_code=409)
+                        chosen_id = next(
+                            (
+                                str(existing_id)
+                                for existing_id, existing_status, _ in existing_runs
+                                if SyncRunStatus(existing_status) is SyncRunStatus.SUCCESS
+                            ),
+                            str(existing_runs[0][0]),
+                        )
+                        readable_id = (
+                            None if chosen_id in unreadable_run_ids else chosen_id
+                        )
+                        raise SyncRunApiError(
+                            status_code=409,
+                            code="SYNC_ALREADY_RUNNING",
+                            existing_run_id=readable_id,
+                        )
 
                     run_id = str(uuid.uuid4())
                     plan_id = str(uuid.uuid4())

@@ -32,6 +32,11 @@ from career_memory_api.edge_guard.models import (
 from career_memory_api.event_candidates.postgres_builder import (
     PostgresEventCandidateBuilder,
 )
+from career_memory_api.event_candidates.summary_enricher import (
+    DEFAULT_MAX_EVENTS_PER_RECOVER_PASS,
+    DEFAULT_MAX_GITHUB_REQUESTS_PER_RECOVER_PASS,
+    EventSummaryBackfillEnricher,
+)
 from career_memory_api.fullstack_runtime.runtime_stack import (
     PooledPostgresProvenanceMetadataStore,
 )
@@ -179,6 +184,10 @@ class HostedWorkerRuntime:
         )
         self.event_candidate_builder = PostgresEventCandidateBuilder(
             worker_connection_factory=worker_factory
+        )
+        self.event_summary_enricher = EventSummaryBackfillEnricher(
+            worker_connection_factory=worker_factory,
+            github_client=self.github_import_client,
         )
         self.backfill_worker = InitialBackfillJobWorker(
             job_runtime=self.job_runtime,
@@ -444,6 +453,9 @@ class HostedWorkerRuntime:
             # Self-heal any IMPORT_READY run whose post-commit derived unit / candidate pass
             # was interrupted by a previous slice timeout (only when no job is RUNNING).
             derived_resumed = 0
+            summary_events_scanned = 0
+            summary_events_updated = 0
+            summary_rate_limited = False
             if int(slice_report["sync_jobs_processed"]) == 0 and not self.shutdown_event.is_set():
                 pending_derived_run_ids = self._list_unfinished_derived_runs(ws_uuid, limit=2)
                 derived_deadline = time.monotonic() + max(
@@ -464,6 +476,32 @@ class HostedWorkerRuntime:
                     )
                     derived_resumed += 1
 
+                # Idempotently enrich legacy IMPORT_READY events missing summary_version
+                # or still carrying placeholder titles within a bounded per-workspace budget.
+                if not self.shutdown_event.is_set():
+                    summary_budget_s = min(
+                        25.0,
+                        max(5.0, float(self.config.worker_request_slice_timeout_seconds) * 0.25),
+                    )
+                    summary_deadline = time.monotonic() + summary_budget_s
+                    try:
+                        enrich_res = self.event_summary_enricher.enrich_workspace_events(
+                            workspace_id=ws_uuid,
+                            max_events=DEFAULT_MAX_EVENTS_PER_RECOVER_PASS,
+                            max_github_requests=DEFAULT_MAX_GITHUB_REQUESTS_PER_RECOVER_PASS,
+                            deadline_monotonic=summary_deadline,
+                            shutdown_event=self.shutdown_event,
+                        )
+                        summary_events_scanned = enrich_res.events_scanned
+                        summary_events_updated = enrich_res.events_updated
+                        summary_rate_limited = enrich_res.rate_limited
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Worker summary backfill pass for workspace %s encountered error: %s",
+                            ws_uuid,
+                            redact_text(str(exc)),
+                        )
+
             workspace_reports.append(
                 {
                     "workspace_id": ws_uuid,
@@ -473,6 +511,9 @@ class HostedWorkerRuntime:
                     "deletion_jobs_processed": slice_report["deletion_jobs_processed"],
                     "outbox_dispatched": len(dispatched),
                     "derived_runs_resumed": derived_resumed,
+                    "summary_events_scanned": summary_events_scanned,
+                    "summary_events_updated": summary_events_updated,
+                    "summary_rate_limited": summary_rate_limited,
                 }
             )
 

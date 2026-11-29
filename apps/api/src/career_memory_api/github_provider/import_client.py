@@ -26,11 +26,15 @@ from career_memory_api.github_provider.models import (
     MergedPullRequestPage,
     ObservedGitHubRevision,
     ObservedRevisionPage,
+    aggregate_changed_paths,
     classify_github_visibility,
     extract_canonical_source_bytes,
     format_utc_iso,
     normalize_commit_sha,
     parse_github_iso_timestamp,
+    sanitize_github_html_url,
+    sanitize_single_line_title,
+    validate_github_normalized_metadata,
     validate_safe_path_segment,
 )
 from career_memory_api.github_provider.plan import FrozenImportPlan
@@ -217,38 +221,44 @@ def _clean_metadata(raw_map: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in raw_map.items() if v is not None}
 
 
-def _build_pr_revision(
-    *,
-    provider_resource_id: str,
-    payload: Mapping[str, Any],
-    observed_at: datetime,
-    etag: str | None = None,
-) -> ObservedGitHubRevision:
-    pr_number = _optional_int(payload.get("number"))
-    if pr_number is None or pr_number < 1:
-        raise GitHubProviderError(
-            GitHubErrorCode.INVALID_RESPONSE,
-            "GitHub PR payload missing valid integer 'number'.",
-        )
-    content_hash, byte_len, char_len, canon_status, skip_code = _hash_and_discard_raw_bytes(
-        SourceObjectType.PR, payload
-    )
-    raw_body_text = payload.get("body") if isinstance(payload.get("body"), str) else ""
-    referenced_issues = _extract_referenced_issue_numbers(raw_body_text, exclude_number=pr_number)
-    del raw_body_text
+def _extract_file_paths_from_entries(files_raw: Any) -> list[str]:
+    """Extract only filenames in memory from GitHub file entries (never retains patch/diff)."""
+    if not isinstance(files_raw, list):
+        return []
+    paths: list[str] = []
+    for entry in files_raw:
+        if isinstance(entry, Mapping):
+            fname = entry.get("filename")
+            if isinstance(fname, str) and fname.strip():
+                paths.append(fname.strip())
+    return paths
 
+
+def _build_pr_metadata_dict(
+    *,
+    pr_number: int,
+    payload: Mapping[str, Any],
+    etag: str | None = None,
+    byte_len: int | None = None,
+    char_len: int | None = None,
+) -> dict[str, Any]:
     base_obj = payload.get("base") if isinstance(payload.get("base"), Mapping) else {}
     head_obj = payload.get("head") if isinstance(payload.get("head"), Mapping) else {}
     author_id, author_login = _extract_user_fields(payload.get("user"))
-    updated_at = parse_github_iso_timestamp(payload.get("updated_at"))
     merged_at = parse_github_iso_timestamp(payload.get("merged_at"))
-
     head_sha = str(head_obj["sha"]).lower() if isinstance(head_obj.get("sha"), str) else None
-    provider_revision_id = head_sha or etag
+    title = sanitize_single_line_title(payload.get("title"))
+    html_url = sanitize_github_html_url(payload.get("html_url")) or (
+        payload.get("html_url") if isinstance(payload.get("html_url"), str) else None
+    )
 
-    meta = _clean_metadata(
+    file_paths = _extract_file_paths_from_entries(payload.get("files"))
+    top_paths, file_extensions = aggregate_changed_paths(file_paths) if file_paths else ([], [])
+
+    return _clean_metadata(
         {
             "provider_number": pr_number,
+            "title": title,
             "state": str(payload.get("state")) if payload.get("state") is not None else None,
             "merged": bool(payload.get("merged")) if "merged" in payload else (merged_at is not None),
             "draft": bool(payload.get("draft")) if "draft" in payload else None,
@@ -270,16 +280,52 @@ def _build_pr_revision(
             "commit_count": _optional_int(payload.get("commits")),
             "comment_count": _optional_int(payload.get("comments")),
             "review_count": _optional_int(payload.get("review_comments")),
+            "top_paths": top_paths or None,
+            "file_extensions": file_extensions or None,
             "created_at": payload.get("created_at") if isinstance(payload.get("created_at"), str) else None,
             "updated_at": payload.get("updated_at") if isinstance(payload.get("updated_at"), str) else None,
             "closed_at": payload.get("closed_at") if isinstance(payload.get("closed_at"), str) else None,
             "merged_at": payload.get("merged_at") if isinstance(payload.get("merged_at"), str) else None,
-            "html_url": payload.get("html_url") if isinstance(payload.get("html_url"), str) else None,
+            "html_url": html_url,
             "api_etag": etag,
             "byte_length": byte_len,
             "char_length": char_len,
             "canonicalization_version": CANONICALIZATION_VERSION,
         }
+    )
+
+
+def _build_pr_revision(
+    *,
+    provider_resource_id: str,
+    payload: Mapping[str, Any],
+    observed_at: datetime,
+    etag: str | None = None,
+) -> ObservedGitHubRevision:
+    pr_number = _optional_int(payload.get("number"))
+    if pr_number is None or pr_number < 1:
+        raise GitHubProviderError(
+            GitHubErrorCode.INVALID_RESPONSE,
+            "GitHub PR payload missing valid integer 'number'.",
+        )
+    content_hash, byte_len, char_len, canon_status, skip_code = _hash_and_discard_raw_bytes(
+        SourceObjectType.PR, payload
+    )
+    raw_body_text = payload.get("body") if isinstance(payload.get("body"), str) else ""
+    referenced_issues = _extract_referenced_issue_numbers(raw_body_text, exclude_number=pr_number)
+    del raw_body_text
+
+    head_obj = payload.get("head") if isinstance(payload.get("head"), Mapping) else {}
+    updated_at = parse_github_iso_timestamp(payload.get("updated_at"))
+    head_sha = str(head_obj["sha"]).lower() if isinstance(head_obj.get("sha"), str) else None
+    provider_revision_id = head_sha or etag
+
+    meta = _build_pr_metadata_dict(
+        pr_number=pr_number,
+        payload=payload,
+        etag=etag,
+        byte_len=byte_len,
+        char_len=char_len,
     )
     return ObservedGitHubRevision(
         source_object_type=SourceObjectType.PR,
@@ -299,6 +345,71 @@ def _build_pr_revision(
         canonicalization_status=canon_status,
         skip_reason_code=skip_code,
     )
+
+
+def _build_commit_metadata_dict(
+    *,
+    sha: str,
+    item: Mapping[str, Any],
+    etag: str | None = None,
+    byte_len: int | None = None,
+    char_len: int | None = None,
+) -> tuple[dict[str, Any], datetime | None]:
+    author_id, author_login = _extract_user_fields(item.get("author"))
+    committer_id, _ = _extract_user_fields(item.get("committer"))
+
+    commit_obj = item.get("commit") if isinstance(item.get("commit"), Mapping) else {}
+    commit_author = (
+        commit_obj.get("author") if isinstance(commit_obj.get("author"), Mapping) else {}
+    )
+    commit_committer = (
+        commit_obj.get("committer") if isinstance(commit_obj.get("committer"), Mapping) else {}
+    )
+    authored_date = commit_author.get("date") if isinstance(commit_author.get("date"), str) else None
+    committed_date = (
+        commit_committer.get("date") if isinstance(commit_committer.get("date"), str) else None
+    )
+    updated_at = parse_github_iso_timestamp(committed_date or authored_date)
+
+    raw_msg = commit_obj.get("message") if isinstance(commit_obj.get("message"), str) else None
+    subject = sanitize_single_line_title(raw_msg)
+    del raw_msg
+
+    stats_obj = item.get("stats") if isinstance(item.get("stats"), Mapping) else {}
+    additions = _optional_int(stats_obj.get("additions"))
+    deletions = _optional_int(stats_obj.get("deletions"))
+
+    files_raw = item.get("files")
+    file_paths = _extract_file_paths_from_entries(files_raw)
+    changed_files_count = len(file_paths) if isinstance(files_raw, list) else None
+    top_paths, file_extensions = aggregate_changed_paths(file_paths) if file_paths else ([], [])
+
+    html_url = sanitize_github_html_url(item.get("html_url")) or (
+        item.get("html_url") if isinstance(item.get("html_url"), str) else None
+    )
+
+    meta = _clean_metadata(
+        {
+            "head_sha": sha,
+            "subject": subject,
+            "author_external_id": author_id,
+            "author_login": author_login,
+            "committer_external_id": committer_id,
+            "changed_files_count": changed_files_count,
+            "additions": additions,
+            "deletions": deletions,
+            "top_paths": top_paths or None,
+            "file_extensions": file_extensions or None,
+            "created_at": authored_date,
+            "updated_at": committed_date or authored_date,
+            "html_url": html_url,
+            "api_etag": etag,
+            "byte_length": byte_len,
+            "char_length": char_len,
+            "canonicalization_version": CANONICALIZATION_VERSION,
+        }
+    )
+    return meta, updated_at
 
 
 def _build_pr_cue(payload: Mapping[str, Any]) -> MergedPullRequestCue | None:
@@ -892,44 +1003,18 @@ class HttpGitHubImportClient:
             content_hash, byte_len, char_len, canon_status, skip_code = _hash_and_discard_raw_bytes(
                 SourceObjectType.COMMIT, item
             )
-            author_id, author_login = _extract_user_fields(item.get("author"))
-            committer_id, _ = _extract_user_fields(item.get("committer"))
-
-            commit_obj = item.get("commit") if isinstance(item.get("commit"), Mapping) else {}
-            commit_author = (
-                commit_obj.get("author") if isinstance(commit_obj.get("author"), Mapping) else {}
-            )
-            commit_committer = (
-                commit_obj.get("committer")
-                if isinstance(commit_obj.get("committer"), Mapping)
-                else {}
-            )
-            authored_date = commit_author.get("date") if isinstance(commit_author.get("date"), str) else None
-            committed_date = (
-                commit_committer.get("date") if isinstance(commit_committer.get("date"), str) else None
-            )
-            updated_at = parse_github_iso_timestamp(committed_date or authored_date)
-
             parents_raw = item.get("parents") if isinstance(item.get("parents"), list) else []
             parent_shas = tuple(
                 normalize_commit_sha(p["sha"], "parent.sha")
                 for p in parents_raw
                 if isinstance(p, Mapping) and isinstance(p.get("sha"), str)
             )
-            meta = _clean_metadata(
-                {
-                    "head_sha": sha,
-                    "author_external_id": author_id,
-                    "author_login": author_login,
-                    "committer_external_id": committer_id,
-                    "created_at": authored_date,
-                    "updated_at": committed_date or authored_date,
-                    "html_url": item.get("html_url") if isinstance(item.get("html_url"), str) else None,
-                    "api_etag": etag,
-                    "byte_length": byte_len,
-                    "char_length": char_len,
-                    "canonicalization_version": CANONICALIZATION_VERSION,
-                }
+            meta, updated_at = _build_commit_metadata_dict(
+                sha=sha,
+                item=item,
+                etag=etag,
+                byte_len=byte_len,
+                char_len=char_len,
             )
             revisions.append(
                 ObservedGitHubRevision(
@@ -1056,3 +1141,93 @@ class HttpGitHubImportClient:
             canonicalization_status=canon_status,
             skip_reason_code=skip_code,
         )
+
+    def fetch_pull_request_files_summary(
+        self,
+        plan: FrozenImportPlan,
+        *,
+        pr_number: int,
+        token_secret_ref: str | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Fetch PR changed filenames and return strictly aggregated (top_paths, file_extensions)."""
+        return self.fetch_pull_request_files_summary_by_resource(
+            provider_resource_id=plan.provider_resource_id,
+            pr_number=pr_number,
+            token_secret_ref=token_secret_ref,
+            max_bytes=plan.limits.max_item_bytes,
+        )
+
+    def fetch_pull_request_files_summary_by_resource(
+        self,
+        *,
+        provider_resource_id: str,
+        pr_number: int,
+        token_secret_ref: str | None = None,
+        max_bytes: int | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Fetch PR files page 1 (up to 100 files) and aggregate top_paths/file_extensions only."""
+        if pr_number < 1:
+            raise ValueError("pr_number must be >= 1.")
+        safe_repo_id = validate_safe_path_segment(provider_resource_id, "provider_resource_id")
+        query = urlencode({"per_page": 100, "page": 1})
+        url = f"{self._api_base_url}/repositories/{safe_repo_id}/pulls/{pr_number}/files?{query}"
+        raw_list, _ = self._transport.get_json(
+            url,
+            token_secret_ref=token_secret_ref,
+            max_bytes=max_bytes,
+        )
+        entries = self._expect_list(raw_list, context="pull request files")
+        file_paths = _extract_file_paths_from_entries(entries)
+        del entries
+        return aggregate_changed_paths(file_paths)
+
+    def fetch_pull_request_metadata_by_resource(
+        self,
+        *,
+        provider_resource_id: str,
+        pr_number: int,
+        token_secret_ref: str | None = None,
+        max_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Fetch single PR detail by repository ID and return validated Plan C metadata only."""
+        if pr_number < 1:
+            raise ValueError("pr_number must be >= 1.")
+        safe_repo_id = validate_safe_path_segment(provider_resource_id, "provider_resource_id")
+        url = f"{self._api_base_url}/repositories/{safe_repo_id}/pulls/{pr_number}"
+        raw_pr, resp = self._transport.get_json(
+            url,
+            token_secret_ref=token_secret_ref,
+            max_bytes=max_bytes,
+        )
+        pr_data = self._expect_dict(raw_pr, context="pull request detail")
+        meta = _build_pr_metadata_dict(
+            pr_number=pr_number,
+            payload=pr_data,
+            etag=resp.get_header("ETag"),
+        )
+        return validate_github_normalized_metadata(meta)
+
+    def fetch_commit_metadata_by_resource(
+        self,
+        *,
+        provider_resource_id: str,
+        commit_sha: str,
+        token_secret_ref: str | None = None,
+        max_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Fetch single commit detail by repository ID and return validated Plan C metadata only."""
+        safe_repo_id = validate_safe_path_segment(provider_resource_id, "provider_resource_id")
+        sha = normalize_commit_sha(commit_sha, "commit_sha")
+        url = f"{self._api_base_url}/repositories/{safe_repo_id}/commits/{sha}"
+        raw_commit, resp = self._transport.get_json(
+            url,
+            token_secret_ref=token_secret_ref,
+            max_bytes=max_bytes,
+        )
+        commit_data = self._expect_dict(raw_commit, context="commit detail")
+        meta, _ = _build_commit_metadata_dict(
+            sha=sha,
+            item=commit_data,
+            etag=resp.get_header("ETag"),
+        )
+        return validate_github_normalized_metadata(meta)

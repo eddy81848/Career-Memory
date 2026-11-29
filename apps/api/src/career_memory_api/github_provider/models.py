@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+import unicodedata
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -18,6 +20,9 @@ from career_memory_api.schema_contracts.enums import (
     SourceObjectType,
 )
 from career_memory_api.schema_contracts.metadata_guard import (
+    ALLOWED_NORMALIZED_METADATA_KEYS,
+    RawTextPersistenceViolationError,
+    assert_no_forbidden_secret_keys,
     validate_normalized_metadata,
     validate_sha256_hash,
 )
@@ -37,6 +42,131 @@ DEFAULT_PER_PAGE = 100
 
 _SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_EXT_SAFE_RE = re.compile(r"^\.[a-z0-9][a-z0-9_-]{0,14}$")
+_WHITESPACE_RUN_RE = re.compile(r"\s+")
+
+MAX_SINGLE_LINE_TITLE_LEN = 200
+MAX_TOP_PATHS = 5
+MAX_FILE_EXTENSIONS = 5
+MAX_PATH_DEPTH = 2
+
+# Strict Plan C whitelist for GitHub normalized_metadata:
+# Extends ALLOWED_NORMALIZED_METADATA_KEYS with strictly bounded, single-line
+# user-display metadata (`title`, `subject`) and aggregated path/extension counts
+# (`top_paths`, `file_extensions`). Never permits raw bodies, diffs, or patches.
+GITHUB_NORMALIZED_METADATA_ALLOWED_KEYS: frozenset[str] = (
+    ALLOWED_NORMALIZED_METADATA_KEYS
+    | frozenset(
+        {
+            "title",
+            "subject",
+            "top_paths",
+            "file_extensions",
+        }
+    )
+)
+
+
+def sanitize_single_line_title(raw: Any, *, max_len: int = MAX_SINGLE_LINE_TITLE_LEN) -> str | None:
+    """Extract a single-line, control-char-stripped, secret-redacted title (<= max_len).
+
+    Strictly discards line 2+ so multi-line PR bodies or commit message bodies are never stored.
+    """
+    if not isinstance(raw, str):
+        return None
+    for raw_line in raw.splitlines():
+        # Strip C0/C1 control and format characters while preserving normal printable text.
+        cleaned_chars = [
+            " " if ch == "\t" else ch
+            for ch in raw_line
+            if unicodedata.category(ch) not in ("Cc", "Cf") or ch == "\t"
+        ]
+        collapsed = _WHITESPACE_RUN_RE.sub(" ", "".join(cleaned_chars)).strip()
+        if collapsed:
+            masked = redact_text(collapsed)
+            truncated = masked[:max_len].strip()
+            if truncated:
+                return truncated
+    return None
+
+
+def sanitize_github_html_url(raw: Any, *, max_len: int = 500) -> str | None:
+    """Return a clean https://github.com/... URL with secrets/query redacted, or None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = "".join(
+        ch for ch in raw.strip() if unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return None
+    if not cleaned.startswith("https://github.com/"):
+        return None
+    return redact_url_query(cleaned)[:max_len]
+
+
+def aggregate_changed_paths(
+    file_paths: Sequence[str],
+    *,
+    max_paths: int = MAX_TOP_PATHS,
+    max_extensions: int = MAX_FILE_EXTENSIONS,
+    max_depth: int = MAX_PATH_DEPTH,
+) -> tuple[list[str], list[str]]:
+    """Aggregate raw file paths into Plan C safe directory prefixes (depth <= 2) and extensions.
+
+    Never returns raw full file paths, diffs, or patches.
+    """
+    path_counts: Counter[str] = Counter()
+    ext_counts: Counter[str] = Counter()
+
+    for raw_path in file_paths:
+        if not isinstance(raw_path, str):
+            continue
+        cleaned = "".join(
+            ch for ch in raw_path.strip() if unicodedata.category(ch) not in ("Cc", "Cf")
+        )
+        normalized = cleaned.replace("\\", "/").lstrip("/")
+        if not normalized:
+            continue
+        segments = [seg for seg in normalized.split("/") if seg and seg != "."]
+        if not segments or any(seg == ".." for seg in segments):
+            continue
+
+        dir_segments = segments[:-1]
+        if dir_segments:
+            prefix = "/".join(dir_segments[:max_depth])
+        else:
+            prefix = segments[0]
+        if prefix and len(prefix) <= 120:
+            path_counts[prefix] += 1
+
+        basename = segments[-1]
+        dot_idx = basename.rfind(".")
+        if 0 < dot_idx < len(basename) - 1:
+            ext = basename[dot_idx:].lower()
+            if _EXT_SAFE_RE.match(ext):
+                ext_counts[ext] += 1
+
+    top_paths = [
+        p for p, _ in sorted(path_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:max_paths]
+    ]
+    file_extensions = [
+        e for e, _ in sorted(ext_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:max_extensions]
+    ]
+    return top_paths, file_extensions
+
+
+def validate_github_normalized_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate GitHub revision normalized_metadata against Plan C, secret guard, and whitelist."""
+    validated = validate_normalized_metadata(metadata, strict_whitelist=False)
+    assert_no_forbidden_secret_keys(validated, field_name="normalized_metadata")
+    unknown = sorted(
+        str(k) for k in validated.keys() if str(k) not in GITHUB_NORMALIZED_METADATA_ALLOWED_KEYS
+    )
+    if unknown:
+        raise RawTextPersistenceViolationError(
+            f"normalized_metadata contains non-whitelisted key(s): {', '.join(unknown)}"
+        )
+    return validated
 
 
 class GitHubStreamKind(StrEnum):
@@ -395,7 +525,7 @@ class ObservedGitHubRevision:
 
     Raw source text is hashed via ``canonicalize_source_bytes`` in memory and immediately
     discarded; ``normalized_metadata`` is strictly validated against
-    ``ALLOWED_NORMALIZED_METADATA_KEYS`` (zero raw text keys, zero raw text bytes).
+    ``GITHUB_NORMALIZED_METADATA_ALLOWED_KEYS`` (zero raw text keys, zero raw text bytes).
     """
 
     source_object_type: SourceObjectType
@@ -422,7 +552,7 @@ class ObservedGitHubRevision:
         validate_safe_path_segment(self.provider_resource_id, "provider_resource_id")
         validate_safe_path_segment(self.provider_object_id, "provider_object_id")
         validate_sha256_hash(self.content_hash)
-        validated = validate_normalized_metadata(self.normalized_metadata, strict_whitelist=True)
+        validated = validate_github_normalized_metadata(self.normalized_metadata)
         object.__setattr__(self, "normalized_metadata", validated)
         obs = (
             self.observed_at.replace(tzinfo=UTC)

@@ -287,6 +287,9 @@ class HostedApiServiceConfig:
         algs_raw = _parse_csv_env("SUPABASE_JWT_ALLOWED_ALGORITHMS")
         allowed_algs = frozenset(algs_raw) if algs_raw else SUPPORTED_ASYMMETRIC_ALGORITHMS
 
+        api_slice_timeout = float(
+            os.environ.get("CAREER_MEMORY_API_SLICE_TIMEOUT_SECONDS", "30.0")
+        )
         return cls(
             db_pool=db_pool,
             jwt_issuer=jwt_issuer,
@@ -324,6 +327,7 @@ class HostedApiServiceConfig:
             github_public_read_token=(os.environ.get("GITHUB_PUBLIC_READ_TOKEN") or "").strip()
             or None,
             allow_http_loopback_for_tests=allow_insecure,
+            edge_caps=EdgeRuntimeCaps(api_request_slice_timeout_seconds=api_slice_timeout),
         )
 
 

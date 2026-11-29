@@ -57,6 +57,12 @@ class OfflineGitHubRepoFixture:
     commit_assoc_status_override: dict[str, int] = field(default_factory=dict)
     force_cursor_cycle_on_pr_page: int | None = None
     pr_body_override_by_number: dict[int, str] = field(default_factory=dict)
+    pr_detail_stats: dict[int, dict[str, Any]] = field(default_factory=dict)
+    pr_detail_status_override: dict[int, int] = field(default_factory=dict)
+    pr_files: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    pr_files_status_override: dict[int, int] = field(default_factory=dict)
+    commit_detail_extras: dict[str, dict[str, Any]] = field(default_factory=dict)
+    commit_detail_status_override: dict[str, int] = field(default_factory=dict)
 
     # Telemetry
     request_log: list[str] = field(default_factory=list)
@@ -337,12 +343,29 @@ class OfflineGitHubRepoFixture:
                 headers["Link"] = f'<{next_url}>; rel="next"'
             return self._json_response(entries, headers=headers)
 
-        # Single PR detail (used by resolver refetch)
+        # PR files list
+        if path.startswith(f"/repositories/{self.repo_id}/pulls/") and path.endswith("/files"):
+            pr_num = int(path.strip("/").split("/")[3])
+            override = self.pr_files_status_override.get(pr_num)
+            if override is not None:
+                hdrs = {"Retry-After": "1"} if override == 429 else {}
+                return self._json_response({"message": f"override {override}"}, status_code=override, headers=hdrs)
+            if pr_num not in self.pr_files:
+                return self._json_response({"message": "Not Found"}, status_code=404)
+            return self._json_response(self.pr_files[pr_num])
+
+        # Single PR detail (used by resolver refetch & PR stats enrichment)
         if path.startswith(f"/repositories/{self.repo_id}/pulls/") and path.count("/") == 4:
             pr_num = int(path.rsplit("/", 1)[1])
+            override = self.pr_detail_status_override.get(pr_num)
+            if override is not None:
+                hdrs = {"Retry-After": "1"} if override == 429 else {}
+                return self._json_response({"message": f"override {override}"}, status_code=override, headers=hdrs)
             found = self._find_pr(pr_num)
             if found is None:
                 return self._json_response({"message": "Not Found"}, status_code=404)
+            if pr_num in self.pr_detail_stats:
+                found.update(self.pr_detail_stats[pr_num])
             return self._json_response(found)
 
         # PR reviews list or single PR review
@@ -420,12 +443,18 @@ class OfflineGitHubRepoFixture:
                 return self._json_response({"message": "override error"}, status_code=override)
             return self._json_response(self.commit_pr_associations.get(sha, []))
 
-        # Single commit detail (used by resolver refetch)
+        # Single commit detail (used by resolver refetch & summary enrichment)
         if path.startswith(f"/repositories/{self.repo_id}/commits/") and path.count("/") == 4:
             sha = path.rsplit("/", 1)[1].lower()
+            override = self.commit_detail_status_override.get(sha)
+            if override is not None:
+                hdrs = {"Retry-After": "1"} if override == 429 else {}
+                return self._json_response({"message": f"override {override}"}, status_code=override, headers=hdrs)
             found_commit = self._find_commit(sha)
             if found_commit is None:
                 return self._json_response({"message": "Not Found"}, status_code=404)
+            if sha in self.commit_detail_extras:
+                found_commit.update(self.commit_detail_extras[sha])
             return self._json_response(found_commit)
 
         return self._json_response({"message": f"Unhandled route {path}"}, status_code=404)

@@ -195,10 +195,158 @@ export function sanitizeUserDisplayName(name: string): string {
 }
 
 /**
- * Strips local fixture prefixes like `합성 예제 공개 저장소: ` from repository descriptions.
+ * Strips local fixture prefixes like `합성 예제 공개 저장소: ` and legacy server
+ * placeholder descriptions (`Allowlisted public [GitHub] repository (...)`).
+ * Returns empty string when there is no meaningful repository description.
  */
-export function sanitizeRepoDescription(description: string): string {
-  return description.replace(/^합성 예제 공개 저장소:\s*/g, "").trim() || description;
+export function sanitizeRepoDescription(description: string | null | undefined): string {
+  if (!description) {
+    return "";
+  }
+  const trimmed = description.replace(/^합성 예제 공개 저장소:\s*/g, "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (/^Allowlisted public (?:GitHub )?repository\s*\([^)]*\)\.?$/i.test(trimmed)) {
+    return "";
+  }
+  return trimmed;
+}
+
+/**
+ * Strips legacy placeholder language strings like `Code` or `Unknown`.
+ */
+export function sanitizePrimaryLanguage(language: string | null | undefined): string {
+  if (!language) {
+    return "";
+  }
+  const trimmed = language.trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (/^(code|unknown|n\/a|none)$/i.test(trimmed)) {
+    return "";
+  }
+  return trimmed;
+}
+
+/**
+ * Formats repository commit/PR counts according to Contract C3 `count_source`.
+ * Returns `null` when counts are unknown or unavailable (so the UI hides them).
+ */
+export function formatRepositoryActivityCounts(
+  repo: Pick<
+    PublicRepositoryOption,
+    | "countSource"
+    | "estimatedCommits"
+    | "estimatedPullRequests"
+    | "estimatedCommitsNullable"
+    | "estimatedPullRequestsNullable"
+    | "latestImportReady"
+  >
+): string | null {
+  const rawCommits =
+    repo.estimatedCommitsNullable !== undefined
+      ? repo.estimatedCommitsNullable
+      : repo.estimatedCommits;
+  const rawPrs =
+    repo.estimatedPullRequestsNullable !== undefined
+      ? repo.estimatedPullRequestsNullable
+      : repo.estimatedPullRequests;
+
+  const commits =
+    typeof rawCommits === "number" &&
+    Number.isFinite(rawCommits) &&
+    rawCommits >= 0
+      ? Math.floor(rawCommits)
+      : null;
+  const prs =
+    typeof rawPrs === "number" && Number.isFinite(rawPrs) && rawPrs >= 0
+      ? Math.floor(rawPrs)
+      : null;
+
+  if (commits === null || prs === null) {
+    return null;
+  }
+
+  const effectiveSource =
+    repo.countSource ??
+    (commits > 0 || prs > 0
+      ? repo.latestImportReady
+        ? "IMPORTED"
+        : "GITHUB_ESTIMATE"
+      : "UNKNOWN");
+
+  if (effectiveSource === "UNKNOWN") {
+    return null;
+  }
+
+  const commitsText = commits.toLocaleString("ko-KR");
+  const prsText = prs.toLocaleString("ko-KR");
+
+  if (effectiveSource === "IMPORTED") {
+    return `불러온 커밋 ${commitsText}개 · PR ${prsText}개`;
+  }
+  return `최근 12개월 커밋 약 ${commitsText}개 · PR 약 ${prsText}개`;
+}
+
+/**
+ * Formats an ISO or date timestamp into human-readable Korean relative or
+ * local date copy (e.g. `3일 전 업데이트`, `2025년 3월 12일 업데이트`).
+ * Never exposes raw ISO-8601 strings; returns `null` when absent or unparseable.
+ */
+export function formatRelativeUpdatedAt(
+  isoOrDate: string | null | undefined,
+  nowMs: number = Date.now()
+): string | null {
+  if (!isoOrDate || !isoOrDate.trim()) {
+    return null;
+  }
+  const parsedMs = Date.parse(isoOrDate.trim());
+  if (!Number.isFinite(parsedMs)) {
+    return null;
+  }
+
+  const diffMs = nowMs - parsedMs;
+  if (diffMs < -5 * 60_000) {
+    const formatted = new Intl.DateTimeFormat("ko-KR", {
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    }).format(new Date(parsedMs));
+    return `${formatted} 업데이트`;
+  }
+
+  if (diffMs < 60_000) {
+    return "방금 업데이트";
+  }
+
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 60) {
+    return `${minutes}분 전 업데이트`;
+  }
+
+  const hours = Math.floor(diffMs / 3_600_000);
+  if (hours < 24) {
+    return `${hours}시간 전 업데이트`;
+  }
+
+  const days = Math.floor(diffMs / 86_400_000);
+  if (days < 30) {
+    return `${days}일 전 업데이트`;
+  }
+
+  const months = Math.floor(days / 30);
+  if (months < 12) {
+    return `${months}개월 전 업데이트`;
+  }
+
+  const formatted = new Intl.DateTimeFormat("ko-KR", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  }).format(new Date(parsedMs));
+  return `${formatted} 업데이트`;
 }
 
 export interface FormattedElapsedTime {

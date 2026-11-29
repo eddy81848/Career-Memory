@@ -42,6 +42,11 @@ export interface GitHubConnectionViewModel {
   connectedAt: string | null;
 }
 
+export type RepositoryCountSource =
+  | "IMPORTED"
+  | "GITHUB_ESTIMATE"
+  | "UNKNOWN";
+
 export interface PublicRepositoryOption {
   repoId: string;
   fullName: string;
@@ -49,9 +54,17 @@ export interface PublicRepositoryOption {
   defaultBranch: string;
   primaryLanguage: string;
   description: string;
-  lastPushedAt: string;
+  lastPushedAt: string | null;
   estimatedCommits: number;
   estimatedPullRequests: number;
+  /** C3 raw nullable counts; when `null` or `countSource === "UNKNOWN"`, counts are hidden in UI. */
+  estimatedCommitsNullable?: number | null;
+  estimatedPullRequestsNullable?: number | null;
+  countSource?: RepositoryCountSource;
+  latestSyncRunId?: string | null;
+  latestSyncRunStatus?: string | null;
+  latestProcessingStatus?: string | null;
+  latestImportReady?: boolean;
   advisoryNote?: string;
 }
 

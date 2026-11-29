@@ -9,7 +9,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -232,6 +232,170 @@ class CompositeSummary(BaseModel):
     member_event_ids: list[str] = Field(default_factory=list)
 
 
+class WorkEventActivitySummary(BaseModel):
+    """Structured non-raw GitHub activity summary projected from work_events.summary_metadata (C1)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    activity_kind: Literal["PULL_REQUEST", "DIRECT_COMMIT"] | None = None
+    pr_number: int | None = Field(default=None, ge=1)
+    pr_state: Literal["MERGED", "CLOSED", "OPEN"] | None = None
+    opened_at: str | None = Field(default=None, max_length=64)
+    merged_at: str | None = Field(default=None, max_length=64)
+    first_commit_at: str | None = Field(default=None, max_length=64)
+    last_commit_at: str | None = Field(default=None, max_length=64)
+    commit_count: int | None = Field(default=None, ge=0)
+    changed_files: int | None = Field(default=None, ge=0)
+    additions: int | None = Field(default=None, ge=0)
+    deletions: int | None = Field(default=None, ge=0)
+    top_paths: list[str] | None = Field(default=None, max_length=5)
+    file_extensions: list[str] | None = Field(default=None, max_length=5)
+    labels: list[str] | None = None
+    linked_issue_count: int | None = Field(default=None, ge=0)
+    author_login: str | None = Field(default=None, max_length=100)
+    html_url: str | None = Field(default=None, max_length=512)
+    summary_line: str | None = Field(default=None, max_length=240)
+    summary_version: int | None = Field(default=None, ge=1)
+
+
+def _coerce_nonneg_int(value: Any, *, minimum: int = 0) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < minimum:
+        return None
+    return value
+
+
+def _coerce_iso_str(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 64:
+        return None
+    candidate = f"{cleaned[:-1]}+00:00" if cleaned.endswith("Z") else cleaned
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return cleaned
+
+
+def _coerce_str_list(
+    value: Any,
+    *,
+    max_items: int | None = None,
+    max_item_len: int = 256,
+) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    cleaned_items: list[str] = []
+    for raw in value:
+        if not isinstance(raw, str):
+            continue
+        item = raw.strip()
+        if not item:
+            continue
+        cleaned_items.append(item[:max_item_len])
+        if max_items is not None and len(cleaned_items) >= max_items:
+            break
+    return cleaned_items
+
+
+def _coerce_github_html_url(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 512:
+        return None
+    if not cleaned.startswith("https://github.com/"):
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return None
+    return cleaned
+
+
+def extract_activity_summary(
+    summary_metadata: Mapping[str, Any] | None,
+) -> WorkEventActivitySummary | None:
+    """Permissively parse C1 ``WorkEventActivitySummary`` from ``summary_metadata`` JSONB.
+
+    Tolerates missing keys, invalid types, non-GitHub URLs, and oversized strings without raising.
+    Returns ``None`` when no recognized C1 fields yield a valid non-None value.
+    """
+    if not isinstance(summary_metadata, Mapping) or not summary_metadata:
+        return None
+
+    raw_kind = summary_metadata.get("activity_kind")
+    activity_kind: Literal["PULL_REQUEST", "DIRECT_COMMIT"] | None = None
+    if isinstance(raw_kind, str):
+        upper_kind = raw_kind.strip().upper()
+        if upper_kind == "PULL_REQUEST":
+            activity_kind = "PULL_REQUEST"
+        elif upper_kind == "DIRECT_COMMIT":
+            activity_kind = "DIRECT_COMMIT"
+
+    raw_state = summary_metadata.get("pr_state")
+    pr_state: Literal["MERGED", "CLOSED", "OPEN"] | None = None
+    if isinstance(raw_state, str):
+        upper_state = raw_state.strip().upper()
+        if upper_state == "MERGED":
+            pr_state = "MERGED"
+        elif upper_state == "CLOSED":
+            pr_state = "CLOSED"
+        elif upper_state == "OPEN":
+            pr_state = "OPEN"
+
+    raw_author = summary_metadata.get("author_login")
+    author_login = (
+        raw_author.strip()[:100]
+        if isinstance(raw_author, str) and raw_author.strip()
+        else None
+    )
+
+    raw_summary_line = summary_metadata.get("summary_line")
+    summary_line = (
+        raw_summary_line.strip()[:240]
+        if isinstance(raw_summary_line, str) and raw_summary_line.strip()
+        else None
+    )
+
+    parsed: dict[str, Any] = {
+        "activity_kind": activity_kind,
+        "pr_number": _coerce_nonneg_int(summary_metadata.get("pr_number"), minimum=1),
+        "pr_state": pr_state,
+        "opened_at": _coerce_iso_str(summary_metadata.get("opened_at")),
+        "merged_at": _coerce_iso_str(summary_metadata.get("merged_at")),
+        "first_commit_at": _coerce_iso_str(summary_metadata.get("first_commit_at")),
+        "last_commit_at": _coerce_iso_str(summary_metadata.get("last_commit_at")),
+        "commit_count": _coerce_nonneg_int(summary_metadata.get("commit_count"), minimum=0),
+        "changed_files": _coerce_nonneg_int(summary_metadata.get("changed_files"), minimum=0),
+        "additions": _coerce_nonneg_int(summary_metadata.get("additions"), minimum=0),
+        "deletions": _coerce_nonneg_int(summary_metadata.get("deletions"), minimum=0),
+        "top_paths": _coerce_str_list(
+            summary_metadata.get("top_paths"), max_items=5, max_item_len=256
+        ),
+        "file_extensions": _coerce_str_list(
+            summary_metadata.get("file_extensions"), max_items=5, max_item_len=32
+        ),
+        "labels": _coerce_str_list(
+            summary_metadata.get("labels"), max_items=20, max_item_len=64
+        ),
+        "linked_issue_count": _coerce_nonneg_int(
+            summary_metadata.get("linked_issue_count"), minimum=0
+        ),
+        "author_login": author_login,
+        "html_url": _coerce_github_html_url(summary_metadata.get("html_url")),
+        "summary_line": summary_line,
+        "summary_version": _coerce_nonneg_int(summary_metadata.get("summary_version"), minimum=1),
+    }
+
+    if not any(v is not None for v in parsed.values()):
+        return None
+    return WorkEventActivitySummary(**parsed)
+
+
 class WorkEventSummaryItem(BaseModel):
     """Summary projection of a single WorkEvent returned by GET /v1/work-events."""
 
@@ -260,6 +424,7 @@ class WorkEventSummaryItem(BaseModel):
     context_count: int = Field(..., ge=0)
     direct_commit_badge: DirectCommitSummary | None = None
     composite_summary: CompositeSummary | None = None
+    activity_summary: WorkEventActivitySummary | None = None
     policy_state: WorkEventPolicyState
 
 
@@ -489,6 +654,55 @@ class ConfirmWorkEventRequest(BaseModel):
     expected_version: int = Field(..., ge=1)
     reason: str | None = None
     idempotency_key: str | None = None
+
+
+BulkConfirmOutcome = Literal[
+    "CONFIRMED",
+    "ALREADY_CONFIRMED",
+    "SKIPPED",
+    "CONFLICT",
+    "FAILED",
+]
+
+
+class BulkConfirmItemInput(BaseModel):
+    """Single item in POST /v1/work-events/actions/bulk-confirm (C2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: str = Field(..., min_length=1)
+    expected_version: int = Field(..., ge=1)
+
+
+class BulkConfirmWorkEventsRequest(BaseModel):
+    """POST /v1/work-events/actions/bulk-confirm request payload (C2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[BulkConfirmItemInput] = Field(..., min_length=1, max_length=100)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class BulkConfirmResultItem(BaseModel):
+    """Per-event outcome in POST /v1/work-events/actions/bulk-confirm response (C2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: str = Field(..., min_length=1)
+    outcome: BulkConfirmOutcome
+    version: int | None = None
+    error_code: str | None = None
+
+
+class BulkConfirmWorkEventsResponse(BaseModel):
+    """POST /v1/work-events/actions/bulk-confirm 200 response payload (C2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    results: list[BulkConfirmResultItem]
+    confirmed_count: int = Field(..., ge=0)
+    skipped_count: int = Field(..., ge=0)
+    failed_count: int = Field(..., ge=0)
 
 
 class EditWorkEventRequest(BaseModel):
@@ -773,6 +987,11 @@ __all__ = [
     "WORK_EVENTS_CURSOR_VERSION",
     "WORK_EVENTS_NO_STORE_HEADER",
     "AffectedDownstreamImpact",
+    "BulkConfirmItemInput",
+    "BulkConfirmOutcome",
+    "BulkConfirmResultItem",
+    "BulkConfirmWorkEventsRequest",
+    "BulkConfirmWorkEventsResponse",
     "CannotLinkConflictDetail",
     "CannotLinkSummary",
     "CompositeDetail",
@@ -801,6 +1020,7 @@ __all__ = [
     "SplitWorkEventRequest",
     "SplitWorkEventResponse",
     "StaleDownstreamImpact",
+    "WorkEventActivitySummary",
     "WorkEventAllowedAction",
     "WorkEventCounts",
     "WorkEventCursorPayload",
@@ -815,6 +1035,7 @@ __all__ = [
     "compute_work_events_filter_hash",
     "decode_and_verify_work_event_cursor",
     "encode_work_event_cursor",
+    "extract_activity_summary",
     "format_work_event_etag",
     "has_non_empty_anchor_scope",
     "parse_if_match_version",

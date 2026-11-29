@@ -54,6 +54,11 @@ from career_memory_api.event_candidates.models import (
     EventRelationType,
     ReviewFlagCode,
 )
+from career_memory_api.event_candidates.summary_builder import (
+    build_direct_commit_summary_metadata,
+    build_pr_summary_metadata,
+)
+from career_memory_api.github_provider.models import sanitize_single_line_title
 from career_memory_api.jobs.postgres_runtime import (
     bind_worker_workspace_context,
     is_deletion_fence_active,
@@ -68,7 +73,10 @@ from career_memory_api.schema_contracts.enums import (
     WorkEventAnchorMode,
     WorkEventStatus,
 )
-from career_memory_api.schema_contracts.metadata_guard import assert_no_forbidden_raw_keys
+from career_memory_api.schema_contracts.metadata_guard import (
+    assert_no_forbidden_raw_keys,
+    assert_no_forbidden_secret_keys,
+)
 from career_memory_api.sync_runs.models import SyncRunStatus
 
 ConnectionFactory = Callable[[], AbstractContextManager[psycopg.Connection]]
@@ -120,13 +128,7 @@ def _format_utc_iso(ts: datetime | None) -> str | None:
 
 def _extract_first_line_title(raw: Any, *, max_len: int = 200) -> str | None:
     """Extract strictly a single-line non-raw title (never persists multi-line bodies)."""
-    if not isinstance(raw, str):
-        return None
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped[:max_len]
-    return None
+    return sanitize_single_line_title(raw, max_len=max_len)
 
 
 def _is_placeholder_title(title: str) -> bool:
@@ -727,35 +729,38 @@ class PostgresEventCandidateBuilder:
                             )
                         )
 
-                        # Build Plan C non-raw summary_metadata
-                        pr_summary_meta: dict[str, Any] = {
-                            "anchor_mode": WorkEventAnchorMode.PR.value,
-                            "default_branch": default_branch,
-                            "provider_object_id": pr.provider_object_id,
-                            "review_flags": [f.value for f in review_flags],
-                        }
-                        if pr_num is not None:
-                            pr_summary_meta["pr_number"] = pr_num
-                        for safe_key in (
-                            "base_ref",
-                            "head_ref",
-                            "head_sha",
-                            "merge_commit_sha",
-                            "merge_strategy",
-                            "author_login",
-                            "author_external_id",
-                            "changed_files_count",
-                            "commit_count",
-                        ):
-                            val = pr.metadata.get(safe_key)
-                            if val is not None:
-                                pr_summary_meta[safe_key] = val
-                        if labels:
-                            pr_summary_meta["labels"] = sorted(set(labels))
-                        if issue_flag_keys:
-                            pr_summary_meta["linked_issue_count"] = len(issue_flag_keys)
-                        assert_no_forbidden_raw_keys(
-                            pr_summary_meta, field_name="work_events.summary_metadata"
+                        # Collect commit timestamps and raw paths for C1 summary aggregation
+                        pr_commit_timestamps: list[datetime] = []
+                        for c_obj in pr_commit_objs:
+                            c_ts = (
+                                _parse_iso_ts(c_obj.metadata.get("committed_at"))
+                                or _parse_iso_ts(c_obj.metadata.get("updated_at"))
+                                or _parse_iso_ts(c_obj.metadata.get("created_at"))
+                                or c_obj.provider_updated_at
+                            )
+                            if c_ts is not None:
+                                pr_commit_timestamps.append(c_ts)
+
+                        all_pr_raw_paths: list[str] = list(
+                            _as_str_list(pr.metadata.get("changed_paths"))
+                            + list(unit_paths_by_obj.get(pr.source_object_id, ()))
+                        )
+                        for c_obj in pr_commit_objs:
+                            all_pr_raw_paths.extend(_as_str_list(c_obj.metadata.get("changed_paths")))
+                            all_pr_raw_paths.extend(unit_paths_by_obj.get(c_obj.source_object_id, ()))
+
+                        # Build Plan C non-raw C1 summary_metadata
+                        pr_summary_meta = build_pr_summary_metadata(
+                            pr_metadata=pr.metadata,
+                            provider_object_id=pr.provider_object_id,
+                            default_branch=default_branch,
+                            pr_number=pr_num,
+                            review_flags=review_flags,
+                            labels=labels,
+                            linked_issue_count=len(issue_flag_keys),
+                            commit_timestamps=pr_commit_timestamps,
+                            matched_commit_count=len(pr_commit_objs),
+                            raw_file_paths=all_pr_raw_paths,
                         )
 
                         # Occurred timestamps (guaranteed end >= start)
@@ -945,30 +950,19 @@ class PostgresEventCandidateBuilder:
                             )
                         )
 
-                        dc_summary_meta: dict[str, Any] = {
-                            "anchor_mode": WorkEventAnchorMode.DIRECT_COMMIT.value,
-                            "default_branch": default_branch,
-                            "commit_sha": commit_sha,
-                            "abbreviated_sha": abbrev_sha,
-                            "default_branch_reachable": True,
-                            "pr_association_state": PrAssociationState.NO_MATCH_OBSERVED.value,
-                            "no_match_observed_means_definitely_no_pr": False,
-                            "requires_user_confirmation": True,
-                            "user_review_required": True,
-                            "badge_code": DIRECT_COMMIT_BADGE_CODE,
-                            "association_note": DIRECT_COMMIT_ASSOCIATION_NOTE,
-                            "parent_count": parent_count,
-                            "review_flags": [f.value for f in review_flags],
-                        }
-                        committed_iso = _format_utc_iso(committed_at)
-                        if committed_iso is not None:
-                            dc_summary_meta["committed_at"] = committed_iso
-                        for safe_key in ("author_login", "author_external_id", "committer_external_id"):
-                            val = c_obj.metadata.get(safe_key)
-                            if val is not None:
-                                dc_summary_meta[safe_key] = val
-                        assert_no_forbidden_raw_keys(
-                            dc_summary_meta, field_name="work_events.summary_metadata"
+                        dc_raw_paths = list(
+                            _as_str_list(c_obj.metadata.get("changed_paths"))
+                            + list(unit_paths_by_obj.get(c_obj.source_object_id, ()))
+                        )
+                        dc_summary_meta = build_direct_commit_summary_metadata(
+                            commit_metadata=c_obj.metadata,
+                            commit_sha=commit_sha,
+                            abbreviated_sha=abbrev_sha,
+                            default_branch=default_branch,
+                            parent_count=parent_count,
+                            committed_at=committed_at,
+                            review_flags=review_flags,
+                            raw_file_paths=dc_raw_paths,
                         )
 
                         desired_memberships = [
@@ -1928,6 +1922,7 @@ class PostgresEventCandidateBuilder:
         ts: datetime,
     ) -> tuple[BuiltCandidateSummary, int, int, int]:
         assert_no_forbidden_raw_keys(summary_metadata, field_name="work_events.summary_metadata")
+        assert_no_forbidden_secret_keys(summary_metadata, field_name="work_events.summary_metadata")
 
         created = False
         enriched = False
@@ -2045,6 +2040,7 @@ class PostgresEventCandidateBuilder:
             merged_meta = dict(ex_meta)
             merged_meta.update(summary_metadata)
             assert_no_forbidden_raw_keys(merged_meta, field_name="work_events.summary_metadata")
+            assert_no_forbidden_secret_keys(merged_meta, field_name="work_events.summary_metadata")
 
             new_title = title.strip() or ex_title
             new_start = existing_ev["occurred_start_at"] or occurred_start_at

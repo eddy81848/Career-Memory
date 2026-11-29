@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
 from career_memory_api.event_candidates import (
+    MAX_SUMMARY_LINE_LEN,
+    SUMMARY_METADATA_VERSION,
     ReviewFlagCode,
     ReviewFlagInputs,
+    build_deterministic_summary_line,
+    build_direct_commit_summary_metadata,
+    build_pr_summary_metadata,
     evaluate_review_flags,
     extract_component_bucket,
     has_mixed_purpose_signals,
@@ -18,6 +25,10 @@ from career_memory_api.event_candidates.postgres_builder import (
     _is_placeholder_title,
 )
 from career_memory_api.schema_contracts.enums import PrAssociationState, WorkEventAnchorMode
+from career_memory_api.schema_contracts.metadata_guard import (
+    assert_no_forbidden_raw_keys,
+    assert_no_forbidden_secret_keys,
+)
 
 
 @pytest.mark.parametrize(
@@ -185,3 +196,104 @@ def test_first_line_title_strips_multiline_body_and_abbreviates_sha() -> None:
     assert "CANARY_BODY_MUST_NOT_LEAK" not in (_extract_first_line_title(raw) or "")
     assert _abbreviate_sha("2010000000000000000000000000000000000001") == "201000000000"
     assert 7 <= len(_abbreviate_sha("2010000000000000000000000000000000000001")) <= 12
+
+
+def test_c1_pr_summary_metadata_and_summary_line_pass_plan_c_and_secret_guards() -> None:
+    c1 = datetime(2026, 10, 10, 9, 0, 0, tzinfo=UTC)
+    c2 = datetime(2026, 10, 11, 14, 30, 0, tzinfo=UTC)
+    meta = build_pr_summary_metadata(
+        pr_metadata={
+            "provider_number": 86,
+            "state": "closed",
+            "merged": True,
+            "created_at": "2026-10-10T08:00:00Z",
+            "merged_at": "2026-10-11T16:00:00Z",
+            "commit_count": 3,
+            "changed_files_count": 8,
+            "additions": 120,
+            "deletions": 30,
+            "author_login": "alice",
+            "html_url": "https://github.com/acme/career-memory/pull/86",
+            "base_ref": "main",
+            "head_ref": "feat/summary",
+        },
+        provider_object_id="86",
+        default_branch="main",
+        pr_number=86,
+        review_flags=(),
+        labels=("backend", "ux"),
+        linked_issue_count=2,
+        commit_timestamps=(c1, c2),
+        matched_commit_count=2,
+        raw_file_paths=(
+            "apps/web/src/a.tsx",
+            "apps/web/src/b.tsx",
+            "apps/api/src/c.py",
+        ),
+    )
+
+    assert_no_forbidden_raw_keys(meta, field_name="summary_metadata")
+    assert_no_forbidden_secret_keys(meta, field_name="summary_metadata")
+    assert meta["activity_kind"] == "PULL_REQUEST"
+    assert meta["pr_number"] == 86
+    assert meta["pr_state"] == "MERGED"
+    assert meta["opened_at"] == "2026-10-10T08:00:00Z"
+    assert meta["merged_at"] == "2026-10-11T16:00:00Z"
+    assert meta["first_commit_at"] == "2026-10-10T09:00:00Z"
+    assert meta["last_commit_at"] == "2026-10-11T14:30:00Z"
+    assert meta["commit_count"] == 3
+    assert meta["changed_files"] == 8
+    assert meta["additions"] == 120
+    assert meta["deletions"] == 30
+    assert meta["top_paths"] == ["apps/web", "apps/api"]
+    assert meta["file_extensions"] == [".tsx", ".py"]
+    assert meta["labels"] == ["backend", "ux"]
+    assert meta["linked_issue_count"] == 2
+    assert meta["author_login"] == "alice"
+    assert meta["html_url"] == "https://github.com/acme/career-memory/pull/86"
+    assert meta["summary_version"] == SUMMARY_METADATA_VERSION
+    assert meta["summary_line"] == "PR #86 · 커밋 3개 · 파일 8개 변경(+120/−30) · 주요 경로 apps/web, apps/api"
+    assert len(meta["summary_line"]) <= MAX_SUMMARY_LINE_LEN
+
+
+def test_c1_direct_commit_summary_metadata_and_partial_fallback() -> None:
+    ts = datetime(2026, 10, 12, 11, 0, 0, tzinfo=UTC)
+    sha = "efe2510" + "0" * 33
+    meta = build_direct_commit_summary_metadata(
+        commit_metadata={
+            "author_login": "bob",
+            "html_url": f"https://github.com/acme/app/commit/{sha}",
+            "created_at": "2026-10-12T10:55:00Z",
+        },
+        commit_sha=sha,
+        abbreviated_sha=sha[:12],
+        default_branch="main",
+        parent_count=1,
+        committed_at=ts,
+        review_flags=(ReviewFlagCode.DIRECT_COMMIT_ASSOCIATION_CONFIRMATION_NEEDED,),
+    )
+    assert_no_forbidden_raw_keys(meta, field_name="summary_metadata")
+    assert_no_forbidden_secret_keys(meta, field_name="summary_metadata")
+    assert meta["activity_kind"] == "DIRECT_COMMIT"
+    assert meta["commit_count"] == 1
+    assert meta["first_commit_at"] == "2026-10-12T10:55:00Z"
+    assert meta["last_commit_at"] == "2026-10-12T11:00:00Z"
+    assert meta["author_login"] == "bob"
+    assert meta["html_url"] == f"https://github.com/acme/app/commit/{sha}"
+    assert meta["summary_version"] == SUMMARY_METADATA_VERSION
+    assert meta["summary_line"] == "main 직접 커밋 efe2510 · 작성자 @bob"
+    assert "changed_files" not in meta
+    assert "additions" not in meta
+
+    # Verify summary_line truncates gracefully to <= 240 chars even with very long path segments
+    long_line = build_deterministic_summary_line(
+        activity_kind="PULL_REQUEST",
+        pr_number=999,
+        commit_count=12,
+        changed_files=50,
+        additions=1234,
+        deletions=567,
+        top_paths=("a" * 100, "b" * 100, "c" * 100),
+    )
+    assert len(long_line) <= MAX_SUMMARY_LINE_LEN
+

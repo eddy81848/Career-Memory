@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LiveFullstackShell } from "@/components/LiveFullstackShell";
 import type { HostedAuthSessionResponse } from "@/adapters/hosted-bff-client";
@@ -366,5 +366,313 @@ describe("HostedBffShell (NEXT_PUBLIC_API_MODE=hosted)", () => {
     expect(screen.getByTestId("hosted-bff-error")).toHaveTextContent(
       "로그인 세션은 유지"
     );
+  });
+
+  it("shows one unified skeleton without any unauthenticated copy during both /auth/session and ImportJourneyApp bootstrap", async () => {
+    let resolveSession!: (res: Response) => void;
+    let resolveSyncRuns!: (res: Response) => void;
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/auth/session") {
+        return new Promise<Response>((resolve) => {
+          resolveSession = resolve;
+        });
+      }
+      if (url.startsWith("/bff/v1/source-resources")) {
+        return jsonResp({
+          items: [
+            {
+              id: SAMPLE_HOSTED_AUTH.session!.resources[0].source_resource_id,
+              name: SAMPLE_HOSTED_AUTH.session!.resources[0].repository_full_name,
+              visibility: "PUBLIC",
+              status: "ACTIVE",
+            },
+          ],
+        });
+      }
+      if (url.startsWith("/bff/v1/sync-runs?")) {
+        return new Promise<Response>((resolve) => {
+          resolveSyncRuns = resolve;
+        });
+      }
+      return jsonResp({ items: [] });
+    }) as typeof fetch;
+
+    const { container } = render(
+      <LiveFullstackShell route="import" forceHosted fetchImpl={mockFetch} />
+    );
+
+    // Phase 1: while /auth/session is pending -> unified skeleton only, zero unauthenticated copy
+    const loading1 = screen.getByTestId("hosted-bff-loading");
+    expect(loading1).toHaveAttribute("role", "status");
+    expect(loading1).toHaveAttribute("aria-busy", "true");
+    expect(loading1).toHaveTextContent("작업 공간을 불러오는 중입니다");
+    for (const forbidden of [
+      "로그인 필요",
+      "미연결",
+      "서비스 로그인을 완료하면",
+      "상태 확인 중",
+    ]) {
+      expect(container.textContent).not.toContain(forbidden);
+    }
+
+    // Phase 2: /auth/session resolves, but ImportJourneyApp bootstrap (/bff/v1/sync-runs?) is still pending
+    await act(async () => {
+      resolveSession(jsonResp(SAMPLE_HOSTED_AUTH));
+    });
+    await waitFor(() => {
+      expect(resolveSyncRuns).toBeDefined();
+    });
+
+    // Must STILL show unified skeleton (NO premature topbar + unauthenticated body!)
+    expect(screen.getByTestId("hosted-bff-loading")).toBeInTheDocument();
+    expect(screen.queryByTestId("hosted-bff-status-bar")).not.toBeInTheDocument();
+    for (const forbidden of [
+      "로그인 필요",
+      "미연결",
+      "서비스 로그인을 완료하면",
+      "상태 확인 중",
+    ]) {
+      expect(container.textContent).not.toContain(forbidden);
+    }
+
+    // Phase 3: ImportJourneyApp bootstrap completes -> header & completed repo UI appear together
+    await act(async () => {
+      resolveSyncRuns(
+        jsonResp({
+          items: [
+            {
+              target_id: "55555555-5555-4555-8555-555555555555",
+              status_url: "/v1/sync-runs/55555555-5555-4555-8555-555555555555",
+              import_status: {
+                status: "SUCCESS",
+                run_version: 2,
+                plan_id: "plan-hosted-1",
+                import_ready: true,
+                processing_status: "COMPLETE",
+                source_drift: false,
+                retry: { allowed: false },
+              },
+            },
+          ],
+        })
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("hosted-bff-status-bar")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("hosted-bff-loading")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("unconfirmed-fault-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("view-import-results-cta")).toHaveTextContent(
+      "결과 보기 · 경력 이벤트 검토로 이동"
+    );
+  });
+
+  it("shows 8-second slow loading notice with retry button and re-fetches on click", async () => {
+    vi.useFakeTimers();
+    try {
+      let sessionCalls = 0;
+      const mockFetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "/auth/session") {
+          sessionCalls += 1;
+          if (sessionCalls === 1) {
+            return new Promise<Response>(() => {});
+          }
+          return jsonResp({
+            authenticated: false,
+            csrf_token: null,
+            session: null,
+          });
+        }
+        return jsonResp({});
+      }) as typeof fetch;
+
+      render(
+        <LiveFullstackShell route="import" forceHosted fetchImpl={mockFetch} />
+      );
+
+      expect(screen.getByTestId("hosted-bff-loading")).toBeInTheDocument();
+      expect(screen.queryByTestId("loading-slow-notice")).not.toBeInTheDocument();
+
+      await act(async () => {
+        vi.advanceTimersByTime(7_900);
+      });
+      expect(screen.queryByTestId("loading-slow-notice")).not.toBeInTheDocument();
+
+      await act(async () => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(screen.getByTestId("loading-slow-notice")).toHaveTextContent(
+        "평소보다 오래 걸리고 있어요"
+      );
+
+      const retryButton = screen.getByTestId("loading-slow-retry-button");
+      expect(retryButton).toHaveTextContent("다시 시도");
+
+      await act(async () => {
+        fireEvent.click(retryButton);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(sessionCalls).toBe(2);
+      expect(screen.getByTestId("hosted-auth-gate")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders Contract C3 repo metadata (IMPORTED/GITHUB_ESTIMATE/UNKNOWN/legacy placeholders) and auto-loads completed repo results on selection", async () => {
+    const threeDaysAgo = new Date(Date.now() - 3 * 86_400_000).toISOString();
+    const twoHoursAgo = new Date(Date.now() - 2 * 3_600_000).toISOString();
+
+    const c3Session: HostedAuthSessionResponse = {
+      ...SAMPLE_HOSTED_AUTH,
+      session: {
+        ...SAMPLE_HOSTED_AUTH.session!,
+        default_source_resource_id: "repo-est-2",
+        resources: [
+          {
+            source_resource_id: "repo-imported-1",
+            source_account_id: "33333333-3333-4333-8333-333333333333",
+            provider_resource_id: "810001",
+            repository_full_name: "seoyeon-dev/ledger-engine",
+            canonical_url: "https://github.com/seoyeon-dev/ledger-engine",
+            visibility: "PUBLIC",
+            status: "ACTIVE",
+            default_branch: "main",
+            description: "정산 원장 엔진",
+            primary_language: "Python",
+            estimated_commits: 18,
+            estimated_pull_requests: 5,
+            count_source: "IMPORTED",
+            last_pushed_at: threeDaysAgo,
+            latest_sync_run_id: "run-imported-1",
+            latest_sync_run_status: "SUCCESS",
+            latest_processing_status: "COMPLETE",
+            latest_import_ready: true,
+          },
+          {
+            source_resource_id: "repo-est-2",
+            source_account_id: "33333333-3333-4333-8333-333333333333",
+            provider_resource_id: "810002",
+            repository_full_name: "seoyeon-dev/ui-kit",
+            canonical_url: "https://github.com/seoyeon-dev/ui-kit",
+            visibility: "PUBLIC",
+            status: "ACTIVE",
+            default_branch: "main",
+            description: "",
+            primary_language: "",
+            estimated_commits: 42,
+            estimated_pull_requests: 9,
+            count_source: "GITHUB_ESTIMATE",
+            last_pushed_at: twoHoursAgo,
+            latest_sync_run_id: null,
+            latest_sync_run_status: null,
+            latest_processing_status: null,
+            latest_import_ready: false,
+          },
+          {
+            source_resource_id: "repo-unknown-3",
+            source_account_id: "33333333-3333-4333-8333-333333333333",
+            provider_resource_id: "810003",
+            repository_full_name: "seoyeon-dev/legacy-repo",
+            canonical_url: "https://github.com/seoyeon-dev/legacy-repo",
+            visibility: "PUBLIC",
+            status: "ACTIVE",
+            default_branch: "",
+            description: "Allowlisted public GitHub repository (seoyeon-dev/legacy-repo)",
+            primary_language: "Code",
+            estimated_commits: null,
+            estimated_pull_requests: null,
+            count_source: "UNKNOWN",
+            last_pushed_at: null,
+            latest_sync_run_id: null,
+            latest_sync_run_status: null,
+            latest_processing_status: null,
+            latest_import_ready: false,
+          },
+        ],
+      },
+    };
+
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/auth/session") {
+        return jsonResp(c3Session);
+      }
+      if (url.startsWith("/bff/v1/source-resources")) {
+        return jsonResp({
+          items: c3Session.session!.resources.map((r) => ({
+            id: r.source_resource_id,
+            name: r.repository_full_name,
+            visibility: r.visibility,
+            status: r.status,
+          })),
+        });
+      }
+      if (url.includes("source_resource_id=repo-imported-1")) {
+        return jsonResp({
+          items: [
+            {
+              target_id: "run-imported-1",
+              status_url: "/v1/sync-runs/run-imported-1",
+              import_status: {
+                status: "SUCCESS",
+                run_version: 2,
+                plan_id: "plan-imported-1",
+                import_ready: true,
+                processing_status: "COMPLETE",
+                source_drift: false,
+                retry: { allowed: false },
+              },
+            },
+          ],
+        });
+      }
+      if (url.startsWith("/bff/v1/sync-runs?")) {
+        return jsonResp({ items: [] });
+      }
+      return jsonResp({ items: [] });
+    }) as typeof fetch;
+
+    const { container } = render(
+      <LiveFullstackShell route="import" forceHosted fetchImpl={mockFetch} />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("hosted-bff-status-bar")).toBeInTheDocument();
+    });
+
+    // Verify C3 metadata rendering and zero placeholders / raw ISO
+    expect(container.textContent).toContain("불러온 커밋 18개 · PR 5개");
+    expect(container.textContent).toContain("3일 전 업데이트");
+    expect(container.textContent).toContain("최근 12개월 커밋 약 42개 · PR 약 9개");
+    expect(container.textContent).toContain("2시간 전 업데이트");
+    expect(container.textContent).not.toContain("Allowlisted public GitHub repository");
+    expect(container.textContent).not.toContain(threeDaysAgo);
+    expect(container.textContent).not.toContain(twoHoursAgo);
+    expect(screen.getByTestId("repo-imported-badge-repo-imported-1")).toHaveTextContent(
+      "불러오기 완료"
+    );
+
+    // Selecting completed repo automatically loads its existing run and switches CTA to "결과 보기"
+    fireEvent.click(
+      screen.getByRole("radio", { name: /seoyeon-dev\/ledger-engine/i })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("view-import-results-cta")).toHaveTextContent(
+        "결과 보기 · 경력 이벤트 검토로 이동"
+      );
+    });
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-status",
+      "succeeded"
+    );
+    expect(screen.queryByTestId("unconfirmed-fault-banner")).not.toBeInTheDocument();
   });
 });

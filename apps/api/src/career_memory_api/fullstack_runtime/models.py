@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+ResourceCountSource = Literal["IMPORTED", "GITHUB_ESTIMATE", "UNKNOWN"]
 
 
 class GitHubProviderMode(StrEnum):
@@ -56,7 +58,7 @@ class FullstackRuntimeConfig:
 
 @dataclass(frozen=True, slots=True)
 class BootstrapResourceSummary:
-    """Non-secret allowlisted repository summary returned by ``GET /local-dev/bootstrap``."""
+    """Non-secret allowlisted repository summary returned by ``GET /v1/session`` & ``GET /local-dev/bootstrap``."""
 
     source_resource_id: str
     source_account_id: str
@@ -65,11 +67,13 @@ class BootstrapResourceSummary:
     canonical_url: str
     visibility: str
     status: str
-    default_branch: str
-    description: str
-    primary_language: str
-    estimated_commits: int
-    estimated_pull_requests: int
+    default_branch: str = ""
+    description: str = ""
+    primary_language: str = ""
+    estimated_commits: int | None = None
+    estimated_pull_requests: int | None = None
+    count_source: ResourceCountSource = "UNKNOWN"
+    last_pushed_at: str | None = None
     latest_sync_run_id: str | None = None
     latest_sync_run_status: str | None = None
     latest_processing_status: str | None = None
@@ -89,6 +93,8 @@ class BootstrapResourceSummary:
             "primary_language": self.primary_language,
             "estimated_commits": self.estimated_commits,
             "estimated_pull_requests": self.estimated_pull_requests,
+            "count_source": self.count_source,
+            "last_pushed_at": self.last_pushed_at,
             "latest_sync_run_id": self.latest_sync_run_id,
             "latest_sync_run_status": self.latest_sync_run_status,
             "latest_processing_status": self.latest_processing_status,
@@ -167,5 +173,6 @@ __all__ = [
     "FullstackRuntimeConfig",
     "GitHubProviderMode",
     "LocalDevBootstrapPayload",
+    "ResourceCountSource",
     "SampleRepositoryDescriptor",
 ]

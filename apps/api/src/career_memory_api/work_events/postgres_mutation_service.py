@@ -51,10 +51,14 @@ from career_memory_api.schema_contracts.enums import (
 from career_memory_api.schema_contracts.metadata_guard import assert_no_forbidden_raw_keys
 from career_memory_api.work_events.history import (
     append_event_version_snapshot,
+    insert_event_version_snapshot_single_sql,
     record_work_event_review_action,
 )
 from career_memory_api.work_events.models import (
     AffectedDownstreamImpact,
+    BulkConfirmResultItem,
+    BulkConfirmWorkEventsRequest,
+    BulkConfirmWorkEventsResponse,
     ConfirmWorkEventRequest,
     DissolveWorkEventRequest,
     DissolveWorkEventResponse,
@@ -103,6 +107,8 @@ class _LockedWorkEvent:
     created_by: RecordOrigin
     occurred_start_at: datetime | None
     occurred_end_at: datetime | None
+    is_active_composite_member: bool = False
+    has_current_version_snapshot: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,7 +203,12 @@ class PostgresWorkEventMutationService:
         event_ids: Sequence[str],
         now: datetime,
     ) -> None:
-        if self._search_indexer is None:
+        if self._search_indexer is None or not event_ids:
+            return
+        if len(event_ids) > 1 and hasattr(self._search_indexer, "sync_work_events_batch_in_tx"):
+            self._search_indexer.sync_work_events_batch_in_tx(
+                cur, workspace_id=workspace_id, event_ids=list(event_ids), now=now
+            )
             return
         for eid in event_ids:
             self._search_indexer.sync_work_event_in_tx(
@@ -261,9 +272,7 @@ class PostgresWorkEventMutationService:
                         cur, workspace_id=access.workspace_id, event_id=ev_uuid
                     )
 
-                is_active_top = self._is_active_top_level(
-                    cur, workspace_id=access.workspace_id, event=ev
-                )
+                is_active_top = self._is_active_top_level_from_locked(ev)
                 self._assert_expected_version(
                     ev, expected_version=request.expected_version, is_active_top_level=is_active_top
                 )
@@ -325,12 +334,24 @@ class PostgresWorkEventMutationService:
                     (next_version, now, now, access.workspace_id, ev_uuid),
                 )
 
-                append_event_version_snapshot(
+                insert_event_version_snapshot_single_sql(
                     cur,
                     workspace_id=access.workspace_id,
                     event_id=ev_uuid,
                     version=next_version,
+                    anchor_mode=ev.anchor_mode.value,
+                    primary_anchor_source_object_id=ev.primary_anchor_source_object_id,
+                    anchor_scope=ev.anchor_scope,
+                    title=ev.title,
+                    problem=ev.problem,
+                    action=ev.action,
+                    outcome=ev.outcome,
+                    summary_metadata=ev.summary_metadata,
+                    status=WorkEventStatus.CONFIRMED.value,
+                    created_by=ev.created_by.value,
                     created_by_review_action_id=review_action.review_action_id,
+                    occurred_start_at=ev.occurred_start_at,
+                    occurred_end_at=ev.occurred_end_at,
                     created_at=now,
                 )
 
@@ -361,6 +382,325 @@ class PostgresWorkEventMutationService:
                     cur, workspace_id=access.workspace_id, events=[ev]
                 )
                 return detail
+
+    # =========================================================================
+    # 1B. BULK CONFIRM (POST /v1/work-events/actions/bulk-confirm, C2)
+    # =========================================================================
+    def bulk_confirm_work_events(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        request: BulkConfirmWorkEventsRequest,
+        idempotency_key_header: str | None = None,
+    ) -> BulkConfirmWorkEventsResponse:
+        """Confirm 1..100 WorkEvents in one transaction with per-item SAVEPOINT isolation (C2)."""
+        if not request.items or len(request.items) > 100:
+            raise WorkEventError(
+                status_code=422,
+                code="INVALID_BULK_CONFIRM_REQUEST",
+                message="items must contain between 1 and 100 entries.",
+            )
+
+        normalized_items: list[tuple[str, str | None, int]] = []
+        seen_ids: set[str] = set()
+        valid_uuids: list[str] = []
+        for item in request.items:
+            raw_id = item.event_id.strip()
+            parsed_uuid = _parse_uuid_or_none(raw_id)
+            dedupe_key = parsed_uuid if parsed_uuid is not None else raw_id.lower()
+            if dedupe_key in seen_ids:
+                raise WorkEventError(
+                    status_code=422,
+                    code="DUPLICATE_BULK_CONFIRM_EVENT_ID",
+                    message=f"Duplicate event_id in bulk-confirm request: {raw_id}.",
+                )
+            seen_ids.add(dedupe_key)
+            normalized_items.append((parsed_uuid or raw_id, parsed_uuid, item.expected_version))
+            if parsed_uuid is not None:
+                valid_uuids.append(parsed_uuid)
+
+        clean_reason = request.reason.strip() if isinstance(request.reason, str) and request.reason.strip() else None
+        batch_key_prefix = (
+            idempotency_key_header.strip()[:120]
+            if isinstance(idempotency_key_header, str) and idempotency_key_header.strip()
+            else f"bulk-confirm:{uuid.uuid4()}"
+        )
+        now = self._now_fn()
+
+        results: list[BulkConfirmResultItem] = []
+        confirmed_count = 0
+        skipped_count = 0
+        failed_count = 0
+        confirmed_events: list[_LockedWorkEvent] = []
+
+        with self._api_connection_factory() as conn:
+            with workspace_scoped_transaction(conn, access) as cur:
+                locked = (
+                    self._lock_events_ordered(
+                        cur, workspace_id=access.workspace_id, event_ids=valid_uuids
+                    )
+                    if valid_uuids
+                    else {}
+                )
+                policy_by_event = self._evaluate_live_policy_map(
+                    cur, workspace_id=access.workspace_id, events=list(locked.values())
+                )
+
+                for display_id, ev_uuid, expected_version in normalized_items:
+                    ev = locked.get(ev_uuid) if ev_uuid is not None else None
+                    if ev is None:
+                        # Conceal missing, malformed, and cross-workspace IDs identically (no leak).
+                        results.append(
+                            BulkConfirmResultItem(
+                                event_id=display_id,
+                                outcome="SKIPPED",
+                                version=None,
+                                error_code="RESOURCE_NOT_FOUND",
+                            )
+                        )
+                        skipped_count += 1
+                        continue
+
+                    policy_state = policy_by_event.get(ev.event_id, WorkEventPolicyState.ALLOWED)
+                    if policy_state is WorkEventPolicyState.DELETION_PENDING:
+                        results.append(
+                            BulkConfirmResultItem(
+                                event_id=ev.event_id,
+                                outcome="SKIPPED",
+                                version=None,
+                                error_code="DELETION_PENDING",
+                            )
+                        )
+                        skipped_count += 1
+                        continue
+                    if policy_state is WorkEventPolicyState.POLICY_BLOCKED:
+                        results.append(
+                            BulkConfirmResultItem(
+                                event_id=ev.event_id,
+                                outcome="SKIPPED",
+                                version=None,
+                                error_code="SOURCE_POLICY_BLOCKED",
+                            )
+                        )
+                        skipped_count += 1
+                        continue
+
+                    is_active_top = self._is_active_top_level_from_locked(ev)
+                    if ev.status is WorkEventStatus.CONFIRMED and is_active_top:
+                        if ev.version == expected_version:
+                            results.append(
+                                BulkConfirmResultItem(
+                                    event_id=ev.event_id,
+                                    outcome="ALREADY_CONFIRMED",
+                                    version=ev.version,
+                                    error_code=None,
+                                )
+                            )
+                            skipped_count += 1
+                        else:
+                            results.append(
+                                BulkConfirmResultItem(
+                                    event_id=ev.event_id,
+                                    outcome="CONFLICT",
+                                    version=ev.version,
+                                    error_code="EVENT_VERSION_CONFLICT",
+                                )
+                            )
+                            failed_count += 1
+                        continue
+
+                    if not is_active_top or ev.status not in (
+                        WorkEventStatus.CANDIDATE,
+                        WorkEventStatus.STALE,
+                    ):
+                        results.append(
+                            BulkConfirmResultItem(
+                                event_id=ev.event_id,
+                                outcome="SKIPPED",
+                                version=ev.version,
+                                error_code="EVENT_NOT_ACTIVE",
+                            )
+                        )
+                        skipped_count += 1
+                        continue
+
+                    if ev.version != expected_version:
+                        results.append(
+                            BulkConfirmResultItem(
+                                event_id=ev.event_id,
+                                outcome="CONFLICT",
+                                version=ev.version,
+                                error_code="EVENT_VERSION_CONFLICT",
+                            )
+                        )
+                        failed_count += 1
+                        continue
+
+                    # Per-item SAVEPOINT: failure on one item never rolls back other items.
+                    item_idem_key = f"{batch_key_prefix}:{ev.event_id}"[:256]
+                    item_fp = _compute_request_fingerprint(
+                        {
+                            "action": ReviewActionType.CONFIRM.value,
+                            "event_id": ev.event_id,
+                            "expected_version": expected_version,
+                            "reason": clean_reason,
+                            "bulk_confirm": True,
+                        }
+                    )
+                    next_version = ev.version + 1
+                    try:
+                        with conn.transaction():
+                            self._ensure_version_snapshot_exists(
+                                cur, workspace_id=access.workspace_id, event=ev, created_at=now
+                            )
+                            action_meta = {
+                                "origin": "USER",
+                                "request_fingerprint": item_fp,
+                                "expected_version": expected_version,
+                                "result_event_id": ev.event_id,
+                                "result_version": next_version,
+                                "bulk_confirm": True,
+                            }
+                            review_action = record_work_event_review_action(
+                                cur,
+                                workspace_id=access.workspace_id,
+                                target_event_id=ev.event_id,
+                                action=ReviewActionType.CONFIRM,
+                                actor_user_id=access.user.user_id,
+                                from_version=ev.version,
+                                to_version=next_version,
+                                idempotency_key=item_idem_key,
+                                reason=clean_reason,
+                                origin="USER",
+                                action_metadata=action_meta,
+                                created_at=now,
+                            )
+                            cur.execute(
+                                """
+                                UPDATE public.work_events
+                                SET status = 'CONFIRMED',
+                                    version = %s,
+                                    reviewed_at = %s,
+                                    updated_at = %s
+                                WHERE workspace_id = %s::uuid
+                                  AND id = %s::uuid
+                                """,
+                                (next_version, now, now, access.workspace_id, ev.event_id),
+                            )
+                            insert_event_version_snapshot_single_sql(
+                                cur,
+                                workspace_id=access.workspace_id,
+                                event_id=ev.event_id,
+                                version=next_version,
+                                anchor_mode=ev.anchor_mode.value,
+                                primary_anchor_source_object_id=ev.primary_anchor_source_object_id,
+                                anchor_scope=ev.anchor_scope,
+                                title=ev.title,
+                                problem=ev.problem,
+                                action=ev.action,
+                                outcome=ev.outcome,
+                                summary_metadata=ev.summary_metadata,
+                                status=WorkEventStatus.CONFIRMED.value,
+                                created_by=ev.created_by.value,
+                                created_by_review_action_id=review_action.review_action_id,
+                                occurred_start_at=ev.occurred_start_at,
+                                occurred_end_at=ev.occurred_end_at,
+                                created_at=now,
+                            )
+                            self._record_audit_event(
+                                cur,
+                                workspace_id=access.workspace_id,
+                                actor_user_id=access.user.user_id,
+                                action="WORK_EVENT_CONFIRMED",
+                                target_id=ev.event_id,
+                                metadata={
+                                    "from_version": ev.version,
+                                    "to_version": next_version,
+                                    "from_status": ev.status.value,
+                                    "to_status": WorkEventStatus.CONFIRMED.value,
+                                    "review_action_id": review_action.review_action_id,
+                                    "bulk_confirm": True,
+                                },
+                                created_at=now,
+                            )
+                            if self._before_commit_hook is not None:
+                                _invoke_before_commit_hook(
+                                    self._before_commit_hook,
+                                    action=f"BULK_CONFIRM:{ev.event_id}",
+                                    cur=cur,
+                                )
+                                self._enforce_live_policy_and_deletion_fence(
+                                    cur, workspace_id=access.workspace_id, events=[ev]
+                                )
+                    except WorkEventError as exc:
+                        if exc.code in ("DELETION_PENDING", "SOURCE_POLICY_BLOCKED", "EVENT_NOT_ACTIVE"):
+                            results.append(
+                                BulkConfirmResultItem(
+                                    event_id=ev.event_id,
+                                    outcome="SKIPPED",
+                                    version=None if exc.code in ("DELETION_PENDING", "SOURCE_POLICY_BLOCKED") else ev.version,
+                                    error_code=exc.code,
+                                )
+                            )
+                            skipped_count += 1
+                        elif exc.code == "EVENT_VERSION_CONFLICT":
+                            results.append(
+                                BulkConfirmResultItem(
+                                    event_id=ev.event_id,
+                                    outcome="CONFLICT",
+                                    version=ev.version,
+                                    error_code=exc.code,
+                                )
+                            )
+                            failed_count += 1
+                        else:
+                            results.append(
+                                BulkConfirmResultItem(
+                                    event_id=ev.event_id,
+                                    outcome="FAILED",
+                                    version=None,
+                                    error_code=exc.code,
+                                )
+                            )
+                            failed_count += 1
+                        continue
+                    except Exception:  # noqa: BLE001
+                        results.append(
+                            BulkConfirmResultItem(
+                                event_id=ev.event_id,
+                                outcome="FAILED",
+                                version=None,
+                                error_code="CONFIRM_FAILED",
+                            )
+                        )
+                        failed_count += 1
+                        continue
+
+                    confirmed_events.append(ev)
+                    confirmed_count += 1
+                    results.append(
+                        BulkConfirmResultItem(
+                            event_id=ev.event_id,
+                            outcome="CONFIRMED",
+                            version=next_version,
+                            error_code=None,
+                        )
+                    )
+
+                if confirmed_events:
+                    self._sync_search_events_if_configured(
+                        cur,
+                        workspace_id=access.workspace_id,
+                        event_ids=[e.event_id for e in confirmed_events],
+                        now=now,
+                    )
+
+        return BulkConfirmWorkEventsResponse(
+            results=results,
+            confirmed_count=confirmed_count,
+            skipped_count=skipped_count,
+            failed_count=failed_count,
+        )
 
     # =========================================================================
     # 2. EDIT (PATCH /v1/work-events/{id})
@@ -2046,25 +2386,39 @@ class PostgresWorkEventMutationService:
         cur.execute(
             """
             SELECT
-                id::text,
-                primary_anchor_source_object_id::text,
-                anchor_mode,
-                anchor_scope,
-                version,
-                title,
-                problem,
-                action,
-                outcome,
-                summary_metadata,
-                status,
-                created_by,
-                occurred_start_at,
-                occurred_end_at
-            FROM public.work_events
-            WHERE workspace_id = %s::uuid
-              AND id = ANY(%s::uuid[])
-            ORDER BY id ASC
-            FOR UPDATE
+                we.id::text,
+                we.primary_anchor_source_object_id::text,
+                we.anchor_mode,
+                we.anchor_scope,
+                we.version,
+                we.title,
+                we.problem,
+                we.action,
+                we.outcome,
+                we.summary_metadata,
+                we.status,
+                we.created_by,
+                we.occurred_start_at,
+                we.occurred_end_at,
+                EXISTS (
+                    SELECT 1
+                    FROM public.event_composite_memberships ecm
+                    WHERE ecm.workspace_id = we.workspace_id
+                      AND ecm.member_event_id = we.id
+                      AND ecm.status = 'ACTIVE'
+                ) AS is_active_composite_member,
+                EXISTS (
+                    SELECT 1
+                    FROM public.work_event_versions wev
+                    WHERE wev.workspace_id = we.workspace_id
+                      AND wev.event_id = we.id
+                      AND wev.version = we.version
+                ) AS has_current_version_snapshot
+            FROM public.work_events we
+            WHERE we.workspace_id = %s::uuid
+              AND we.id = ANY(%s::uuid[])
+            ORDER BY we.id ASC
+            FOR UPDATE OF we
             """,
             (workspace_id, ordered_ids),
         )
@@ -2086,51 +2440,68 @@ class PostgresWorkEventMutationService:
                 created_by=RecordOrigin(str(row[11])),
                 occurred_start_at=row[12],
                 occurred_end_at=row[13],
+                is_active_composite_member=bool(row[14]),
+                has_current_version_snapshot=bool(row[15]),
             )
         return locked
 
     @staticmethod
+    def _evaluate_live_policy_map(
+        cur: psycopg.Cursor,
+        *,
+        workspace_id: str,
+        events: Sequence[_LockedWorkEvent],
+    ) -> dict[str, WorkEventPolicyState]:
+        if not events:
+            return {}
+        specs: list[tuple[str, str | None, str | None]] = []
+        for ev in events:
+            meta_rid: str | None = None
+            raw_meta_rid = ev.summary_metadata.get("source_resource_id")
+            if isinstance(raw_meta_rid, str):
+                meta_rid = _parse_uuid_or_none(raw_meta_rid)
+            specs.append((ev.event_id, ev.primary_anchor_source_object_id, meta_rid))
+        return PostgresWorkEventsReadService._evaluate_live_policy_for_events_batch(
+            cur, workspace_id=workspace_id, event_specs=specs
+        )
+
+    @classmethod
     def _enforce_live_policy_and_deletion_fence(
+        cls,
         cur: psycopg.Cursor,
         *,
         workspace_id: str,
         events: Sequence[_LockedWorkEvent],
     ) -> None:
-        resource_ids: list[str] = []
-        seen: set[str] = set()
-        for ev in events:
-            linked = PostgresWorkEventsReadService._resolve_linked_source_resource_ids(
-                cur,
-                workspace_id=workspace_id,
-                event_id=ev.event_id,
-                primary_anchor_source_object_id=ev.primary_anchor_source_object_id,
-            )
-            if not linked and isinstance(ev.summary_metadata.get("source_resource_id"), str):
-                maybe_rid = _parse_uuid_or_none(str(ev.summary_metadata["source_resource_id"]))
-                if maybe_rid is not None:
-                    linked = [maybe_rid]
-            for rid in linked:
-                if rid not in seen:
-                    seen.add(rid)
-                    resource_ids.append(rid)
-
-        policy_state = PostgresWorkEventsReadService._evaluate_live_policy_state(
-            cur,
-            workspace_id=workspace_id,
-            resource_ids=resource_ids,
+        policy_map = cls._evaluate_live_policy_map(
+            cur, workspace_id=workspace_id, events=events
         )
-        if policy_state is WorkEventPolicyState.DELETION_PENDING:
-            raise WorkEventError(
-                status_code=409,
-                code="DELETION_PENDING",
-                message="Mutation blocked because an active deletion fence exists for the source resource.",
-            )
-        if policy_state is WorkEventPolicyState.POLICY_BLOCKED:
+        policy_blocked = False
+        for state in policy_map.values():
+            if state is WorkEventPolicyState.DELETION_PENDING:
+                raise WorkEventError(
+                    status_code=409,
+                    code="DELETION_PENDING",
+                    message="Mutation blocked because an active deletion fence exists for the source resource.",
+                )
+            if state is WorkEventPolicyState.POLICY_BLOCKED:
+                policy_blocked = True
+        if policy_blocked:
             raise WorkEventError(
                 status_code=403,
                 code="SOURCE_POLICY_BLOCKED",
                 message="Mutation blocked because the source resource is not PUBLIC/ACTIVE.",
             )
+
+    @staticmethod
+    def _is_active_top_level_from_locked(event: _LockedWorkEvent) -> bool:
+        if event.status not in (
+            WorkEventStatus.CANDIDATE,
+            WorkEventStatus.CONFIRMED,
+            WorkEventStatus.STALE,
+        ):
+            return False
+        return not event.is_active_composite_member
 
     @staticmethod
     def _is_active_top_level(
@@ -2139,24 +2510,8 @@ class PostgresWorkEventMutationService:
         workspace_id: str,
         event: _LockedWorkEvent,
     ) -> bool:
-        if event.status not in (
-            WorkEventStatus.CANDIDATE,
-            WorkEventStatus.CONFIRMED,
-            WorkEventStatus.STALE,
-        ):
-            return False
-        cur.execute(
-            """
-            SELECT 1
-            FROM public.event_composite_memberships
-            WHERE workspace_id = %s::uuid
-              AND member_event_id = %s::uuid
-              AND status = 'ACTIVE'
-            LIMIT 1
-            """,
-            (workspace_id, event.event_id),
-        )
-        return cur.fetchone() is None
+        del cur, workspace_id
+        return PostgresWorkEventMutationService._is_active_top_level_from_locked(event)
 
     @staticmethod
     def _assert_expected_version(
@@ -2282,12 +2637,26 @@ class PostgresWorkEventMutationService:
         event: _LockedWorkEvent,
         created_at: datetime,
     ) -> None:
-        append_event_version_snapshot(
+        if event.has_current_version_snapshot:
+            return
+        insert_event_version_snapshot_single_sql(
             cur,
             workspace_id=workspace_id,
             event_id=event.event_id,
             version=event.version,
+            anchor_mode=event.anchor_mode.value,
+            primary_anchor_source_object_id=event.primary_anchor_source_object_id,
+            anchor_scope=event.anchor_scope,
+            title=event.title,
+            problem=event.problem,
+            action=event.action,
+            outcome=event.outcome,
+            summary_metadata=event.summary_metadata,
+            status=event.status.value,
+            created_by=event.created_by.value,
             created_by_review_action_id=None,
+            occurred_start_at=event.occurred_start_at,
+            occurred_end_at=event.occurred_end_at,
             created_at=created_at,
         )
 

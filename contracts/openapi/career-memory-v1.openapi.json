@@ -6071,6 +6071,276 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "WorkEventActivitySummary": {
+        "additionalProperties": false,
+        "description": "Structured non-raw GitHub activity summary projected from work_events.summary_metadata (C1).",
+        "properties": {
+          "activity_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "PULL_REQUEST",
+                  "DIRECT_COMMIT"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Activity Kind"
+          },
+          "additions": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Additions"
+          },
+          "author_login": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Author Login"
+          },
+          "changed_files": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Changed Files"
+          },
+          "commit_count": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Commit Count"
+          },
+          "deletions": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Deletions"
+          },
+          "file_extensions": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 5,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "File Extensions"
+          },
+          "first_commit_at": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "First Commit At"
+          },
+          "html_url": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Html Url"
+          },
+          "labels": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Labels"
+          },
+          "last_commit_at": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Commit At"
+          },
+          "linked_issue_count": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Linked Issue Count"
+          },
+          "merged_at": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Merged At"
+          },
+          "opened_at": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Opened At"
+          },
+          "pr_number": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pr Number"
+          },
+          "pr_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "MERGED",
+                  "CLOSED",
+                  "OPEN"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pr State"
+          },
+          "summary_line": {
+            "anyOf": [
+              {
+                "maxLength": 240,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Summary Line"
+          },
+          "summary_version": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Summary Version"
+          },
+          "top_paths": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 5,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Top Paths"
+          }
+        },
+        "title": "WorkEventActivitySummary",
+        "type": "object"
+      },
       "WorkEventAnchorMode": {
         "enum": [
           "PR",
@@ -6115,6 +6385,17 @@
             ],
             "default": null,
             "title": "Action"
+          },
+          "activity_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkEventActivitySummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "allowed_actions": {
             "items": {
@@ -6488,6 +6769,17 @@
             ],
             "default": null,
             "title": "Action"
+          },
+          "activity_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkEventActivitySummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "allowed_actions": {
             "items": {

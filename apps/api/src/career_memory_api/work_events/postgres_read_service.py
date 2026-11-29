@@ -22,23 +22,30 @@ from career_memory_api.authz import WorkspaceAccessContext
 from career_memory_api.schema_contracts.enums import (
     CompositeMembershipStatus,
     ContributionRole,
+    EventConstraintOrigin,
+    EventConstraintStatus,
+    EventConstraintType,
+    EventMembershipOrigin,
     PrAssociationState,
     RecordOrigin,
     ResourceVisibility,
+    ReviewActionType,
+    SourceObjectType,
     WorkEventAnchorMode,
     WorkEventStatus,
 )
-from career_memory_api.work_events.history import (
-    list_event_version_history,
-    list_work_event_review_actions,
-)
 from career_memory_api.work_events.models import (
     _DEFAULT_WORK_EVENTS_CURSOR_SECRET,
+    CannotLinkSummary,
     CompositeDetail,
     CompositeMemberSnapshotItem,
     CompositeSummary,
     DirectCommitSummary,
     DownstreamImpactSummary,
+    EventSourceRelationItem,
+    EventVersionSnapshotItem,
+    PairwiseEventConstraintItem,
+    ReviewActionHistoryItem,
     WorkEventCounts,
     WorkEventCursorPayload,
     WorkEventDetailResponse,
@@ -52,12 +59,8 @@ from career_memory_api.work_events.models import (
     compute_work_events_filter_hash,
     decode_and_verify_work_event_cursor,
     encode_work_event_cursor,
+    extract_activity_summary,
     format_work_event_etag,
-)
-from career_memory_api.work_events.relations import (
-    list_active_context_relations,
-    list_active_evidence_memberships,
-    list_cannot_link_summary,
 )
 from career_memory_api.workspace_resources import WorkspaceResourceNotFoundError
 
@@ -335,7 +338,8 @@ class PostgresWorkEventsReadService:
         workspace_id: str,
         event_id: str,
     ) -> WorkEventDetailResponse:
-        """Hydrate full WorkEventDetailResponse inside an open workspace-scoped transaction."""
+        """Hydrate full WorkEventDetailResponse inside an open workspace-scoped transaction in 2 SQL round-trips."""
+        # Query 1: Main WorkEvent + primary anchor & DIRECT_COMMIT fallback + top-level/superseding + downstream counts
         cur.execute(
             """
             SELECT
@@ -365,8 +369,67 @@ class PostgresWorkEventsReadService:
                           AND ecm_top.status = 'ACTIVE'
                     )
                 ) AS is_active_top_level,
-                we.anchor_scope
+                we.anchor_scope,
+                pa_so.source_resource_id::text AS pa_resource_id,
+                pa_so.provider_object_id AS pa_provider_object_id,
+                pa_so.pr_association_state AS pa_pr_assoc_state,
+                scpa_fb.default_branch_name AS fb_default_branch,
+                scpa_fb.commit_sha AS fb_commit_sha,
+                scpa_fb.reachable_at_start AS fb_reachable_start,
+                scpa_fb.reachable_at_end AS fb_reachable_end,
+                scpa_fb.pr_association_state AS fb_pr_assoc_state,
+                (
+                    SELECT ecm_sup.composite_event_id::text
+                    FROM public.event_composite_memberships ecm_sup
+                    WHERE ecm_sup.workspace_id = we.workspace_id
+                      AND ecm_sup.member_event_id = we.id
+                      AND ecm_sup.status = 'ACTIVE'
+                    ORDER BY ecm_sup.created_at DESC, ecm_sup.id DESC
+                    LIMIT 1
+                ) AS superseded_by_composite_id,
+                (
+                    SELECT COUNT(*) FILTER (WHERE f.status <> 'REJECTED')::integer
+                    FROM public.facts f
+                    WHERE f.workspace_id = we.workspace_id
+                      AND f.event_id = we.id
+                ) AS fact_count,
+                (
+                    SELECT COUNT(*) FILTER (WHERE f.status = 'STALE')::integer
+                    FROM public.facts f
+                    WHERE f.workspace_id = we.workspace_id
+                      AND f.event_id = we.id
+                ) AS stale_fact_count,
+                (
+                    SELECT COUNT(*) FILTER (WHERE c.status NOT IN ('REJECTED', 'SUPERSEDED'))::integer
+                    FROM public.claims c
+                    WHERE c.workspace_id = we.workspace_id
+                      AND c.event_id = we.id
+                ) AS claim_count,
+                (
+                    SELECT COUNT(*) FILTER (WHERE c.status = 'STALE')::integer
+                    FROM public.claims c
+                    WHERE c.workspace_id = we.workspace_id
+                      AND c.event_id = we.id
+                ) AS stale_claim_count
             FROM public.work_events we
+            LEFT JOIN public.source_objects pa_so
+                ON pa_so.workspace_id = we.workspace_id
+               AND pa_so.id = we.primary_anchor_source_object_id
+            LEFT JOIN LATERAL (
+                SELECT
+                    s.default_branch_name,
+                    s.commit_sha,
+                    s.reachable_at_start,
+                    s.reachable_at_end,
+                    s.pr_association_state
+                FROM public.sync_commit_pr_associations s
+                WHERE we.anchor_mode = 'DIRECT_COMMIT'
+                  AND we.primary_anchor_source_object_id IS NOT NULL
+                  AND s.workspace_id = we.workspace_id
+                  AND s.commit_source_object_id = we.primary_anchor_source_object_id
+                ORDER BY s.observed_at DESC NULLS LAST
+                LIMIT 1
+            ) scpa_fb ON true
             WHERE we.workspace_id = %s::uuid
               AND we.id = %s::uuid
             """,
@@ -376,44 +439,607 @@ class PostgresWorkEventsReadService:
         if row is None:
             raise WorkspaceResourceNotFoundError()
 
-        summary = cls._hydrate_summary_item(cur, workspace_id=workspace_id, row=row)
         primary_anchor_id = str(row[2]) if row[2] is not None else None
-        anchor_scope = dict(row[17]) if row[17] is not None else None
+        anchor_mode = WorkEventAnchorMode(str(row[3]))
+        status = WorkEventStatus(str(row[4]))
+        version = int(row[5])
+        title = str(row[6])
+        problem = str(row[7]) if row[7] is not None else None
+        action_text = str(row[8]) if row[8] is not None else None
+        outcome = str(row[9]) if row[9] is not None else None
         summary_metadata = dict(row[10] or {})
+        created_by = RecordOrigin(str(row[11]))
+        occurred_start_at = row[12]
+        occurred_end_at = row[13]
+        reviewed_at = row[14]
+        updated_at = row[15]
+        is_active_top_level = bool(row[16])
+        anchor_scope = dict(row[17]) if row[17] is not None else None
+        pa_resource_id = str(row[18]) if row[18] is not None else None
+        pa_provider_object_id = str(row[19]) if row[19] is not None else None
+        pa_pr_assoc_state = str(row[20]) if row[20] is not None else None
+        fb_default_branch = str(row[21]) if row[21] is not None else None
+        fb_commit_sha = str(row[22]) if row[22] is not None else None
+        fb_reachable_start = row[23]
+        fb_reachable_end = row[24]
+        fb_pr_assoc_state = str(row[25]) if row[25] is not None else None
+        superseded_by_composite_id = str(row[26]) if row[26] is not None else None
+        fact_count = int(row[27] or 0)
+        stale_fact_count = int(row[28] or 0)
+        claim_count = int(row[29] or 0)
+        stale_claim_count = int(row[30] or 0)
 
-        evidence_memberships = list_active_evidence_memberships(
-            cur, workspace_id=workspace_id, event_id=event_id
+        # Query 2: Batch-load all relations, composite snapshots, live policy, pairwise constraints,
+        # version history, and review actions in ONE SQL round-trip.
+        cur.execute(
+            """
+            WITH active_memberships AS (
+                SELECT
+                    em.id::text AS relation_id,
+                    em.source_object_id::text AS source_object_id,
+                    so.source_resource_id::text AS source_resource_id,
+                    so.object_type,
+                    so.provider_object_id,
+                    em.relation_class,
+                    em.relation_type,
+                    em.origin,
+                    em.rationale_code,
+                    to_char(em.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at,
+                    em.id AS sort_id
+                FROM public.event_memberships em
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = em.workspace_id
+                   AND so.id = em.source_object_id
+                WHERE em.workspace_id = %s::uuid
+                  AND em.event_id = %s::uuid
+                  AND em.status = 'ACTIVE'
+            ),
+            all_comp_res AS (
+                SELECT DISTINCT so.source_resource_id::text AS source_resource_id
+                FROM public.event_composite_memberships ecm
+                INNER JOIN public.work_events m_we
+                    ON m_we.workspace_id = ecm.workspace_id
+                   AND m_we.id = ecm.member_event_id
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = m_we.workspace_id
+                   AND so.id = m_we.primary_anchor_source_object_id
+                WHERE ecm.workspace_id = %s::uuid
+                  AND ecm.composite_event_id = %s::uuid
+            ),
+            linked_res_ids AS (
+                SELECT %s::uuid AS resource_id WHERE %s::uuid IS NOT NULL
+                UNION
+                SELECT am.source_resource_id::uuid
+                FROM active_memberships am
+                WHERE am.relation_class = 'MUST_LINK'
+                  AND am.source_resource_id IS NOT NULL
+                UNION
+                SELECT acr.source_resource_id::uuid
+                FROM all_comp_res acr
+                WHERE acr.source_resource_id IS NOT NULL
+            ),
+            latest_comp_ver AS (
+                SELECT COALESCE(MAX(ecm2.composite_event_version), %s) AS max_ver
+                FROM public.event_composite_memberships ecm2
+                WHERE ecm2.workspace_id = %s::uuid
+                  AND ecm2.composite_event_id = %s::uuid
+            )
+            SELECT
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'relation_id', am.relation_id,
+                                'source_object_id', am.source_object_id,
+                                'source_resource_id', am.source_resource_id,
+                                'object_type', am.object_type,
+                                'provider_object_id', am.provider_object_id,
+                                'relation_class', am.relation_class,
+                                'relation_type', am.relation_type,
+                                'origin', am.origin,
+                                'rationale_code', am.rationale_code,
+                                'created_at', am.created_at
+                            )
+                            ORDER BY
+                                CASE WHEN am.relation_type = 'PRIMARY_ANCHOR' THEN 0 ELSE 1 END ASC,
+                                am.relation_type ASC,
+                                am.provider_object_id ASC,
+                                am.sort_id ASC
+                        )
+                        FROM active_memberships am
+                    ),
+                    '[]'::jsonb
+                ) AS memberships_json,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(acr.source_resource_id ORDER BY acr.source_resource_id ASC)
+                        FROM all_comp_res acr
+                    ),
+                    '[]'::jsonb
+                ) AS composite_res_ids_json,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'id', sr.id::text,
+                                'visibility', sr.visibility,
+                                'status', sr.status,
+                                'account_status', sa.status,
+                                'has_deletion_fence', EXISTS (
+                                    SELECT 1
+                                    FROM public.deletion_jobs dj
+                                    WHERE dj.workspace_id = sr.workspace_id
+                                      AND dj.source_resource_id = sr.id
+                                      AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+                                )
+                            )
+                        )
+                        FROM linked_res_ids lr
+                        INNER JOIN public.source_resources sr
+                            ON sr.workspace_id = %s::uuid
+                           AND sr.id = lr.resource_id
+                        INNER JOIN public.source_accounts sa
+                            ON sa.workspace_id = sr.workspace_id
+                           AND sa.id = sr.source_account_id
+                    ),
+                    '[]'::jsonb
+                ) AS policy_rows_json,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'constraint_id', ec.id::text,
+                                'peer_event_id', CASE
+                                    WHEN ec.left_event_id = %s::uuid THEN ec.right_event_id::text
+                                    ELSE ec.left_event_id::text
+                                END,
+                                'constraint_type', ec.constraint_type,
+                                'origin', ec.origin,
+                                'status', ec.status,
+                                'rationale_code', ec.rationale_code,
+                                'created_by_review_action_id', ec.created_by_review_action_id::text,
+                                'created_at', to_char(ec.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                            )
+                            ORDER BY
+                                (CASE WHEN ec.left_event_id = %s::uuid THEN ec.right_event_id::text ELSE ec.left_event_id::text END) ASC,
+                                ec.created_at ASC,
+                                ec.id ASC
+                        )
+                        FROM public.event_constraints ec
+                        WHERE ec.workspace_id = %s::uuid
+                          AND ec.status = 'ACTIVE'
+                          AND ec.constraint_type = 'CANNOT_LINK'
+                          AND (ec.left_event_id = %s::uuid OR ec.right_event_id = %s::uuid)
+                    ),
+                    '[]'::jsonb
+                ) AS constraints_json,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'member_event_id', ecm.member_event_id::text,
+                                'member_event_version', ecm.member_event_version,
+                                'ordinal', ecm.ordinal,
+                                'status', ecm.status,
+                                'snap_title', wev.title,
+                                'snap_anchor_mode', wev.anchor_mode,
+                                'status_at_version', wev.status,
+                                'occurred_start_at', to_char(wev.occurred_start_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                                'occurred_end_at', to_char(wev.occurred_end_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                                'membership_snapshot', wev.membership_snapshot,
+                                'current_status', m_we.status,
+                                'current_title', m_we.title,
+                                'current_anchor_mode', m_we.anchor_mode
+                            )
+                            ORDER BY ecm.ordinal ASC, ecm.member_event_id ASC
+                        )
+                        FROM public.event_composite_memberships ecm
+                        CROSS JOIN latest_comp_ver lcv
+                        LEFT JOIN public.work_event_versions wev
+                            ON wev.workspace_id = ecm.workspace_id
+                           AND wev.event_id = ecm.member_event_id
+                           AND wev.version = ecm.member_event_version
+                        LEFT JOIN public.work_events m_we
+                            ON m_we.workspace_id = ecm.workspace_id
+                           AND m_we.id = ecm.member_event_id
+                        WHERE %s = 'USER_COMPOSITE'
+                          AND ecm.workspace_id = %s::uuid
+                          AND ecm.composite_event_id = %s::uuid
+                          AND ecm.composite_event_version = lcv.max_ver
+                    ),
+                    '[]'::jsonb
+                ) AS composite_members_json,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(ecm_act.member_event_id::text ORDER BY ecm_act.ordinal ASC, ecm_act.member_event_id ASC)
+                        FROM public.event_composite_memberships ecm_act
+                        WHERE %s = 'USER_COMPOSITE'
+                          AND ecm_act.workspace_id = %s::uuid
+                          AND ecm_act.composite_event_id = %s::uuid
+                          AND ecm_act.status = 'ACTIVE'
+                    ),
+                    '[]'::jsonb
+                ) AS composite_active_member_ids_json,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'version_id', v.id::text,
+                                'event_id', v.event_id::text,
+                                'version', v.version,
+                                'anchor_mode', v.anchor_mode,
+                                'primary_anchor_source_object_id', v.primary_anchor_source_object_id::text,
+                                'anchor_scope', v.anchor_scope,
+                                'title', v.title,
+                                'problem', v.problem,
+                                'action', v.action,
+                                'outcome', v.outcome,
+                                'summary_metadata', v.summary_metadata,
+                                'status', v.status,
+                                'created_by', v.created_by,
+                                'created_by_review_action_id', v.created_by_review_action_id::text,
+                                'membership_snapshot', v.membership_snapshot,
+                                'occurred_start_at', to_char(v.occurred_start_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                                'occurred_end_at', to_char(v.occurred_end_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                                'created_at', to_char(v.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                            )
+                            ORDER BY v.version ASC, v.created_at ASC, v.id ASC
+                        )
+                        FROM public.work_event_versions v
+                        WHERE v.workspace_id = %s::uuid
+                          AND v.event_id = %s::uuid
+                    ),
+                    '[]'::jsonb
+                ) AS versions_json,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'review_action_id', ra.id::text,
+                                'action', ra.action,
+                                'actor_user_id', ra.actor_user_id::text,
+                                'from_version', ra.from_version,
+                                'to_version', ra.to_version,
+                                'reason', ra.reason,
+                                'idempotency_key', ra.idempotency_key,
+                                'action_metadata', ra.action_metadata,
+                                'created_at', to_char(ra.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                            )
+                            ORDER BY ra.created_at ASC, ra.id ASC
+                        )
+                        FROM public.review_actions ra
+                        WHERE ra.workspace_id = %s::uuid
+                          AND ra.target_type = 'WORK_EVENT'
+                          AND ra.target_id = %s::uuid
+                    ),
+                    '[]'::jsonb
+                ) AS review_actions_json
+            """,
+            (
+                workspace_id,
+                event_id,
+                workspace_id,
+                event_id,
+                pa_resource_id,
+                pa_resource_id,
+                version,
+                workspace_id,
+                event_id,
+                workspace_id,
+                event_id,
+                event_id,
+                workspace_id,
+                event_id,
+                event_id,
+                anchor_mode.value,
+                workspace_id,
+                event_id,
+                anchor_mode.value,
+                workspace_id,
+                event_id,
+                workspace_id,
+                event_id,
+                workspace_id,
+                event_id,
+            ),
         )
-        context_relations = list_active_context_relations(
-            cur, workspace_id=workspace_id, event_id=event_id
+        agg_row = cur.fetchone()
+        assert agg_row is not None
+        memberships_raw = list(agg_row[0] or [])
+        comp_res_ids = [str(r) for r in (agg_row[1] or []) if r is not None]
+        policy_rows_raw = list(agg_row[2] or [])
+        constraints_raw = list(agg_row[3] or [])
+        comp_members_raw = list(agg_row[4] or [])
+        comp_active_ids = [str(m) for m in (agg_row[5] or [])]
+        versions_raw = list(agg_row[6] or [])
+        review_actions_raw = list(agg_row[7] or [])
+
+        evidence_memberships: list[EventSourceRelationItem] = []
+        context_relations_unsorted: list[tuple[tuple[str, str, str], EventSourceRelationItem]] = []
+        cannot_link_so_ids_set: set[str] = set()
+        must_link_res_set: set[str] = set()
+
+        for m in memberships_raw:
+            rel_class = str(m["relation_class"])
+            if rel_class == "CANNOT_LINK":
+                cannot_link_so_ids_set.add(str(m["source_object_id"]))
+                continue
+            created_dt = _parse_iso_datetime(m.get("created_at"))
+            assert created_dt is not None
+            item = EventSourceRelationItem(
+                relation_id=str(m["relation_id"]),
+                source_object_id=str(m["source_object_id"]),
+                object_type=SourceObjectType(str(m["object_type"])),
+                provider_object_id=str(m["provider_object_id"]),
+                relation_type=str(m["relation_type"]),
+                origin=EventMembershipOrigin(str(m["origin"])),
+                rationale_code=str(m["rationale_code"]) if m.get("rationale_code") is not None else None,
+                created_at=created_dt,
+            )
+            if rel_class == "MUST_LINK":
+                evidence_memberships.append(item)
+                if m.get("source_resource_id") is not None:
+                    must_link_res_set.add(str(m["source_resource_id"]))
+            elif rel_class == "CONTEXT_ONLY":
+                context_relations_unsorted.append(
+                    ((item.relation_type, item.provider_object_id, item.relation_id), item)
+                )
+
+        context_relations_unsorted.sort(key=lambda pair: pair[0])
+        context_relations = [pair[1] for pair in context_relations_unsorted]
+        cannot_link_so_ids = sorted(cannot_link_so_ids_set)
+
+        # Linked resource IDs in exact canonical order: primary_anchor -> sorted MUST_LINK -> sorted composite
+        linked_resource_ids: list[str] = []
+        if pa_resource_id is not None:
+            linked_resource_ids.append(pa_resource_id)
+        for rid in sorted(must_link_res_set):
+            if rid not in linked_resource_ids:
+                linked_resource_ids.append(rid)
+        for rid in sorted(comp_res_ids):
+            if rid not in linked_resource_ids:
+                linked_resource_ids.append(rid)
+        primary_resource_id = linked_resource_ids[0] if linked_resource_ids else None
+
+        # Evaluate live policy state from policy_rows_raw
+        policy_by_rid: dict[str, dict[str, Any]] = {
+            str(pr["id"]): pr for pr in policy_rows_raw if pr.get("id") is not None
+        }
+        policy_state = cls._evaluate_policy_from_map(linked_resource_ids, policy_by_rid)
+
+        # DIRECT_COMMIT badge (using already-fetched fallback columns — zero extra queries!)
+        direct_commit_badge: DirectCommitSummary | None = None
+        if anchor_mode is WorkEventAnchorMode.DIRECT_COMMIT:
+            direct_commit_badge = cls._build_direct_commit_badge_from_fallback(
+                summary_metadata=summary_metadata,
+                occurred_start_at=occurred_start_at,
+                fb_provider_object_id=pa_provider_object_id,
+                fb_so_pr_assoc_state=pa_pr_assoc_state,
+                fb_default_branch=fb_default_branch,
+                fb_commit_sha=fb_commit_sha,
+                fb_reachable_start=fb_reachable_start,
+                fb_reachable_end=fb_reachable_end,
+                fb_scpa_pr_assoc_state=fb_pr_assoc_state,
+            )
+
+        # USER_COMPOSITE summary & details
+        composite_summary: CompositeSummary | None = None
+        composite_details: CompositeDetail | None = None
+        if anchor_mode is WorkEventAnchorMode.USER_COMPOSITE:
+            raw_merge_reason = summary_metadata.get("merge_reason")
+            raw_regen_status = summary_metadata.get("regeneration_status")
+            composite_summary = CompositeSummary(
+                member_count=len(comp_active_ids),
+                merge_reason=str(raw_merge_reason) if raw_merge_reason is not None else None,
+                regeneration_status=str(raw_regen_status) if raw_regen_status is not None else None,
+                member_event_ids=comp_active_ids,
+            )
+            members: list[CompositeMemberSnapshotItem] = []
+            for m in comp_members_raw:
+                snap_title = m.get("snap_title")
+                snap_available = snap_title is not None
+                snap_dict = dict(m.get("membership_snapshot") or {}) if snap_available else {}
+                must_ids = snap_dict.get("must_link_source_object_ids")
+                ev_cnt = len(must_ids) if isinstance(must_ids, list) else 0
+                snap_mode = m.get("snap_anchor_mode")
+                curr_mode = m.get("current_anchor_mode")
+                members.append(
+                    CompositeMemberSnapshotItem(
+                        member_event_id=str(m["member_event_id"]),
+                        member_event_version=int(m["member_event_version"]),
+                        ordinal=int(m["ordinal"]),
+                        membership_status=CompositeMembershipStatus(str(m["status"])),
+                        title=(
+                            str(snap_title)
+                            if snap_title is not None
+                            else (str(m["current_title"]) if m.get("current_title") is not None else None)
+                        ),
+                        anchor_mode=(
+                            WorkEventAnchorMode(str(snap_mode))
+                            if snap_mode is not None
+                            else (WorkEventAnchorMode(str(curr_mode)) if curr_mode is not None else None)
+                        ),
+                        status_at_version=(
+                            WorkEventStatus(str(m["status_at_version"]))
+                            if m.get("status_at_version") is not None
+                            else None
+                        ),
+                        current_status=(
+                            WorkEventStatus(str(m["current_status"]))
+                            if m.get("current_status") is not None
+                            else None
+                        ),
+                        occurred_start_at=_parse_iso_datetime(m.get("occurred_start_at")),
+                        occurred_end_at=_parse_iso_datetime(m.get("occurred_end_at")),
+                        evidence_count=ev_cnt,
+                        snapshot_available=snap_available,
+                    )
+                )
+            active_count = sum(
+                1 for mem in members if mem.membership_status is CompositeMembershipStatus.ACTIVE
+            )
+            composite_details = CompositeDetail(
+                member_count=active_count,
+                merge_reason=str(raw_merge_reason) if raw_merge_reason is not None else None,
+                regeneration_status=str(raw_regen_status) if raw_regen_status is not None else None,
+                superseded_by_composite_id=None,
+                members=members,
+            )
+        elif superseded_by_composite_id is not None:
+            composite_details = CompositeDetail(
+                member_count=0,
+                merge_reason=None,
+                regeneration_status=None,
+                superseded_by_composite_id=superseded_by_composite_id,
+                members=[],
+            )
+
+        # Pairwise constraints
+        pairwise_constraints: list[PairwiseEventConstraintItem] = []
+        for c in constraints_raw:
+            c_dt = _parse_iso_datetime(c.get("created_at"))
+            assert c_dt is not None
+            pairwise_constraints.append(
+                PairwiseEventConstraintItem(
+                    constraint_id=str(c["constraint_id"]),
+                    peer_event_id=str(c["peer_event_id"]),
+                    constraint_type=EventConstraintType(str(c["constraint_type"])),
+                    origin=EventConstraintOrigin(str(c["origin"])),
+                    status=EventConstraintStatus(str(c["status"])),
+                    rationale_code=str(c["rationale_code"]) if c.get("rationale_code") is not None else None,
+                    created_by_review_action_id=(
+                        str(c["created_by_review_action_id"])
+                        if c.get("created_by_review_action_id") is not None
+                        else None
+                    ),
+                    created_at=c_dt,
+                )
+            )
+        cannot_link_constraints = CannotLinkSummary(
+            source_object_ids=cannot_link_so_ids,
+            peer_event_ids=sorted({item.peer_event_id for item in pairwise_constraints}),
+            constraints=pairwise_constraints,
         )
-        cannot_link_constraints = list_cannot_link_summary(
-            cur, workspace_id=workspace_id, event_id=event_id
+
+        # Downstream impact
+        if policy_state is WorkEventPolicyState.DELETION_PENDING:
+            processing_status = "DELETION_PENDING"
+        elif policy_state is WorkEventPolicyState.POLICY_BLOCKED:
+            processing_status = "POLICY_BLOCKED"
+        elif status is WorkEventStatus.STALE or stale_fact_count > 0 or stale_claim_count > 0:
+            processing_status = "STALE_REGENERATION_REQUIRED"
+        elif fact_count > 0 or claim_count > 0:
+            processing_status = "READY"
+        else:
+            processing_status = "NOT_STARTED"
+
+        downstream_impact = DownstreamImpactSummary(
+            fact_count=fact_count,
+            claim_count=claim_count,
+            export_count=0,
+            stale_fact_count=stale_fact_count,
+            stale_claim_count=stale_claim_count,
+            processing_status=processing_status,
         )
-        composite_details = cls._load_composite_details(
-            cur,
-            workspace_id=workspace_id,
-            event_id=event_id,
-            anchor_mode=summary.anchor_mode,
-            event_version=summary.version,
-            summary_metadata=summary_metadata,
-        )
-        downstream_impact = cls._load_downstream_impact(
-            cur,
-            workspace_id=workspace_id,
-            event_id=event_id,
-            event_status=summary.status,
-            policy_state=summary.policy_state,
-        )
-        version_history = list_event_version_history(
-            cur, workspace_id=workspace_id, event_id=event_id
-        )
-        review_actions = list_work_event_review_actions(
-            cur, workspace_id=workspace_id, event_id=event_id
+
+        # Immutable version history
+        version_history: list[EventVersionSnapshotItem] = []
+        for v in versions_raw:
+            v_dt = _parse_iso_datetime(v.get("created_at"))
+            assert v_dt is not None
+            version_history.append(
+                EventVersionSnapshotItem(
+                    version_id=str(v["version_id"]),
+                    event_id=str(v["event_id"]),
+                    version=int(v["version"]),
+                    anchor_mode=WorkEventAnchorMode(str(v["anchor_mode"])),
+                    primary_anchor_source_object_id=(
+                        str(v["primary_anchor_source_object_id"])
+                        if v.get("primary_anchor_source_object_id") is not None
+                        else None
+                    ),
+                    anchor_scope=dict(v["anchor_scope"]) if v.get("anchor_scope") is not None else None,
+                    title=str(v["title"]),
+                    problem=str(v["problem"]) if v.get("problem") is not None else None,
+                    action=str(v["action"]) if v.get("action") is not None else None,
+                    outcome=str(v["outcome"]) if v.get("outcome") is not None else None,
+                    summary_metadata=dict(v.get("summary_metadata") or {}),
+                    status=WorkEventStatus(str(v["status"])),
+                    created_by=RecordOrigin(str(v["created_by"])),
+                    created_by_review_action_id=(
+                        str(v["created_by_review_action_id"])
+                        if v.get("created_by_review_action_id") is not None
+                        else None
+                    ),
+                    membership_snapshot=dict(v.get("membership_snapshot") or {}),
+                    occurred_start_at=_parse_iso_datetime(v.get("occurred_start_at")),
+                    occurred_end_at=_parse_iso_datetime(v.get("occurred_end_at")),
+                    created_at=v_dt,
+                )
+            )
+
+        # Review actions history
+        review_actions: list[ReviewActionHistoryItem] = []
+        for ra in review_actions_raw:
+            ra_dt = _parse_iso_datetime(ra.get("created_at"))
+            assert ra_dt is not None
+            action_meta = dict(ra.get("action_metadata") or {})
+            origin_val = str(action_meta.get("origin") or "USER").strip() or "USER"
+            review_actions.append(
+                ReviewActionHistoryItem(
+                    review_action_id=str(ra["review_action_id"]),
+                    action=ReviewActionType(str(ra["action"])),
+                    actor_user_id=(
+                        str(ra["actor_user_id"]) if ra.get("actor_user_id") is not None else None
+                    ),
+                    origin=origin_val,
+                    from_version=(
+                        int(ra["from_version"]) if ra.get("from_version") is not None else None
+                    ),
+                    to_version=(
+                        int(ra["to_version"]) if ra.get("to_version") is not None else None
+                    ),
+                    reason=str(ra["reason"]) if ra.get("reason") is not None else None,
+                    idempotency_key=str(ra["idempotency_key"]),
+                    action_metadata=action_meta,
+                    created_at=ra_dt,
+                )
+            )
+
+        allowed_actions = compute_allowed_actions(
+            anchor_mode=anchor_mode,
+            status=status,
+            policy_state=policy_state,
+            is_active_top_level=is_active_top_level,
+            anchor_scope=anchor_scope,
         )
 
         return WorkEventDetailResponse(
-            **summary.model_dump(),
+            event_id=event_id,
+            workspace_id=workspace_id,
+            source_resource_id=primary_resource_id,
+            anchor_mode=anchor_mode,
+            status=status,
+            version=version,
+            etag=format_work_event_etag(version),
+            is_active_top_level=is_active_top_level,
+            title=title,
+            problem=problem,
+            action=action_text,
+            outcome=outcome,
+            created_by=created_by,
+            occurred_start_at=occurred_start_at,
+            occurred_end_at=occurred_end_at,
+            reviewed_at=reviewed_at,
+            updated_at=updated_at,
+            review_flags=_extract_review_flags(summary_metadata),
+            allowed_actions=allowed_actions,
+            evidence_count=len(evidence_memberships),
+            context_count=len(context_relations),
+            direct_commit_badge=direct_commit_badge,
+            composite_summary=composite_summary,
+            activity_summary=extract_activity_summary(summary_metadata),
+            policy_state=policy_state,
             primary_anchor_source_object_id=primary_anchor_id,
             anchor_scope=anchor_scope,
             evidence_memberships=evidence_memberships,
@@ -695,6 +1321,53 @@ class PostgresWorkEventsReadService:
                 else WorkEventPolicyState.ALLOWED
             )
 
+        # 6. Batch DIRECT_COMMIT fallback lookup ONLY for rows missing metadata fields
+        dc_fallback_anchor_ids: list[str] = []
+        for row in rows:
+            if WorkEventAnchorMode(str(row[3])) is WorkEventAnchorMode.DIRECT_COMMIT and row[2] is not None:
+                sm = dict(row[10] or {})
+                if (
+                    not str(sm.get("default_branch") or "").strip()
+                    or not str(sm.get("abbreviated_sha") or "").strip()
+                    or sm.get("pr_association_state") is None
+                ):
+                    dc_fallback_anchor_ids.append(str(row[2]))
+
+        dc_fallback_by_anchor: dict[str, tuple[Any, ...]] = {}
+        if dc_fallback_anchor_ids:
+            cur.execute(
+                """
+                SELECT
+                    so.id::text,
+                    so.provider_object_id,
+                    so.pr_association_state,
+                    scpa.default_branch_name,
+                    scpa.commit_sha,
+                    scpa.reachable_at_start,
+                    scpa.reachable_at_end,
+                    scpa.pr_association_state
+                FROM public.source_objects so
+                LEFT JOIN LATERAL (
+                    SELECT
+                        s.default_branch_name,
+                        s.commit_sha,
+                        s.reachable_at_start,
+                        s.reachable_at_end,
+                        s.pr_association_state
+                    FROM public.sync_commit_pr_associations s
+                    WHERE s.workspace_id = so.workspace_id
+                      AND s.commit_source_object_id = so.id
+                    ORDER BY s.observed_at DESC NULLS LAST
+                    LIMIT 1
+                ) scpa ON true
+                WHERE so.workspace_id = %s::uuid
+                  AND so.id = ANY(%s::uuid[])
+                """,
+                (workspace_id, list(set(dc_fallback_anchor_ids))),
+            )
+            for fb_row in cur.fetchall():
+                dc_fallback_by_anchor[str(fb_row[0])] = fb_row
+
         results: list[WorkEventSummaryItem] = []
         for row in rows:
             event_id = str(row[0])
@@ -722,12 +1395,17 @@ class PostgresWorkEventsReadService:
 
             direct_commit_badge: DirectCommitSummary | None = None
             if anchor_mode is WorkEventAnchorMode.DIRECT_COMMIT:
-                direct_commit_badge = cls._build_direct_commit_badge(
-                    cur,
-                    workspace_id=workspace_id,
-                    primary_anchor_source_object_id=primary_anchor_id,
+                fb_row = dc_fallback_by_anchor.get(primary_anchor_id) if primary_anchor_id else None
+                direct_commit_badge = cls._build_direct_commit_badge_from_fallback(
                     summary_metadata=summary_metadata,
                     occurred_start_at=occurred_start_at,
+                    fb_provider_object_id=str(fb_row[1]) if fb_row and fb_row[1] is not None else None,
+                    fb_so_pr_assoc_state=str(fb_row[2]) if fb_row and fb_row[2] is not None else None,
+                    fb_default_branch=str(fb_row[3]) if fb_row and fb_row[3] is not None else None,
+                    fb_commit_sha=str(fb_row[4]) if fb_row and fb_row[4] is not None else None,
+                    fb_reachable_start=fb_row[5] if fb_row else None,
+                    fb_reachable_end=fb_row[6] if fb_row else None,
+                    fb_scpa_pr_assoc_state=str(fb_row[7]) if fb_row and fb_row[7] is not None else None,
                 )
 
             composite_summary: CompositeSummary | None = None
@@ -775,6 +1453,7 @@ class PostgresWorkEventsReadService:
                     context_count=context_count,
                     direct_commit_badge=direct_commit_badge,
                     composite_summary=composite_summary,
+                    activity_summary=extract_activity_summary(summary_metadata),
                     policy_state=policy_state,
                 )
             )
@@ -904,7 +1583,216 @@ class PostgresWorkEventsReadService:
             context_count=context_count,
             direct_commit_badge=direct_commit_badge,
             composite_summary=composite_summary,
+            activity_summary=extract_activity_summary(summary_metadata),
             policy_state=policy_state,
+        )
+
+    @staticmethod
+    def _evaluate_policy_from_map(
+        linked_resource_ids: list[str],
+        policy_by_rid: dict[str, dict[str, Any]],
+    ) -> WorkEventPolicyState:
+        if not linked_resource_ids:
+            return WorkEventPolicyState.ALLOWED
+        policy_blocked = False
+        for rid in linked_resource_ids:
+            info = policy_by_rid.get(rid)
+            if info is None:
+                return WorkEventPolicyState.DELETION_PENDING
+            if str(info.get("status")) == "DELETED" or bool(info.get("has_deletion_fence")):
+                return WorkEventPolicyState.DELETION_PENDING
+            if (
+                str(info.get("visibility")) != ResourceVisibility.PUBLIC.value
+                or str(info.get("status")) in ("PAUSED", "POLICY_REVIEW_REQUIRED")
+                or str(info.get("account_status")) != "ACTIVE"
+            ):
+                policy_blocked = True
+        return (
+            WorkEventPolicyState.POLICY_BLOCKED
+            if policy_blocked
+            else WorkEventPolicyState.ALLOWED
+        )
+
+    @classmethod
+    def _evaluate_live_policy_for_events_batch(
+        cls,
+        cur: psycopg.Cursor,
+        *,
+        workspace_id: str,
+        event_specs: list[tuple[str, str | None, str | None]],
+    ) -> dict[str, WorkEventPolicyState]:
+        """Resolve linked resources and evaluate live policy/deletion fence for N events in ONE SQL query.
+
+        Each item in ``event_specs`` is ``(event_id, primary_anchor_source_object_id, fallback_meta_resource_id)``.
+        """
+        if not event_specs:
+            return {}
+        event_ids = [spec[0] for spec in event_specs]
+        anchor_ids = [spec[1] for spec in event_specs if spec[1] is not None]
+        meta_rids = [spec[2] for spec in event_specs if spec[2] is not None]
+
+        cur.execute(
+            """
+            WITH ev_links AS (
+                SELECT we.id::text AS event_id, so.source_resource_id::text AS resource_id
+                FROM public.work_events we
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = we.workspace_id
+                   AND so.id = we.primary_anchor_source_object_id
+                WHERE we.workspace_id = %s::uuid
+                  AND we.id = ANY(%s::uuid[])
+                  AND we.primary_anchor_source_object_id IS NOT NULL
+                UNION
+                SELECT em.event_id::text AS event_id, so.source_resource_id::text AS resource_id
+                FROM public.event_memberships em
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = em.workspace_id
+                   AND so.id = em.source_object_id
+                WHERE em.workspace_id = %s::uuid
+                  AND em.event_id = ANY(%s::uuid[])
+                  AND em.status = 'ACTIVE'
+                  AND em.relation_class = 'MUST_LINK'
+                UNION
+                SELECT ecm.composite_event_id::text AS event_id, so.source_resource_id::text AS resource_id
+                FROM public.event_composite_memberships ecm
+                INNER JOIN public.work_events m_we
+                    ON m_we.workspace_id = ecm.workspace_id
+                   AND m_we.id = ecm.member_event_id
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = m_we.workspace_id
+                   AND so.id = m_we.primary_anchor_source_object_id
+                WHERE ecm.workspace_id = %s::uuid
+                  AND ecm.composite_event_id = ANY(%s::uuid[])
+            ),
+            all_rids AS (
+                SELECT DISTINCT resource_id::uuid AS rid
+                FROM ev_links
+                WHERE resource_id IS NOT NULL
+                UNION
+                SELECT unnest(%s::uuid[]) AS rid
+            )
+            SELECT
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(jsonb_build_object('event_id', l.event_id, 'resource_id', l.resource_id))
+                        FROM ev_links l
+                        WHERE l.resource_id IS NOT NULL
+                    ),
+                    '[]'::jsonb
+                ) AS links_json,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'id', sr.id::text,
+                                'visibility', sr.visibility,
+                                'status', sr.status,
+                                'account_status', sa.status,
+                                'has_deletion_fence', EXISTS (
+                                    SELECT 1
+                                    FROM public.deletion_jobs dj
+                                    WHERE dj.workspace_id = sr.workspace_id
+                                      AND dj.source_resource_id = sr.id
+                                      AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+                                )
+                            )
+                        )
+                        FROM all_rids ar
+                        INNER JOIN public.source_resources sr
+                            ON sr.workspace_id = %s::uuid
+                           AND sr.id = ar.rid
+                        INNER JOIN public.source_accounts sa
+                            ON sa.workspace_id = sr.workspace_id
+                           AND sa.id = sr.source_account_id
+                    ),
+                    '[]'::jsonb
+                ) AS policy_rows_json
+            """,
+            (
+                workspace_id,
+                event_ids,
+                workspace_id,
+                event_ids,
+                workspace_id,
+                event_ids,
+                meta_rids,
+                workspace_id,
+            ),
+        )
+        del anchor_ids
+        row = cur.fetchone()
+        assert row is not None
+        links_by_ev: dict[str, list[str]] = {}
+        for link in (row[0] or []):
+            eid = str(link["event_id"])
+            rid = str(link["resource_id"])
+            bucket = links_by_ev.setdefault(eid, [])
+            if rid not in bucket:
+                bucket.append(rid)
+
+        policy_by_rid: dict[str, dict[str, Any]] = {
+            str(pr["id"]): pr for pr in (row[1] or []) if pr.get("id") is not None
+        }
+
+        result: dict[str, WorkEventPolicyState] = {}
+        for eid, _anchor_id, meta_rid in event_specs:
+            rids = links_by_ev.get(eid, [])
+            if not rids and meta_rid is not None:
+                rids = [meta_rid]
+            result[eid] = cls._evaluate_policy_from_map(rids, policy_by_rid)
+        return result
+
+    @staticmethod
+    def _build_direct_commit_badge_from_fallback(
+        *,
+        summary_metadata: dict[str, Any],
+        occurred_start_at: datetime | None,
+        fb_provider_object_id: str | None = None,
+        fb_so_pr_assoc_state: str | None = None,
+        fb_default_branch: str | None = None,
+        fb_commit_sha: str | None = None,
+        fb_reachable_start: Any = None,
+        fb_reachable_end: Any = None,
+        fb_scpa_pr_assoc_state: str | None = None,
+    ) -> DirectCommitSummary:
+        default_branch = str(summary_metadata.get("default_branch") or "").strip()
+        abbreviated_sha = str(summary_metadata.get("abbreviated_sha") or "").strip()
+        commit_sha = str(summary_metadata.get("commit_sha") or "").strip()
+        committed_at = _parse_iso_datetime(summary_metadata.get("committed_at")) or occurred_start_at
+        reachable = summary_metadata.get("default_branch_reachable")
+        raw_assoc_state = summary_metadata.get("pr_association_state")
+        requires_conf = summary_metadata.get("requires_user_confirmation")
+
+        if not default_branch and fb_default_branch:
+            default_branch = fb_default_branch.strip()
+        if not commit_sha and (fb_commit_sha or fb_provider_object_id):
+            commit_sha = str(fb_commit_sha or fb_provider_object_id or "").strip().lower()
+        if not abbreviated_sha and commit_sha:
+            abbreviated_sha = commit_sha[:12]
+        if raw_assoc_state is None:
+            raw_assoc_state = fb_scpa_pr_assoc_state or fb_so_pr_assoc_state
+        if reachable is None and fb_reachable_start is not None and fb_reachable_end is not None:
+            reachable = bool(fb_reachable_start) and bool(fb_reachable_end)
+
+        if not abbreviated_sha:
+            abbreviated_sha = commit_sha[:12] if commit_sha else "0000000"
+        if len(abbreviated_sha) < 7:
+            abbreviated_sha = abbreviated_sha.ljust(7, "0")
+        if not default_branch:
+            default_branch = "unknown"
+
+        assoc_state = (
+            PrAssociationState(str(raw_assoc_state))
+            if raw_assoc_state in PrAssociationState._value2member_map_
+            else PrAssociationState.NO_MATCH_OBSERVED
+        )
+        return DirectCommitSummary(
+            default_branch=default_branch,
+            abbreviated_sha=abbreviated_sha,
+            committed_at=committed_at,
+            default_branch_reachable=True if reachable is None else bool(reachable),
+            pr_association_state=assoc_state,
+            requires_user_confirmation=True if requires_conf is None else bool(requires_conf),
         )
 
     @staticmethod

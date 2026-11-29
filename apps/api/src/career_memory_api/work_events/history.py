@@ -103,83 +103,274 @@ def build_membership_snapshot(
     ws_uuid = _normalize_uuid(workspace_id, "workspace_id")
     ev_uuid = _normalize_uuid(event_id, "event_id")
 
-    must_link_ids: list[str] = []
-    context_only_ids: list[str] = []
-    cannot_link_ids: list[str] = []
-    composite_members: list[dict[str, Any]] = []
-
     with _cursor_context(conn) as cur:
         cur.execute(
             """
-            SELECT DISTINCT relation_class, source_object_id::text
-            FROM public.event_memberships
-            WHERE workspace_id = %s::uuid
-              AND event_id = %s::uuid
-              AND status = 'ACTIVE'
-            ORDER BY relation_class ASC, source_object_id::text ASC
+            SELECT
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(sub.source_object_id ORDER BY sub.source_object_id ASC)
+                        FROM (
+                            SELECT DISTINCT em.source_object_id::text AS source_object_id
+                            FROM public.event_memberships em
+                            WHERE em.workspace_id = %s::uuid
+                              AND em.event_id = %s::uuid
+                              AND em.status = 'ACTIVE'
+                              AND em.relation_class = 'MUST_LINK'
+                        ) sub
+                    ),
+                    '[]'::jsonb
+                ) AS must_link_ids,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(sub.source_object_id ORDER BY sub.source_object_id ASC)
+                        FROM (
+                            SELECT DISTINCT em.source_object_id::text AS source_object_id
+                            FROM public.event_memberships em
+                            WHERE em.workspace_id = %s::uuid
+                              AND em.event_id = %s::uuid
+                              AND em.status = 'ACTIVE'
+                              AND em.relation_class = 'CONTEXT_ONLY'
+                        ) sub
+                    ),
+                    '[]'::jsonb
+                ) AS context_only_ids,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(sub.source_object_id ORDER BY sub.source_object_id ASC)
+                        FROM (
+                            SELECT DISTINCT em.source_object_id::text AS source_object_id
+                            FROM public.event_memberships em
+                            WHERE em.workspace_id = %s::uuid
+                              AND em.event_id = %s::uuid
+                              AND em.status = 'ACTIVE'
+                              AND em.relation_class = 'CANNOT_LINK'
+                        ) sub
+                    ),
+                    '[]'::jsonb
+                ) AS cannot_link_ids,
+                COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'member_event_id', ecm.member_event_id::text,
+                                'member_event_version', ecm.member_event_version,
+                                'ordinal', ecm.ordinal,
+                                'status', ecm.status
+                            )
+                            ORDER BY ecm.ordinal ASC, ecm.member_event_id ASC
+                        )
+                        FROM public.event_composite_memberships ecm
+                        WHERE ecm.workspace_id = %s::uuid
+                          AND ecm.composite_event_id = %s::uuid
+                          AND (
+                              (%s::integer IS NOT NULL AND ecm.composite_event_version = %s::integer)
+                              OR (%s::integer IS NULL AND ecm.status = 'ACTIVE')
+                          )
+                    ),
+                    '[]'::jsonb
+                ) AS composite_members
             """,
-            (ws_uuid, ev_uuid),
+            (
+                ws_uuid,
+                ev_uuid,
+                ws_uuid,
+                ev_uuid,
+                ws_uuid,
+                ev_uuid,
+                ws_uuid,
+                ev_uuid,
+                composite_version,
+                composite_version,
+                composite_version,
+            ),
         )
-        for rel_class, source_object_id in cur.fetchall():
-            cls_str = str(rel_class)
-            obj_str = str(source_object_id)
-            if cls_str == EventMembershipRelationClass.MUST_LINK.value:
-                must_link_ids.append(obj_str)
-            elif cls_str == EventMembershipRelationClass.CONTEXT_ONLY.value:
-                context_only_ids.append(obj_str)
-            elif cls_str == EventMembershipRelationClass.CANNOT_LINK.value:
-                cannot_link_ids.append(obj_str)
-
-        if composite_version is not None:
-            cur.execute(
-                """
-                SELECT
-                    member_event_id::text,
-                    member_event_version,
-                    ordinal,
-                    status
-                FROM public.event_composite_memberships
-                WHERE workspace_id = %s::uuid
-                  AND composite_event_id = %s::uuid
-                  AND composite_event_version = %s
-                ORDER BY ordinal ASC, member_event_id ASC
-                """,
-                (ws_uuid, ev_uuid, composite_version),
-            )
-        else:
-            cur.execute(
-                """
-                SELECT
-                    member_event_id::text,
-                    member_event_version,
-                    ordinal,
-                    status
-                FROM public.event_composite_memberships
-                WHERE workspace_id = %s::uuid
-                  AND composite_event_id = %s::uuid
-                  AND status = 'ACTIVE'
-                ORDER BY ordinal ASC, member_event_id ASC
-                """,
-                (ws_uuid, ev_uuid),
-            )
-        for member_id, member_ver, ordinal, status in cur.fetchall():
-            composite_members.append(
-                {
-                    "member_event_id": str(member_id),
-                    "member_event_version": int(member_ver),
-                    "ordinal": int(ordinal),
-                    "status": str(status),
-                }
-            )
+        row = cur.fetchone()
+        assert row is not None
 
     snapshot: dict[str, Any] = {
-        "must_link_source_object_ids": must_link_ids,
-        "context_only_source_object_ids": context_only_ids,
-        "cannot_link_source_object_ids": cannot_link_ids,
-        "composite_members": composite_members,
+        "must_link_source_object_ids": list(row[0] or []),
+        "context_only_source_object_ids": list(row[1] or []),
+        "cannot_link_source_object_ids": list(row[2] or []),
+        "composite_members": list(row[3] or []),
     }
     assert_no_forbidden_raw_keys(snapshot, field_name="work_event_versions.membership_snapshot")
     return snapshot
+
+
+def insert_event_version_snapshot_single_sql(
+    cur: psycopg.Cursor,
+    *,
+    workspace_id: str,
+    event_id: str,
+    version: int,
+    anchor_mode: str,
+    primary_anchor_source_object_id: str | None,
+    anchor_scope: dict[str, Any] | None,
+    title: str,
+    problem: str | None,
+    action: str | None,
+    outcome: str | None,
+    summary_metadata: dict[str, Any],
+    status: str,
+    created_by: str,
+    created_by_review_action_id: str | None,
+    occurred_start_at: datetime | None,
+    occurred_end_at: datetime | None,
+    created_at: datetime | None = None,
+) -> None:
+    """Append an immutable version snapshot in a SINGLE SQL round-trip from already-locked event fields."""
+    ws_uuid = _normalize_uuid(workspace_id, "workspace_id")
+    ev_uuid = _normalize_uuid(event_id, "event_id")
+    ra_uuid = (
+        _normalize_uuid(created_by_review_action_id, "created_by_review_action_id")
+        if created_by_review_action_id is not None
+        else None
+    )
+    if version < 1:
+        raise EventHistoryError(
+            f"Event version must be >= 1, got {version}.",
+            code="INVALID_EVENT_VERSION",
+        )
+    if anchor_scope is not None:
+        assert_no_forbidden_raw_keys(anchor_scope, field_name="work_event_versions.anchor_scope")
+    assert_no_forbidden_raw_keys(
+        summary_metadata, field_name="work_event_versions.summary_metadata"
+    )
+    ts = created_at or datetime.now(UTC)
+    comp_ver = version if anchor_mode == WorkEventAnchorMode.USER_COMPOSITE.value else None
+
+    cur.execute(
+        """
+        WITH snap AS (
+            SELECT jsonb_build_object(
+                'must_link_source_object_ids', COALESCE(
+                    (
+                        SELECT jsonb_agg(sub.source_object_id ORDER BY sub.source_object_id ASC)
+                        FROM (
+                            SELECT DISTINCT em.source_object_id::text AS source_object_id
+                            FROM public.event_memberships em
+                            WHERE em.workspace_id = %s::uuid
+                              AND em.event_id = %s::uuid
+                              AND em.status = 'ACTIVE'
+                              AND em.relation_class = 'MUST_LINK'
+                        ) sub
+                    ),
+                    '[]'::jsonb
+                ),
+                'context_only_source_object_ids', COALESCE(
+                    (
+                        SELECT jsonb_agg(sub.source_object_id ORDER BY sub.source_object_id ASC)
+                        FROM (
+                            SELECT DISTINCT em.source_object_id::text AS source_object_id
+                            FROM public.event_memberships em
+                            WHERE em.workspace_id = %s::uuid
+                              AND em.event_id = %s::uuid
+                              AND em.status = 'ACTIVE'
+                              AND em.relation_class = 'CONTEXT_ONLY'
+                        ) sub
+                    ),
+                    '[]'::jsonb
+                ),
+                'cannot_link_source_object_ids', COALESCE(
+                    (
+                        SELECT jsonb_agg(sub.source_object_id ORDER BY sub.source_object_id ASC)
+                        FROM (
+                            SELECT DISTINCT em.source_object_id::text AS source_object_id
+                            FROM public.event_memberships em
+                            WHERE em.workspace_id = %s::uuid
+                              AND em.event_id = %s::uuid
+                              AND em.status = 'ACTIVE'
+                              AND em.relation_class = 'CANNOT_LINK'
+                        ) sub
+                    ),
+                    '[]'::jsonb
+                ),
+                'composite_members', COALESCE(
+                    (
+                        SELECT jsonb_agg(
+                            jsonb_build_object(
+                                'member_event_id', ecm.member_event_id::text,
+                                'member_event_version', ecm.member_event_version,
+                                'ordinal', ecm.ordinal,
+                                'status', ecm.status
+                            )
+                            ORDER BY ecm.ordinal ASC, ecm.member_event_id ASC
+                        )
+                        FROM public.event_composite_memberships ecm
+                        WHERE ecm.workspace_id = %s::uuid
+                          AND ecm.composite_event_id = %s::uuid
+                          AND (
+                              (%s::integer IS NOT NULL AND ecm.composite_event_version = %s::integer)
+                              OR (%s::integer IS NULL AND ecm.status = 'ACTIVE')
+                          )
+                    ),
+                    '[]'::jsonb
+                )
+            ) AS membership_snapshot
+        )
+        INSERT INTO public.work_event_versions (
+            id,
+            workspace_id,
+            event_id,
+            version,
+            anchor_mode,
+            primary_anchor_source_object_id,
+            anchor_scope,
+            title,
+            problem,
+            action,
+            outcome,
+            summary_metadata,
+            status,
+            created_by,
+            created_by_review_action_id,
+            membership_snapshot,
+            occurred_start_at,
+            occurred_end_at,
+            created_at
+        )
+        SELECT
+            %s::uuid, %s::uuid, %s::uuid, %s,
+            %s, %s::uuid, %s::jsonb,
+            %s, %s, %s, %s, %s::jsonb,
+            %s, %s, %s::uuid, snap.membership_snapshot,
+            %s, %s, %s
+        FROM snap
+        ON CONFLICT (workspace_id, event_id, version) DO NOTHING
+        """,
+        (
+            ws_uuid,
+            ev_uuid,
+            ws_uuid,
+            ev_uuid,
+            ws_uuid,
+            ev_uuid,
+            ws_uuid,
+            ev_uuid,
+            comp_ver,
+            comp_ver,
+            comp_ver,
+            str(uuid.uuid4()),
+            ws_uuid,
+            ev_uuid,
+            version,
+            anchor_mode,
+            primary_anchor_source_object_id,
+            json.dumps(anchor_scope, sort_keys=True) if anchor_scope is not None else None,
+            title,
+            problem,
+            action,
+            outcome,
+            json.dumps(summary_metadata, sort_keys=True),
+            status,
+            created_by,
+            ra_uuid,
+            occurred_start_at,
+            occurred_end_at,
+            ts,
+        ),
+    )
 
 
 def append_event_version_snapshot(
@@ -727,6 +918,7 @@ def list_work_event_review_actions(
 __all__ = [
     "append_event_version_snapshot",
     "build_membership_snapshot",
+    "insert_event_version_snapshot_single_sql",
     "list_event_version_history",
     "list_work_event_review_actions",
     "mark_work_event_stale_from_source",

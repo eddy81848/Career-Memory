@@ -701,11 +701,30 @@ def test_contract_error_envelopes_422_concealment_recovery_ordering_and_states(
     assert st_succ["import_ready"] is True
     assert st_succ["processing_status"] == "BLOCKED_POLICY"
     assert "failure_reason" not in st_succ
-    assert client_a.post(
+    r_reimport_after_success = client_a.post(
+        "/v1/sync-runs",
+        headers={"Idempotency-Key": str(uuid.uuid4()), "X-Request-ID": "reimport-409-req"},
+        json={"source_resource_id": repo_a1, "mode": "INITIAL_BACKFILL"},
+    )
+    assert r_reimport_after_success.status_code == 409
+    assert r_reimport_after_success.headers["Cache-Control"] == "private, no-store"
+    assert r_reimport_after_success.headers["X-Request-ID"] == "reimport-409-req"
+    reimport_err = r_reimport_after_success.json()["error"]
+    assert reimport_err["code"] == "SYNC_ALREADY_RUNNING"
+    assert reimport_err["retryable"] is False
+    assert reimport_err["details"] == {"existing_run_id": run_a}
+
+    # Unreadable SUCCESS run still conceals details.existing_run_id
+    unreadable_runs.add(run_a)
+    r_reimport_hidden = client_a.post(
         "/v1/sync-runs",
         headers={"Idempotency-Key": str(uuid.uuid4())},
         json={"source_resource_id": repo_a1, "mode": "INITIAL_BACKFILL"},
-    ).status_code == 409
+    )
+    assert r_reimport_hidden.status_code == 409
+    assert r_reimport_hidden.json()["error"]["code"] == "SYNC_ALREADY_RUNNING"
+    assert "details" not in r_reimport_hidden.json()["error"]
+    unreadable_runs.clear()
 
     # Auth error envelopes (401 SESSION_TERMINATED, 403 WORKSPACE_SCOPE_VIOLATION, 503 AUTH_VERIFICATION_UNAVAILABLE)
     counts_before_auth = _table_counts(clean_db)

@@ -1705,15 +1705,15 @@ class FullstackPostgresRuntime:
                     canonical_url=res.canonical_url,
                     visibility=res.visibility,
                     status=res.status,
-                    default_branch=sample_desc.default_branch if sample_desc else "main",
-                    description=(
-                        sample_desc.description
-                        if sample_desc
-                        else f"Allowlisted public GitHub repository ({res.name})"
+                    default_branch=sample_desc.default_branch if sample_desc else "",
+                    description=sample_desc.description if sample_desc else "",
+                    primary_language=sample_desc.primary_language if sample_desc else "",
+                    estimated_commits=sample_desc.estimated_commits if sample_desc else None,
+                    estimated_pull_requests=(
+                        sample_desc.estimated_pull_requests if sample_desc else None
                     ),
-                    primary_language=sample_desc.primary_language if sample_desc else "Code",
-                    estimated_commits=sample_desc.estimated_commits if sample_desc else 0,
-                    estimated_pull_requests=sample_desc.estimated_pull_requests if sample_desc else 0,
+                    count_source="GITHUB_ESTIMATE" if sample_desc else "UNKNOWN",
+                    last_pushed_at=None,
                     latest_sync_run_id=latest_id,
                     latest_sync_run_status=latest_status,
                     latest_processing_status=latest_proc,

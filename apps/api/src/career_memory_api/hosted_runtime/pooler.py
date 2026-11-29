@@ -16,6 +16,8 @@ Key invariants:
 from __future__ import annotations
 
 import threading
+import time
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any
@@ -139,25 +141,58 @@ def verify_connection_role_security(
 class HostedTransactionPool:
     """Transaction-pooler-safe ``psycopg_pool.ConnectionPool`` wrapper for Cloud Run API/Worker."""
 
+    DEFAULT_IDLE_CHECK_THRESHOLD_SECONDS: float = 15.0
+
     def __init__(
         self,
         config: HostedDbPoolConfig,
         *,
         verify_role_on_first_checkout: bool = True,
+        idle_check_threshold_seconds: float = DEFAULT_IDLE_CHECK_THRESHOLD_SECONDS,
+        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._config = config
         self._verify_role_on_first_checkout = verify_role_on_first_checkout
+        self._idle_check_threshold_seconds = max(0.0, float(idle_check_threshold_seconds))
+        self._monotonic = monotonic_clock
         self._role_verified = False
         self._role_audit: dict[str, Any] | None = None
         self._lock = threading.Lock()
         self._opened = False
+        self._last_used_by_conn: weakref.WeakKeyDictionary[psycopg.Connection, float] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._liveness_checks_run: int = 0
+        self._liveness_checks_skipped: int = 0
+
+        def _check_if_idle(conn: psycopg.Connection) -> None:
+            if conn.closed or conn.broken:
+                with self._lock:
+                    self._liveness_checks_run += 1
+                ConnectionPool.check_connection(conn)
+                return
+            now = self._monotonic()
+            with self._lock:
+                last_used = self._last_used_by_conn.get(conn)
+            if (
+                last_used is None
+                or (now - last_used) >= self._idle_check_threshold_seconds
+            ):
+                with self._lock:
+                    self._liveness_checks_run += 1
+                ConnectionPool.check_connection(conn)
+                with self._lock:
+                    self._last_used_by_conn[conn] = self._monotonic()
+            else:
+                with self._lock:
+                    self._liveness_checks_skipped += 1
 
         self._pool = ConnectionPool(
             conninfo=config.database_url,
             min_size=config.min_size,
             max_size=config.max_size,
             open=False,
-            check=ConnectionPool.check_connection,
+            check=_check_if_idle,
             max_idle=45.0,
             reconnect_timeout=5.0,
             timeout=10.0,
@@ -231,6 +266,9 @@ class HostedTransactionPool:
             finally:
                 if not conn.closed and conn.info.transaction_status != TransactionStatus.IDLE:
                     conn.rollback()
+                if not conn.closed and not conn.broken:
+                    with self._lock:
+                        self._last_used_by_conn[conn] = self._monotonic()
 
     @contextmanager
     def scoped_transaction(

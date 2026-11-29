@@ -42,8 +42,8 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
   {
     provider: "gemini",
     label: "Google Gemini (AI Studio)",
-    default_model: "gemini-2.5-flash-lite",
-    models: ["gemini-2.5-flash-lite", "gemini-2.5-flash"],
+    default_model: "gemini-3.5-flash-lite",
+    models: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"],
     free_tier_hint: "분당 25만 토큰 · 한국어·JSON 안정성 최상",
   },
   {
@@ -60,15 +60,15 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
   {
     provider: "cerebras",
     label: "Cerebras",
-    default_model: "qwen-3-32b",
-    models: ["qwen-3-32b", "llama-3.3-70b"],
+    default_model: "gpt-oss-120b",
+    models: ["gpt-oss-120b", "qwen-3.8-27b"],
     free_tier_hint: "일 100만 토큰 · 초고속 추론",
   },
   {
     provider: "openai",
     label: "OpenAI",
-    default_model: "gpt-4o-mini",
-    models: ["gpt-4o-mini", "gpt-4.1-mini"],
+    default_model: "gpt-4.1-mini",
+    models: ["gpt-4.1-mini", "gpt-4o-mini"],
     free_tier_hint: "OpenAI Platform API 키 사용",
   },
 ] as const;

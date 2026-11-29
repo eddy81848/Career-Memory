@@ -119,16 +119,16 @@ describe("AiConnectionModal — BYOK LLM API Key Connection UX & Security Invari
 
     // Switching provider updates model selector to that provider's default model
     const modelSelect = screen.getByTestId("ai-model-select") as HTMLSelectElement;
-    expect(modelSelect.value).toBe("gemini-2.5-flash");
+    expect(modelSelect.value).toBe("gemini-3.5-flash-lite");
 
     await user.click(screen.getByTestId("ai-provider-radio-groq"));
     expect(modelSelect.value).toBe("llama-3.3-70b-versatile");
 
     await user.click(screen.getByTestId("ai-provider-radio-cerebras"));
-    expect(modelSelect.value).toBe("llama-3.3-70b");
+    expect(modelSelect.value).toBe("gpt-oss-120b");
 
     await user.click(screen.getByTestId("ai-provider-radio-openai"));
-    expect(modelSelect.value).toBe("gpt-4o-mini");
+    expect(modelSelect.value).toBe("gpt-4.1-mini");
 
     // API key input is masked password with autoComplete=off & toggleable visibility
     const keyInput = screen.getByTestId("ai-api-key-input");
@@ -187,7 +187,7 @@ describe("AiConnectionModal — BYOK LLM API Key Connection UX & Security Invari
         ok: true,
         configured: true,
         provider: "gemini",
-        model: "gemini-2.5-flash",
+        model: "gemini-3.5-flash-lite",
         key_hint: "AIza...9xQp",
         consent_acknowledged: true,
         updated_at: "2026-11-29T05:00:00Z",
@@ -237,7 +237,7 @@ describe("AiConnectionModal — BYOK LLM API Key Connection UX & Security Invari
       );
       expect(seenRequests[0].body).toEqual({
         provider: "gemini",
-        model: "gemini-2.5-flash",
+        model: "gemini-3.5-flash-lite",
         api_key: "AIzaSySecretTestKey1234569xQp",
         consent_acknowledged: true,
         verify_before_save: true,
@@ -249,7 +249,7 @@ describe("AiConnectionModal — BYOK LLM API Key Connection UX & Security Invari
         "AIza...9xQp"
       );
       expect(screen.getByTestId("harness-configured-state")).toHaveTextContent(
-        "gemini:gemini-2.5-flash"
+        "gemini:gemini-3.5-flash-lite"
       );
 
       // Raw API key is cleared from component state immediately after save
@@ -296,6 +296,41 @@ describe("AiConnectionModal — BYOK LLM API Key Connection UX & Security Invari
     expect(screen.getByTestId("harness-configured-state")).toHaveTextContent(
       "DISCONNECTED"
     );
+  });
+
+  it("renders clickable discovered model chips on AI_MODEL_NOT_FOUND and selects clicked model in dropdown", async () => {
+    const user = userEvent.setup();
+    const mockFetch = (async () =>
+      jsonResp(
+        {
+          ok: false,
+          error_code: "AI_MODEL_NOT_FOUND",
+          message:
+            "요청한 모델(gemini-3.5-flash-lite)을 찾을 수 없습니다. 아래 사용 가능한 모델 중 하나를 선택해 주세요.",
+          available_models: ["gemini-3.9-flash", "gemini-2.5-pro"],
+        },
+        400
+      )) as typeof fetch;
+
+    render(<StatefulModalHarness fetchImpl={mockFetch} />);
+
+    await user.type(
+      screen.getByTestId("ai-api-key-input"),
+      "AIzaSyDiscoveryTest123456"
+    );
+    await user.click(screen.getByTestId("ai-consent-transmission"));
+    await user.click(screen.getByTestId("ai-consent-storage"));
+    await user.click(screen.getByTestId("ai-save-config-button"));
+
+    await screen.findByTestId("ai-discovered-models");
+    const chip = screen.getByTestId("ai-discovered-model-gemini-3.9-flash");
+    expect(chip).toHaveTextContent("gemini-3.9-flash");
+
+    await user.click(chip);
+
+    const modelSelect = screen.getByTestId("ai-model-select") as HTMLSelectElement;
+    expect(modelSelect.value).toBe("gemini-3.9-flash");
+    expect(screen.queryByTestId("ai-config-error")).not.toBeInTheDocument();
   });
 
   it("displays connected key_hint and handles DELETE /auth/ai-config with CSRF header on disconnect", async () => {

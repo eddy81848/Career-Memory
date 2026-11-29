@@ -239,8 +239,8 @@ describe("Round 4 Track A — BFF Encrypted HttpOnly AI Config & Proxy Header In
       expect(AI_PROVIDER_PRESETS[0]).toEqual({
         provider: "gemini",
         label: "Google Gemini (AI Studio)",
-        default_model: "gemini-2.5-flash-lite",
-        models: ["gemini-2.5-flash-lite", "gemini-2.5-flash"],
+        default_model: "gemini-3.5-flash-lite",
+        models: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"],
         free_tier_hint: "분당 25만 토큰 · 한국어·JSON 안정성 최상",
       });
       expect(AI_PROVIDER_PRESETS[1].models).toEqual([
@@ -249,12 +249,12 @@ describe("Round 4 Track A — BFF Encrypted HttpOnly AI Config & Proxy Header In
         "llama-3.1-8b-instant",
       ]);
       expect(AI_PROVIDER_PRESETS[2].models).toEqual([
-        "qwen-3-32b",
-        "llama-3.3-70b",
+        "gpt-oss-120b",
+        "qwen-3.8-27b",
       ]);
       expect(AI_PROVIDER_PRESETS[3].models).toEqual([
-        "gpt-4o-mini",
         "gpt-4.1-mini",
+        "gpt-4o-mini",
       ]);
     });
   });
@@ -701,6 +701,51 @@ describe("Round 4 Track A — BFF Encrypted HttpOnly AI Config & Proxy Header In
         error_code: "AI_AUTH_FAILED",
         message: "OpenAI API 키 인증에 실패했습니다.",
         latency_ms: 215,
+      });
+
+      // 1b. Upstream returns AI_MODEL_NOT_FOUND with available_models -> forwarded cleanly
+      const modelNotFoundRes = await handleSaveAiConfig(
+        new Request("https://app.career-memory.example/auth/ai-config", {
+          method: "POST",
+          headers: {
+            Origin: TEST_CONFIG.publicWebOrigin,
+            Cookie: cookiePair,
+            "X-CSRF-Token": csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            provider: "gemini",
+            model: "gemini-deprecated",
+            api_key: "AIzaSyValidKeyForDiscovery1234",
+            consent_acknowledged: true,
+          }),
+        }),
+        buildDeps({
+          fetchImpl: (async () =>
+            jsonResponse(
+              {
+                ok: false,
+                error_code: "AI_MODEL_NOT_FOUND",
+                message: "요청한 모델을 찾을 수 없습니다.",
+                latency_ms: 190,
+                available_models: [
+                  "gemini-3.5-flash-lite",
+                  "gemini-3.8-flash",
+                  "bad model!",
+                ],
+              },
+              200
+            )) as typeof fetch,
+        })
+      );
+      expect(modelNotFoundRes.status).toBe(400);
+      expect(getSetCookies(modelNotFoundRes)).toHaveLength(0);
+      expect(await modelNotFoundRes.json()).toEqual({
+        ok: false,
+        error_code: "AI_MODEL_NOT_FOUND",
+        message: "요청한 모델을 찾을 수 없습니다.",
+        latency_ms: 190,
+        available_models: ["gemini-3.5-flash-lite", "gemini-3.8-flash"],
       });
 
       // 2. Network error during upstream verification -> 502 and NO cookie

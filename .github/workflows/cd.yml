@@ -703,14 +703,14 @@ jobs:
               --allow-unauthenticated \
               "${EXTRA_TRAFFIC_ARGS[@]}" \
               --tag candidate \
-              --set-env-vars "^|^CAREER_MEMORY_SERVICE_ROLE=api|SUPABASE_JWT_ISSUER=${SUPABASE_JWT_ISSUER}|SUPABASE_JWKS_URL=${SUPABASE_JWKS_URL}|SUPABASE_AUTH_URL=${SUPABASE_AUTH_URL}|SUPABASE_ANON_KEY=${STAGING_SUPABASE_ANON_KEY}|CAREER_MEMORY_ALLOWED_WEB_ORIGINS=${ALLOWED_WEB_ORIGINS}|CAREER_MEMORY_WORKER_WAKE_URL=${WORKER_URL}|CAREER_MEMORY_WORKER_WAKE_AUDIENCE=${WORKER_URL}|CAREER_MEMORY_REQUIRE_ORIGIN_AUTH=true|CAREER_MEMORY_ALLOW_RUN_APP_ORIGIN_PROOF=true" \
+              --set-env-vars "^|^CAREER_MEMORY_SERVICE_ROLE=api|SUPABASE_JWT_ISSUER=${SUPABASE_JWT_ISSUER}|SUPABASE_JWKS_URL=${SUPABASE_JWKS_URL}|SUPABASE_AUTH_URL=${SUPABASE_AUTH_URL}|SUPABASE_ANON_KEY=${STAGING_SUPABASE_ANON_KEY}|CAREER_MEMORY_ALLOWED_WEB_ORIGINS=${ALLOWED_WEB_ORIGINS}|CAREER_MEMORY_WORKER_WAKE_URL=${WORKER_URL}|CAREER_MEMORY_WORKER_WAKE_AUDIENCE=${WORKER_URL}|CAREER_MEMORY_REQUIRE_ORIGIN_AUTH=true|CAREER_MEMORY_ALLOW_RUN_APP_ORIGIN_PROOF=true|CAREER_MEMORY_API_SLICE_TIMEOUT_SECONDS=110.0" \
               --set-secrets "API_DATABASE_URL=cm-api-database-url:latest,CAREER_MEMORY_ORIGIN_HMAC_SECRETS=cm-origin-hmac-secret:latest" \
               --min-instances 0 \
               --max-instances 2 \
               --cpu 1 \
               --memory 512Mi \
               --concurrency 16 \
-              --timeout 30
+              --timeout 120
 
       - name: Manual rollback cm-api traffic & cm-worker digest (when action == rollback)
         if: needs.test.outputs.action == 'rollback'
@@ -826,7 +826,7 @@ jobs:
               --cpu 1 \
               --memory 512Mi \
               --concurrency 16 \
-              --timeout 30
+              --timeout 120
 
       - name: Manual rollback cm-web traffic (when action == rollback)
         if: needs.test.outputs.action == 'rollback'

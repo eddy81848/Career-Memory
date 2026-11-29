@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -295,6 +296,7 @@ class ByokLlmPipelineService:
         *,
         event_id: str,
         config: ByokLlmConfig,
+        preloaded_event_info: dict[str, Any] | None = None,
     ) -> ByokFactExtractionResponse:
         """Extract grounded facts for a WorkEvent using user-supplied BYOK LLM credentials."""
         evt_uuid = _parse_uuid_or_none(event_id)
@@ -311,12 +313,15 @@ class ByokLlmPipelineService:
             )
 
         # Tx 1 (read-only): check membership, event existence, PUBLIC repo policy, deletion fence, content_units
-        with self._api_connection_factory() as conn:
-            with workspace_scoped_transaction(conn, access) as cur:
-                self._fact_service._assert_live_workspace_membership(cur, access)  # noqa: SLF001
-                event_info = self._load_event_and_policy_context_in_tx(
-                    cur, workspace_id=access.workspace_id, event_id=evt_uuid, for_claims=False
-                )
+        if preloaded_event_info is not None:
+            event_info = preloaded_event_info
+        else:
+            with self._api_connection_factory() as conn:
+                with workspace_scoped_transaction(conn, access) as cur:
+                    self._fact_service._assert_live_workspace_membership(cur, access)  # noqa: SLF001
+                    event_info = self._load_event_and_policy_context_in_tx(
+                        cur, workspace_id=access.workspace_id, event_id=evt_uuid, for_claims=False
+                    )
 
         # DB connection is now released BEFORE any external GitHub refetch or LLM HTTPS call!
         # Path A: Try active content_units via Plan C RefetchResolverService first
@@ -351,8 +356,11 @@ class ByokLlmPipelineService:
         op_id = f"byok-stage2-{evt_uuid}-{uuid.uuid4()}"
 
         resolved_units: list[dict[str, Any]] = []
+        refetch_started = time.perf_counter()
         with self._resolver.open_operation_session(access, operation_id=op_id) as session:
             for uinfo in unit_rows:
+                if len(resolved_units) >= 4 or (time.perf_counter() - refetch_started) >= 8.0:
+                    break
                 try:
                     resolution = self._resolver.resolve_unit(
                         session,
@@ -1202,6 +1210,7 @@ class ByokLlmPipelineService:
                 access,
                 event_id=evt_uuid,
                 config=config,
+                preloaded_event_info=event_info,
             )
             if ext_resp.status != "SUCCEEDED":
                 gen_status = (

@@ -109,6 +109,7 @@ def test_secret_redaction_in_config_errors_and_text() -> None:
     keys = [
         "sk-proj-SUPERSECRET1234567890",
         "AIzaSyD-TOPSECRET-GEMINI-KEY-98765",
+        "AQ.Ab8FAKE-GEMINI-EXPRESS-SECRET-99999",
         "gsk_GROQ_SECRET_TOKEN_ABCDEF1234",
         "csk-CEREBRAS-SECRET-KEY-XYZ7890",
     ]

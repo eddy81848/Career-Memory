@@ -31,9 +31,14 @@ import {
 } from "@/adapters/live-runtime-client";
 import { AiConnectionModal } from "@/components/ai-connection/AiConnectionModal";
 import { ClaimReviewApp } from "@/components/claim-review/ClaimReviewApp";
+import {
+  ProjectClaimBatchWorkspace,
+  type BatchConfirmedEventItem,
+} from "@/components/claim-review/ProjectClaimBatchWorkspace";
 import { EventInboxApp } from "@/components/event-review/EventInboxApp";
 import { ImportJourneyApp } from "@/components/ImportJourneyApp";
 import { MemoryOpsApp } from "@/components/memory-ops/MemoryOpsApp";
+import { ProjectFlowBar } from "@/components/ProjectFlowBar";
 import {
   Button,
   Card,
@@ -76,6 +81,9 @@ export interface LiveFullstackShellProps {
   /** Claim Review query props */
   eventId?: string;
   initialClaimScenario?: ClaimReviewScenarioId;
+  initialClaimStep?: "claims" | "result";
+  /** Optional navigation override for unit tests */
+  onNavigate?: (href: string) => void;
   /** Search / Memory Ops query props */
   initialMemoryOpsScenario?: MemoryOpsScenarioId;
   initialQuery?: string;
@@ -116,11 +124,57 @@ const AUTH_GATE_STEPS: WizardStepItem[] = [
   },
 ];
 
-// Strictly in-memory active repository selection per workspace (ZERO localStorage/sessionStorage/cookie)
+// Strictly in-memory active repository & step handoff state per workspace (ZERO localStorage/sessionStorage/cookie)
 const rememberedResourceByWorkspace = new Map<string, string>();
+const rememberedSelectedEventIdsByResource = new Map<string, string[]>();
 
 export function resetRememberedWorkspaceResourcesForTests(): void {
   rememberedResourceByWorkspace.clear();
+  rememberedSelectedEventIdsByResource.clear();
+}
+
+function readSelectedEventsQueryParam(): string[] | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = new URLSearchParams(window.location.search).get("events");
+    if (!raw || !raw.trim()) return null;
+    const ids = raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    return ids.length > 0 ? ids : null;
+  } catch {
+    return null;
+  }
+}
+
+function syncClaimStepQueryParam(step: "claims" | "result"): void {
+  if (typeof window === "undefined") return;
+  try {
+    const url = new URL(window.location.href);
+    if (step === "result") {
+      url.searchParams.set("step", "result");
+    } else {
+      url.searchParams.delete("step");
+    }
+    window.history.replaceState(
+      window.history.state,
+      "",
+      `${url.pathname}${url.search}${url.hash}`
+    );
+  } catch {
+    // Ignore history API errors
+  }
+}
+
+function navigateToHref(href: string, onNavigate?: (href: string) => void): void {
+  if (onNavigate) {
+    onNavigate(href);
+    return;
+  }
+  if (typeof window !== "undefined") {
+    window.location.assign(href);
+  }
 }
 
 function readResourceQueryParam(): string | null {
@@ -199,6 +253,8 @@ export function LiveFullstackShell({
   fetchImpl,
   eventId,
   initialClaimScenario = "default_grounded",
+  initialClaimStep = "claims",
+  onNavigate,
   initialMemoryOpsScenario = "default_active",
   initialQuery = "webhook",
 }: LiveFullstackShellProps) {
@@ -211,6 +267,8 @@ export function LiveFullstackShell({
         route={route}
         fetchImpl={fetchImpl}
         requestedEventId={eventId}
+        initialClaimStep={initialClaimStep}
+        onNavigate={onNavigate}
         initialQuery={initialQuery}
       />
     );
@@ -245,6 +303,8 @@ export function LiveFullstackShell({
       route={route}
       fetchImpl={fetchImpl}
       requestedEventId={eventId}
+      initialClaimStep={initialClaimStep}
+      onNavigate={onNavigate}
       initialQuery={initialQuery}
     />
   );
@@ -301,11 +361,15 @@ function LivePg18Container({
   route,
   fetchImpl,
   requestedEventId,
+  initialClaimStep,
+  onNavigate,
   initialQuery,
 }: {
   route: FullstackRouteView;
   fetchImpl?: typeof fetch;
   requestedEventId?: string;
+  initialClaimStep: "claims" | "result";
+  onNavigate?: (href: string) => void;
   initialQuery: string;
 }) {
   const effectiveFetch = useMemo(
@@ -319,6 +383,12 @@ function LivePg18Container({
   const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
   const [resolvedClaimEvent, setResolvedClaimEvent] =
     useState<ResolvedClaimEventMeta | null>(null);
+  const [confirmedEventsForClaims, setConfirmedEventsForClaims] = useState<
+    BatchConfirmedEventItem[]
+  >([]);
+  const [claimFlowStep, setClaimFlowStep] = useState<"claims" | "result">(
+    initialClaimStep
+  );
   const [claimEventLoading, setClaimEventLoading] = useState(
     route === "claim-review"
   );
@@ -462,9 +532,23 @@ function LivePg18Container({
               id?: string;
               title?: string;
               status?: string;
+              anchor_mode?: string;
+              activity_summary?: { summary_line?: string | null } | null;
             }>;
           };
           const items = Array.isArray(evJson.items) ? evJson.items : [];
+          const confirmedList: BatchConfirmedEventItem[] = items
+            .filter((i) => i.status === "CONFIRMED" && Boolean(i.event_id || i.id))
+            .map((i) => ({
+              eventId: String(i.event_id || i.id),
+              title: i.title || "확정된 경력 이벤트",
+              status: i.status || "CONFIRMED",
+              summaryLine: i.activity_summary?.summary_line ?? null,
+              anchorMode: i.anchor_mode,
+            }));
+          if (active && isMountedRef.current) {
+            setConfirmedEventsForClaims(confirmedList);
+          }
           const matched =
             (resolvedId
               ? items.find((i) => (i.event_id || i.id) === resolvedId)
@@ -663,6 +747,28 @@ function LivePg18Container({
         </header>
       )}
 
+      {showLiveTopbar && route !== "search" && (
+        <ProjectFlowBar
+          currentStep={
+            route === "import"
+              ? "import"
+              : route === "event-review"
+                ? "events"
+                : claimFlowStep === "result"
+                  ? "result"
+                  : "claims"
+          }
+          repositoryLabel={activeResource?.repository_full_name}
+          resourceId={selectedResourceId}
+          onSelectStep={(nextStep) => {
+            if (nextStep === "claims" || nextStep === "result") {
+              setClaimFlowStep(nextStep);
+              syncClaimStepQueryParam(nextStep);
+            }
+          }}
+        />
+      )}
+
       {route === "import" && (
         <ImportJourneyApp
           embeddedInShell={showLiveTopbar}
@@ -686,6 +792,21 @@ function LivePg18Container({
           repositoryLabel={
             activeResource?.repository_full_name ?? "seoyeon-dev/ledger-engine"
           }
+          onProceedToClaims={(eventIds) => {
+            if (selectedResourceId) {
+              rememberedSelectedEventIdsByResource.set(
+                selectedResourceId,
+                eventIds
+              );
+            }
+            const base = buildNavHref("/claim-review", selectedResourceId);
+            const sep = base.includes("?") ? "&" : "?";
+            const targetHref =
+              eventIds.length > 0 && eventIds.length <= 30
+                ? `${base}${sep}events=${encodeURIComponent(eventIds.join(","))}`
+                : base;
+            navigateToHref(targetHref, onNavigate);
+          }}
         />
       )}
 
@@ -695,6 +816,48 @@ function LivePg18Container({
             testId="live-claim-review-loading"
             startedAtMs={loadStartedAtMs}
             onRetry={handleRetryBootstrap}
+          />
+        ) : requestedEventId &&
+          requestedEventId.trim() &&
+          requestedEventId !== "evt_comp_301" &&
+          resolvedClaimEvent ? (
+          <ClaimReviewApp
+            key={resolvedClaimEvent.eventId}
+            adapter={adapters.claimReviewAdapter}
+            eventId={resolvedClaimEvent.eventId}
+            workspaceGuard={claimWorkspaceGuard}
+            aiStatus={aiStatus}
+            onOpenAiModal={() => setAiModalOpen(true)}
+          />
+        ) : confirmedEventsForClaims.length > 0 ? (
+          <ProjectClaimBatchWorkspace
+            key={selectedResourceId ?? "all"}
+            adapter={adapters.claimReviewAdapter}
+            repositoryLabel={
+              activeResource?.repository_full_name ?? "seoyeon-dev/ledger-engine"
+            }
+            sourceResourceId={selectedResourceId}
+            confirmedEvents={confirmedEventsForClaims}
+            initialSelectedEventIds={
+              readSelectedEventsQueryParam() ??
+              (selectedResourceId
+                ? rememberedSelectedEventIdsByResource.get(selectedResourceId) ??
+                  null
+                : null)
+            }
+            step={claimFlowStep}
+            onStepChange={(nextStep) => {
+              setClaimFlowStep(nextStep);
+              syncClaimStepQueryParam(nextStep);
+            }}
+            aiStatus={aiStatus}
+            onOpenAiModal={() => setAiModalOpen(true)}
+            onBackToEvents={() =>
+              navigateToHref(
+                buildNavHref("/event-review", selectedResourceId),
+                onNavigate
+              )
+            }
           />
         ) : resolvedClaimEvent ? (
           <ClaimReviewApp
@@ -751,11 +914,15 @@ function HostedBffContainer({
   route,
   fetchImpl,
   requestedEventId,
+  initialClaimStep,
+  onNavigate,
   initialQuery,
 }: {
   route: FullstackRouteView;
   fetchImpl?: typeof fetch;
   requestedEventId?: string;
+  initialClaimStep: "claims" | "result";
+  onNavigate?: (href: string) => void;
   initialQuery: string;
 }) {
   const effectiveFetch = useMemo(
@@ -773,6 +940,12 @@ function HostedBffContainer({
   const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
   const [resolvedClaimEvent, setResolvedClaimEvent] =
     useState<ResolvedClaimEventMeta | null>(null);
+  const [confirmedEventsForClaims, setConfirmedEventsForClaims] = useState<
+    BatchConfirmedEventItem[]
+  >([]);
+  const [claimFlowStep, setClaimFlowStep] = useState<"claims" | "result">(
+    initialClaimStep
+  );
   const [claimEventLoading, setClaimEventLoading] = useState(
     route === "claim-review"
   );
@@ -836,11 +1009,13 @@ function HostedBffContainer({
 
   const handleSignedOutState = useCallback(() => {
     rememberedResourceByWorkspace.clear();
+    rememberedSelectedEventIdsByResource.clear();
     setAuthenticated(false);
     setCsrfToken(null);
     setSession(null);
     setSelectedResourceId(null);
     setResolvedClaimEvent(null);
+    setConfirmedEventsForClaims([]);
     setClaimEventLoading(false);
     setImportBootstrapSettled(false);
     setAiStatus(createDefaultAiConnectionStatus());
@@ -944,9 +1119,23 @@ function HostedBffContainer({
               id?: string;
               title?: string;
               status?: string;
+              anchor_mode?: string;
+              activity_summary?: { summary_line?: string | null } | null;
             }>;
           };
           const items = Array.isArray(evJson.items) ? evJson.items : [];
+          const confirmedList: BatchConfirmedEventItem[] = items
+            .filter((i) => i.status === "CONFIRMED" && Boolean(i.event_id || i.id))
+            .map((i) => ({
+              eventId: String(i.event_id || i.id),
+              title: i.title || "확정된 경력 이벤트",
+              status: i.status || "CONFIRMED",
+              summaryLine: i.activity_summary?.summary_line ?? null,
+              anchorMode: i.anchor_mode,
+            }));
+          if (active && isMountedRef.current) {
+            setConfirmedEventsForClaims(confirmedList);
+          }
           const matched =
             (resolvedId
               ? items.find((i) => (i.event_id || i.id) === resolvedId)
@@ -960,9 +1149,13 @@ function HostedBffContainer({
           } else if (!explicitId && selectedResourceId) {
             resolvedId = null;
           }
+        } else if (active && isMountedRef.current) {
+          setConfirmedEventsForClaims([]);
         }
       } catch {
-        // Fall back to session default_confirmed_event_id when available
+        if (active && isMountedRef.current) {
+          setConfirmedEventsForClaims([]);
+        }
       }
 
       if (!active || !isMountedRef.current) return;
@@ -1241,6 +1434,28 @@ function HostedBffContainer({
         </header>
       )}
 
+      {showHostedTopbar && route !== "search" && (
+        <ProjectFlowBar
+          currentStep={
+            route === "import"
+              ? "import"
+              : route === "event-review"
+                ? "events"
+                : claimFlowStep === "result"
+                  ? "result"
+                  : "claims"
+          }
+          repositoryLabel={activeResource?.repository_full_name}
+          resourceId={selectedResourceId}
+          onSelectStep={(nextStep) => {
+            if (nextStep === "claims" || nextStep === "result") {
+              setClaimFlowStep(nextStep);
+              syncClaimStepQueryParam(nextStep);
+            }
+          }}
+        />
+      )}
+
       {route === "import" && (
         <ImportJourneyApp
           embeddedInShell={showHostedTopbar}
@@ -1264,6 +1479,21 @@ function HostedBffContainer({
           repositoryLabel={
             activeResource?.repository_full_name ?? "seoyeon-dev/ledger-engine"
           }
+          onProceedToClaims={(eventIds) => {
+            if (selectedResourceId) {
+              rememberedSelectedEventIdsByResource.set(
+                selectedResourceId,
+                eventIds
+              );
+            }
+            const base = buildNavHref("/claim-review", selectedResourceId);
+            const sep = base.includes("?") ? "&" : "?";
+            const targetHref =
+              eventIds.length > 0 && eventIds.length <= 30
+                ? `${base}${sep}events=${encodeURIComponent(eventIds.join(","))}`
+                : base;
+            navigateToHref(targetHref, onNavigate);
+          }}
         />
       )}
 
@@ -1273,6 +1503,52 @@ function HostedBffContainer({
             testId="hosted-claim-review-loading"
             startedAtMs={loadStartedAtMs}
             onRetry={handleRetrySession}
+          />
+        ) : requestedEventId &&
+          requestedEventId.trim() &&
+          requestedEventId !== "evt_comp_301" &&
+          resolvedClaimEvent ? (
+          <ClaimReviewApp
+            key={resolvedClaimEvent.eventId}
+            adapter={adapters.claimReviewAdapter}
+            eventId={resolvedClaimEvent.eventId}
+            workspaceGuard={claimWorkspaceGuard}
+            aiStatus={aiStatus}
+            onOpenAiModal={() => setAiModalOpen(true)}
+            aiCsrfToken={csrfToken}
+            aiFetchImpl={effectiveFetch}
+          />
+        ) : confirmedEventsForClaims.length > 0 ? (
+          <ProjectClaimBatchWorkspace
+            key={selectedResourceId ?? "all"}
+            adapter={adapters.claimReviewAdapter}
+            repositoryLabel={
+              activeResource?.repository_full_name ?? "seoyeon-dev/ledger-engine"
+            }
+            sourceResourceId={selectedResourceId}
+            confirmedEvents={confirmedEventsForClaims}
+            initialSelectedEventIds={
+              readSelectedEventsQueryParam() ??
+              (selectedResourceId
+                ? rememberedSelectedEventIdsByResource.get(selectedResourceId) ??
+                  null
+                : null)
+            }
+            step={claimFlowStep}
+            onStepChange={(nextStep) => {
+              setClaimFlowStep(nextStep);
+              syncClaimStepQueryParam(nextStep);
+            }}
+            aiStatus={aiStatus}
+            onOpenAiModal={() => setAiModalOpen(true)}
+            onBackToEvents={() =>
+              navigateToHref(
+                buildNavHref("/event-review", selectedResourceId),
+                onNavigate
+              )
+            }
+            aiCsrfToken={csrfToken}
+            aiFetchImpl={effectiveFetch}
           />
         ) : resolvedClaimEvent ? (
           <ClaimReviewApp

@@ -69,6 +69,8 @@ export interface EventInboxAppProps {
   repositoryLabel?: string;
   embedded?: boolean;
   onBackToImport?: () => void;
+  /** Guided Step 2 -> Step 3 handoff: receives selected/confirmed event IDs to carry forward. */
+  onProceedToClaims?: (eventIds: string[]) => void;
   slowMutationThresholdMs?: number;
 }
 
@@ -84,6 +86,7 @@ export function EventInboxApp({
   repositoryLabel = "seoyeon-lab-demo/ledger-engine",
   embedded = false,
   onBackToImport,
+  onProceedToClaims,
   slowMutationThresholdMs = 5000,
 }: EventInboxAppProps) {
   const defaultAdapterRef = useRef<MockEventReviewAdapter | null>(null);
@@ -148,6 +151,7 @@ export function EventInboxApp({
   const [bulkTotalChunks, setBulkTotalChunks] = useState(0);
   const [bulkRunSummary, setBulkRunSummary] =
     useState<BulkConfirmRunSummary | null>(null);
+  const [isProceedingToClaims, setIsProceedingToClaims] = useState(false);
 
   const isMountedRef = useRef(true);
   const selectedEventIdRef = useRef<string | null>(null);
@@ -636,6 +640,97 @@ export function EventInboxApp({
 
   // --- Bulk Confirm (C2: chunked 50 items, non-optimistic, retry failed) ---
 
+  const handleProceedToClaimsStep = async () => {
+    if (
+      !onProceedToClaims ||
+      inFlightAction !== null ||
+      bulkRunningLockRef.current ||
+      isProceedingToClaims
+    ) {
+      return;
+    }
+
+    const checkedEvents = items.filter((i) =>
+      checkedForMergeIds.includes(i.event_id)
+    );
+    const confirmedInList = items.filter((i) => i.status === "CONFIRMED");
+
+    // Determine target events: explicit user checkboxes > already confirmed > confirm all loaded candidates
+    let candidatesToConfirm: WorkEventSummaryItem[] = [];
+    let alreadyConfirmedIds: string[] = [];
+
+    if (checkedEvents.length > 0) {
+      candidatesToConfirm = checkedEvents.filter(
+        (i) => i.status === "CANDIDATE" && isEventBulkConfirmable(i)
+      );
+      alreadyConfirmedIds = checkedEvents
+        .filter((i) => i.status === "CONFIRMED")
+        .map((i) => i.event_id);
+    } else if (confirmedInList.length > 0) {
+      alreadyConfirmedIds = confirmedInList.map((i) => i.event_id);
+    } else {
+      candidatesToConfirm = items.filter(
+        (i) => i.status === "CANDIDATE" && isEventBulkConfirmable(i)
+      );
+    }
+
+    if (candidatesToConfirm.length === 0) {
+      if (alreadyConfirmedIds.length > 0) {
+        onProceedToClaims(alreadyConfirmedIds);
+      }
+      return;
+    }
+
+    setIsProceedingToClaims(true);
+    setActiveError(null);
+    setActionNotice(null);
+
+    const newlyConfirmedIds: string[] = [];
+    let failedCount = 0;
+    const chunks = chunkItems(candidatesToConfirm, BULK_CONFIRM_CHUNK_SIZE);
+
+    for (const chunk of chunks) {
+      const res = await adapter.bulkConfirmWorkEvents({
+        items: chunk.map((ev) => ({
+          event_id: ev.event_id,
+          expected_version: ev.version,
+        })),
+      });
+      if (!isMountedRef.current) return;
+      if (!res.ok) {
+        setIsProceedingToClaims(false);
+        setActiveError(res.error);
+        return;
+      }
+      for (const entry of res.data.results) {
+        if (
+          entry.outcome === "CONFIRMED" ||
+          entry.outcome === "ALREADY_CONFIRMED"
+        ) {
+          newlyConfirmedIds.push(entry.event_id);
+        } else if (entry.outcome === "FAILED" || entry.outcome === "CONFLICT") {
+          failedCount += 1;
+        }
+      }
+    }
+
+    const handoffIds = Array.from(
+      new Set([...alreadyConfirmedIds, ...newlyConfirmedIds])
+    );
+
+    if (failedCount > 0 && handoffIds.length === 0) {
+      setIsProceedingToClaims(false);
+      setActionNotice(
+        `일부 활동(${failedCount}건) 확정에 실패했습니다. 목록을 새로고침한 뒤 다시 시도해 주세요.`
+      );
+      await loadList({ clearError: false });
+      return;
+    }
+
+    setIsProceedingToClaims(false);
+    onProceedToClaims(handoffIds);
+  };
+
   const openBulkConfirmSelected = () => {
     if (
       confirmableSelected.length === 0 ||
@@ -1067,6 +1162,64 @@ export function EventInboxApp({
             </div>
 
             {/* Status Filter Tabs + Bulk Confirm All Candidates CTA */}
+            {/* Guided Step 2 -> Step 3 Next-Step Bar */}
+            {onProceedToClaims && (
+              <div
+                data-testid="event-next-step-bar"
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  padding: "12px 14px",
+                  marginBottom: 12,
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--tone-info-bg)",
+                  border: "1px solid var(--border-strong)",
+                }}
+              >
+                <div style={{ minWidth: 220, flex: 1 }}>
+                  <strong style={{ fontSize: "0.875rem", display: "block" }}>
+                    다음 단계로 넘길 경력 활동을 선택하세요
+                  </strong>
+                  <p className="field-help" style={{ margin: "2px 0 0 0" }}>
+                    {checkedForMergeIds.length > 0
+                      ? `체크한 ${checkedForMergeIds.length}건(미확정 ${confirmableSelected.length}건 포함)을 한 번에 확정하고 성과 문장 생성으로 넘어갑니다.`
+                      : (countsByStatus.CONFIRMED ?? 0) > 0
+                        ? `원하는 항목만 체크하거나, 바로 확정된 ${countsByStatus.CONFIRMED ?? 0}건 전체로 성과 문장 생성 단계로 넘어갈 수 있습니다.`
+                        : `원하는 항목을 체크하거나 아래 버튼으로 검토 대기 ${candidateCount}건을 한 번에 확정해 다음 단계로 넘어가세요.`}
+                  </p>
+                </div>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  data-testid="proceed-to-claims-button"
+                  disabled={
+                    isProceedingToClaims ||
+                    isAnyMutating ||
+                    isGlobalPolicyBlocked ||
+                    isGlobalDeletionPending ||
+                    (checkedForMergeIds.length === 0 &&
+                      (countsByStatus.CONFIRMED ?? 0) === 0 &&
+                      candidateCount === 0)
+                  }
+                  onClick={() => void handleProceedToClaimsStep()}
+                >
+                  {isProceedingToClaims
+                    ? "확정 후 이동 중..."
+                    : checkedForMergeIds.length > 0
+                      ? confirmableSelected.length > 0
+                        ? `선택한 ${checkedForMergeIds.length}건 확정 후 다음 단계로`
+                        : `선택한 ${checkedForMergeIds.length}건으로 다음 단계로`
+                      : (countsByStatus.CONFIRMED ?? 0) > 0
+                        ? `확정된 ${countsByStatus.CONFIRMED ?? 0}건으로 다음 단계로`
+                        : `검토 대기 ${candidateCount}건 확정 후 다음 단계로`}
+                  <ArrowRight className="ui-icon-xs" aria-hidden="true" />
+                </Button>
+              </div>
+            )}
+
             <div className={styles.filterBarRow}>
               <div
                 className="filter-tab-row"

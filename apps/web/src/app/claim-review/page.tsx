@@ -15,7 +15,7 @@ const VALID_SCENARIOS = new Set<ClaimReviewScenarioId>([
 export default async function ClaimReviewPage({
   searchParams,
 }: {
-  searchParams: Promise<{ event_id?: string; scenario?: string }>;
+  searchParams: Promise<{ event_id?: string; scenario?: string; step?: string }>;
 }) {
   const params = await searchParams;
   const eventId =
@@ -27,12 +27,15 @@ export default async function ClaimReviewPage({
     VALID_SCENARIOS.has(params.scenario as ClaimReviewScenarioId)
       ? (params.scenario as ClaimReviewScenarioId)
       : "default_grounded";
+  const initialClaimStep =
+    params.step === "result" ? ("result" as const) : ("claims" as const);
 
   return (
     <LiveFullstackShell
       route="claim-review"
       eventId={eventId}
       initialClaimScenario={scenario}
+      initialClaimStep={initialClaimStep}
     />
   );
 }

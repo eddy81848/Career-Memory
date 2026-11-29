@@ -31,6 +31,7 @@ _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,80}$")
 _PROVIDER_KEY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9._-]{4,}"),
     re.compile(r"\bAIza[A-Za-z0-9._-]{8,}"),
+    re.compile(r"\bAQ\.[A-Za-z0-9._-]{10,}"),
     re.compile(r"\bgsk_[A-Za-z0-9._-]{4,}"),
     re.compile(r"\bcsk-[A-Za-z0-9._-]{4,}"),
 )

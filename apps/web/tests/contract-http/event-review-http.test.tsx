@@ -275,16 +275,20 @@ describe("M3 Event Review real 127.0.0.1 FastAPI HTTP wire contract", () => {
 
     // Initial GET loads evt_pr_104 at v1
     await waitFor(() => {
-      expect(screen.getByTestId("detail-version-badge")).toHaveTextContent("v1");
+      expect(screen.getByTestId("event-detail-panel")).toHaveAttribute(
+        "data-event-version",
+        "1"
+      );
     });
 
     // Simulate concurrent tab updating server to v2 CONFIRMED
     await bumpServerVersion("evt_pr_104", "CONFIRMED");
 
-    // User clicks Keep (확정) with stale v1 -> real HTTP 409 EVENT_VERSION_CONFLICT
+    // User clicks Confirm with stale v1 -> real HTTP 409 EVENT_VERSION_CONFLICT
     await user.click(screen.getByTestId("action-keep-button"));
     const banner = await screen.findByTestId("version-conflict-banner");
-    expect(banner).toHaveTextContent("409 EVENT_VERSION_CONFLICT");
+    expect(banner).toHaveAttribute("data-error-code", "EVENT_VERSION_CONFLICT");
+    expect(banner).toHaveTextContent("동시 수정 충돌");
     expect(screen.getByTestId("conflict-latest-meta")).toHaveTextContent(
       "최신 버전: v2"
     );
@@ -301,10 +305,15 @@ describe("M3 Event Review real 127.0.0.1 FastAPI HTTP wire contract", () => {
     // Click "최신 상태 다시 불러오기" -> recovers v2 via GET
     await user.click(screen.getByTestId("reload-latest-after-conflict-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("detail-version-badge")).toHaveTextContent("v2");
+      expect(screen.getByTestId("event-detail-panel")).toHaveAttribute(
+        "data-event-version",
+        "2"
+      );
     });
     expect(screen.getByTestId("detail-status-badge")).toHaveTextContent(
-      "확정됨 (CONFIRMED)"
+      "확정됨"
     );
+    await user.click(screen.getByTestId("event-technical-details-trigger"));
+    expect(screen.getByTestId("detail-version-badge")).toHaveTextContent("v2");
   });
 });

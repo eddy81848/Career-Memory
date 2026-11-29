@@ -351,7 +351,8 @@ describe("M4 Claim Review real 127.0.0.1 FastAPI HTTP wire contract", () => {
 
     await user.click(screen.getByTestId("claim-approve-button"));
     const banner = await screen.findByTestId("claim-conflict-recovery-banner");
-    expect(banner).toHaveTextContent("409 CLAIM_VERSION_CONFLICT");
+    expect(banner).toHaveAttribute("data-error-code", "CLAIM_VERSION_CONFLICT");
+    expect(banner).toHaveTextContent("동시 수정 충돌");
 
     const logsBeforeReload = await getRecordedRequests();
     const approvePosts = logsBeforeReload.filter(

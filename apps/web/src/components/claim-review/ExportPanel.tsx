@@ -1,6 +1,13 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
+import { Download, Eye, Trash2 } from "lucide-react";
+import {
+  Badge,
+  Button,
+  DisclosureAccordion,
+  InfoTooltip,
+} from "@/components/ui";
 import type {
   ClaimSummaryItem,
   ExportDetailResponse,
@@ -11,6 +18,8 @@ import type {
 import {
   evaluateExportSelection,
   formatComputedVerificationBadge,
+  formatExportPolicyLabel,
+  formatExportStatusBadge,
 } from "@/domain/claim-review-presenter";
 
 interface ExportPanelProps {
@@ -100,25 +109,30 @@ export function ExportPanel({
       data-testid="claim-export-panel"
     >
       <div className="section-header">
-        <span className="step-kicker">STAGE 4 · ZERO-QUOTE EXPORT</span>
-        <h2 id="export-panel-heading" className="section-title">
-          비인용 Markdown / JSON Export 및 출처 메타데이터 매니페스트
-        </h2>
+        <div className="section-header__title-wrap">
+          <h2 id="export-panel-heading" className="section-title">
+            성과 문장 내보내기
+          </h2>
+          <InfoTooltip
+            label="내보내기 보안 안내"
+            content="승인한 문장만 내보낼 수 있으며, 원문 코드나 본문을 직접 복사하지 않고 출처 링크와 검증 위치 정보만 안전하게 함께 기록합니다."
+          />
+        </div>
         <p className="section-subtitle">
-          승인된(<code className="mono">APPROVED</code>) Claim만 Export할 수
-          있으며, Plan C에 따라 원문 인용구(raw quote) 없이{" "}
-          <code className="mono">URL + locator + hash + observed_at + checked_at</code>{" "}
-          비인용 출처 메타데이터만 포함됩니다.
+          승인된 성과 문장을 Markdown 또는 JSON 형식으로 생성하고 출처 정보를
+          확인합니다.
         </p>
       </div>
 
       {/* Export Builder */}
       <div className="subcard" data-testid="export-builder-card">
-        <h3 className="subcard__title">1. 승인된 Claim 선택 ({approvedClaims.length}건 가능)</h3>
+        <h3 className="subcard__title">
+          1. 내보낼 승인 문장 선택 ({approvedClaims.length}건 가능)
+        </h3>
         {approvedClaims.length === 0 ? (
           <p className="field-help">
-            승인(APPROVED) 상태인 Claim이 아직 없습니다. 먼저 Claim을 검증·승인해
-            주세요.
+            승인된 성과 문장이 아직 없습니다. 먼저 &apos;성과 문장&apos; 탭에서
+            문장을 검토하고 승인해 주세요.
           </p>
         ) : (
           <ul className="checkbox-list" data-testid="export-claim-selector-list">
@@ -139,14 +153,12 @@ export function ExportPanel({
                     />
                     <span>
                       <span className="status-banner__badges">
-                        <span className="badge badge--neutral mono">
-                          {claim.claim_id} · v{claim.version}
-                        </span>
-                        <span className={`badge ${verBadge.badgeClass}`}>
-                          {claim.computed_verification}
-                        </span>
+                        <Badge tone={verBadge.tone}>{verBadge.label}</Badge>
+                        <Badge tone="neutral">v{claim.version}</Badge>
                       </span>
-                      <span className="export-claim-text">{claim.claim_text}</span>
+                      <span className="export-claim-text">
+                        {claim.claim_text}
+                      </span>
                     </span>
                   </label>
                 </li>
@@ -158,7 +170,7 @@ export function ExportPanel({
         <div className="export-options-grid">
           <div className="form-field">
             <label htmlFor="export-format-select" className="field-label">
-              Export 포맷
+              내보내기 형식
             </label>
             <select
               id="export-format-select"
@@ -168,14 +180,16 @@ export function ExportPanel({
               disabled={mutationsLocked || isBusy}
               onChange={(e) => setFormat(e.target.value as ExportFormat)}
             >
-              <option value="MARKDOWN">MARKDOWN (비인용 이력서/포트폴리오 초안)</option>
-              <option value="JSON">JSON (구조화 매니페스트 + 비인용 출처)</option>
+              <option value="MARKDOWN">
+                Markdown (이력서·포트폴리오 초안)
+              </option>
+              <option value="JSON">JSON (구조화 데이터 및 출처 정보)</option>
             </select>
           </div>
 
           <div className="form-field">
             <label htmlFor="export-policy-select" className="field-label">
-              검증 정책 (Export Policy)
+              포함 기준
             </label>
             <select
               id="export-policy-select"
@@ -186,10 +200,10 @@ export function ExportPanel({
               onChange={(e) => setPolicy(e.target.value as ExportPolicy)}
             >
               <option value="SOURCE_VERIFIED_ONLY">
-                SOURCE_VERIFIED_ONLY (기본 — 원본 검증 Claim만 허용)
+                원문 근거 확인 문장만 포함 (권장)
               </option>
               <option value="ALLOW_USER_CONFIRMED">
-                ALLOW_USER_CONFIRMED (사용자 확인 Claim 포함 + 한계 고지)
+                직접 확인 문장 포함 (안내 문구 함께 기재)
               </option>
             </select>
           </div>
@@ -217,15 +231,18 @@ export function ExportPanel({
         )}
 
         <div className="action-row">
-          <button
-            type="button"
-            className="btn btn--primary btn--sm"
+          <Button
+            variant="primary"
+            size="sm"
             data-testid="run-export-button"
             disabled={!evaluation.valid || mutationsLocked || isBusy}
             onClick={handleSubmitExport}
           >
-            {isBusy ? "Export 생성 중..." : `${format} Export 생성`}
-          </button>
+            <Download className="ui-icon-xs" aria-hidden="true" />
+            {isBusy
+              ? "내보내기 생성 중..."
+              : `${format === "MARKDOWN" ? "Markdown" : "JSON"} 내보내기 생성`}
+          </Button>
         </div>
       </div>
 
@@ -233,67 +250,68 @@ export function ExportPanel({
       <div className="readiness-grid">
         <div className="subcard" data-testid="export-history-card">
           <h3 className="subcard__title">
-            생성된 Export 목록 ({exportsList.length}건)
+            생성된 내보내기 목록 ({exportsList.length}건)
           </h3>
           {exportsList.length === 0 ? (
-            <p className="field-help">생성된 Export가 없습니다.</p>
+            <p className="field-help">생성된 내보내기 파일이 없습니다.</p>
           ) : (
             <ul className="stage-list" data-testid="export-list">
-              {exportsList.map((exp) => (
-                <li
-                  key={exp.export_id}
-                  className="stage-list__item"
-                  data-testid={`export-list-item-${exp.export_id}`}
-                  data-export-status={exp.status}
-                >
-                  <div className="stage-list__row">
-                    <span className="stage-list__name mono">
-                      {exp.export_id} · {exp.format}
-                    </span>
-                    <div className="status-banner__badges">
-                      <span
-                        className={`badge ${
-                          exp.status === "INVALIDATED"
-                            ? "badge--warning"
-                            : "badge--success"
-                        } mono`}
-                      >
-                        {exp.status}
+              {exportsList.map((exp) => {
+                const statusBadge = formatExportStatusBadge(exp.status);
+                return (
+                  <li
+                    key={exp.export_id}
+                    className="stage-list__item"
+                    data-testid={`export-list-item-${exp.export_id}`}
+                    data-export-status={exp.status}
+                  >
+                    <div className="stage-list__row">
+                      <span className="stage-list__name">
+                        {exp.format === "MARKDOWN" ? "Markdown" : "JSON"} 문서 ·
+                        문장 {exp.claim_ids.length}건
                       </span>
-                      <span className="badge badge--neutral mono">
-                        {exp.export_policy}
-                      </span>
+                      <div className="status-banner__badges">
+                        <Badge tone={statusBadge.tone}>
+                          {statusBadge.label}
+                        </Badge>
+                        <Badge tone="neutral">
+                          {formatExportPolicyLabel(exp.export_policy)}
+                        </Badge>
+                      </div>
                     </div>
-                  </div>
-                  {exp.invalidation_reason && (
-                    <p
-                      className="inline-alert inline-alert--warning"
-                      data-testid={`export-invalidated-reason-${exp.export_id}`}
-                    >
-                      {exp.invalidation_reason}
-                    </p>
-                  )}
-                  <div className="action-row">
-                    <button
-                      type="button"
-                      className="btn btn--secondary btn--sm"
-                      data-testid={`view-export-${exp.export_id}`}
-                      onClick={() => onSelectExport(exp.export_id)}
-                    >
-                      미리보기 / 매니페스트
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--danger btn--sm"
-                      data-testid={`delete-export-${exp.export_id}`}
-                      disabled={mutationsLocked || isBusy}
-                      onClick={() => onDeleteExport(exp.export_id)}
-                    >
-                      삭제 (DELETE)
-                    </button>
-                  </div>
-                </li>
-              ))}
+                    {exp.invalidation_reason && (
+                      <p
+                        className="inline-alert inline-alert--warning"
+                        data-testid={`export-invalidated-reason-${exp.export_id}`}
+                      >
+                        연결된 사실이나 성과 문장이 변경되어 이전 결과가
+                        만료되었습니다. 최신 승인 문장으로 다시 생성해 주세요.
+                      </p>
+                    )}
+                    <div className="action-row" style={{ marginTop: 8 }}>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        data-testid={`view-export-${exp.export_id}`}
+                        onClick={() => onSelectExport(exp.export_id)}
+                      >
+                        <Eye className="ui-icon-xs" aria-hidden="true" />
+                        미리보기
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        data-testid={`delete-export-${exp.export_id}`}
+                        disabled={mutationsLocked || isBusy}
+                        onClick={() => onDeleteExport(exp.export_id)}
+                      >
+                        <Trash2 className="ui-icon-xs" aria-hidden="true" />
+                        삭제
+                      </Button>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>
@@ -301,18 +319,16 @@ export function ExportPanel({
         {/* Non-Quote Citation & Rendered Preview */}
         <div className="subcard" data-testid="export-preview-card">
           <div className="subcard__header">
-            <h3 className="subcard__title">Export 미리보기 (Zero Raw Quotes)</h3>
+            <h3 className="subcard__title">내보내기 미리보기</h3>
             {selectedExport && (
-              <span className="badge badge--neutral mono">
-                {selectedExport.export_id} · {selectedExport.status}
-              </span>
+              <Badge tone="success">원문 미포함 안전 형식</Badge>
             )}
           </div>
 
           {!selectedExport ? (
             <p className="field-help">
-              Export를 생성하거나 좌측 목록에서 항목을 선택하면 비인용 출처
-              메타데이터와 렌더링 결과를 확인할 수 있습니다.
+              내보내기를 생성하거나 왼쪽 목록에서 항목을 선택하면 출처 정보와
+              문서 미리보기를 확인할 수 있습니다.
             </p>
           ) : (
             <div className="export-preview-body">
@@ -323,40 +339,63 @@ export function ExportPanel({
                   data-testid="selected-export-invalidated-banner"
                 >
                   <p className="status-banner__headline">
-                    이 Export는 무효화(INVALIDATED)되었습니다
+                    이 내보내기 문서는 최신 상태가 아니므로 재생성이 필요합니다
                   </p>
                   <p className="status-banner__detail">
-                    {selectedExport.invalidation_reason ??
-                      "하위 Fact 또는 Claim 버전 변경으로 더 이상 최신 상태가 아닙니다."}
+                    연결된 핵심 사실 또는 성과 문장 버전이 변경되었습니다. 최신
+                    승인 문장으로 다시 생성해 주세요.
                   </p>
                 </div>
               )}
 
-              {/* Non-Quote Citations Table/List */}
+              {/* Non-Quote Citations Summary */}
               <div data-testid="export-citations-manifest">
                 <p className="field-label">
-                  비인용 출처 매니페스트 (contains_raw_quotes=false ·{" "}
-                  {selectedExport.manifest.citations.length}건)
+                  출처 정보 ({selectedExport.manifest.citations.length}건 · 원문
+                  직접 인용 없음)
                 </p>
+                <ul className="bullet-list">
+                  {selectedExport.manifest.citations.map((cite) => {
+                    const verBadge = formatComputedVerificationBadge(
+                      cite.computed_verification
+                    );
+                    const locLabel =
+                      cite.locator?.file_path ??
+                      cite.locator?.section ??
+                      "원문 위치";
+                    const lines =
+                      cite.locator?.start_line != null
+                        ? ` (${cite.locator.start_line}–${cite.locator.end_line ?? cite.locator.start_line}줄)`
+                        : "";
+                    return (
+                      <li key={`${cite.claim_id}-v${cite.claim_version}`}>
+                        <strong>{verBadge.label}</strong> · v{cite.claim_version}
+                        {" · "}
+                        {locLabel}
+                        {lines}
+                        {cite.source_url ? ` · ${cite.source_url}` : ""}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+
+              <DisclosureAccordion
+                title="출처 해시 및 매니페스트 기술 정보 자세히 보기"
+                testId="export-manifest-tech-accordion"
+              >
                 <ul className="bullet-list mono">
                   {selectedExport.manifest.citations.map((cite) => (
-                    <li key={`${cite.claim_id}-v${cite.claim_version}`}>
+                    <li key={`${cite.claim_id}-v${cite.claim_version}-tech`}>
                       {cite.claim_id} (v{cite.claim_version} ·{" "}
-                      {cite.computed_verification}) | URL:{" "}
-                      {cite.source_url ?? "N/A"} | locator:{" "}
-                      {cite.locator?.file_path ??
-                        cite.locator?.section ??
-                        "cm-locator-v1"}
-                      {cite.locator?.start_line != null
-                        ? ` L${cite.locator.start_line}-L${cite.locator.end_line ?? cite.locator.start_line}`
-                        : ""}{" "}
-                      | hash: {cite.revision_content_hash ?? "N/A"} |
-                      observed_at: {cite.observed_at ?? "N/A"} | checked_at:{" "}
+                      {cite.computed_verification}) | contains_raw_quotes=false |
+                      hash: {cite.revision_content_hash ?? "N/A"} | observed_at:{" "}
+                      {cite.observed_at ?? "N/A"} | checked_at:{" "}
                       {cite.checked_at ?? "N/A"}
                     </li>
                   ))}
                 </ul>
-              </div>
+              </DisclosureAccordion>
 
               {selectedExport.rendered_markdown && (
                 <pre

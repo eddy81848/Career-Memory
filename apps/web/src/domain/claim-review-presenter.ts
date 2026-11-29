@@ -12,73 +12,110 @@ import type {
   EphemeralContentResponse,
   EphemeralViewerUiState,
   ExportPolicy,
+  ExportStatus,
   FactNormalizedValue,
   FactStatus,
+  FactType,
   MetricDetailsDto,
   SourceResolutionMetadata,
   SupportType,
 } from "./claim-review-models";
 
 /**
- * Pure presentation, gating, and validation helpers for M4 Claim Review & Export UI (T-406).
+ * Pure presentation, gating, and validation helpers for Claim Review & Export UI.
  */
+
+export type SemanticBadgeTone =
+  | "neutral"
+  | "info"
+  | "success"
+  | "warning"
+  | "danger";
+
+export const MANUAL_MODE_NOTICE =
+  "현재 수동·규칙 기반 작성 모드로 운영 중입니다 (외부 AI 모델로 코드가 전송되지 않습니다)";
 
 export const CLAIM_REVIEW_SCENARIOS: ClaimReviewScenarioMeta[] = [
   {
     id: "default_grounded",
-    label: "기본 Grounded Claim Review (SOURCE_VERIFIED · MIXED · UNVERIFIED · Export)",
+    label: "기본 검토 상태 (확인됨 · 직접 확인 · 재확인 필요 · 내보내기)",
     shortDescription:
-      "검증된 Claim, 사용자 확인 포함(MIXED) Claim, 미근거 차단(UNVERIFIED) Claim, Plan C 임시 원문 뷰어(6상태), 비인용 Markdown/JSON Export를 모두 검증합니다.",
+      "원문 근거가 확인된 문장, 직접 확인이 포함된 문장, 근거가 부족한 문장과 실시간 원문 대조 및 안전한 내보내기를 함께 확인할 수 있습니다.",
   },
   {
     id: "conflict_on_next_mutation",
-    label: "동시 수정·근거 충돌 (409 CLAIM_VERSION_CONFLICT / SUPPORT_INCOMPLETE)",
+    label: "동시 수정 충돌 시뮬레이션 (최신 문장 다시 불러오기)",
     shortDescription:
-      "다음 Claim 편집/승인/재검증 시 409 충돌을 반환하며, 자동 재전송 없이 최신 Claim 재조회 복구를 검증합니다.",
+      "다음 편집·승인·재확인 시 동시 수정 충돌을 발생시키며, 자동 재전송 없이 최신 문장을 다시 불러와 복구하는 흐름을 확인합니다.",
   },
   {
     id: "manual_only_llm_blocked",
-    label: "외부 LLM 기본 차단 (MANUAL_ONLY_BLOCKED · 무료 대안 안내)",
+    label: "수동 작성 모드 안내 (외부 AI 미사용 · 대안 제시)",
     shortDescription:
-      "호스팅 LLM 기본 OFF 상태에서 Claim 생성 요청 시 정제된 사유와 4가지 무료 대안을 표시합니다.",
+      "외부 AI 모델이 비활성화된 상태에서 초안 생성을 요청하면 안내 문구와 4가지 무료 대안을 표시합니다.",
   },
   {
     id: "generation_synthetic_ready",
-    label: "합성 픽스처 Claim 생성 성공 (SYNTHETIC_FIXTURE_OFFLINE)",
+    label: "샘플 초안 생성 체험 (오프라인 샘플 데이터)",
     shortDescription:
-      "프로토타입 합성 픽스처 모드로 확정된 Fact 기반 신규 Claim 생성 및 검증 흐름을 테스트합니다.",
+      "오프라인 샘플 모드로 확정된 핵심 사실 기반 새 성과 문장 초안 생성과 검증 흐름을 체험합니다.",
   },
   {
     id: "policy_blocked",
-    label: "정책 차단 (POLICY_BLOCKED · 변경/승인/Export 즉시 잠금)",
+    label: "저장소 정책 제한 (편집·승인·내보내기 잠금)",
     shortDescription:
-      "공개→비공개 전환 등 정책 차단 상태에서 Fact/Claim 편집·승인·Export 및 원문 열람이 모두 차단됩니다.",
+      "저장소 공개 범위 변경 등으로 정책 제한이 적용된 상태에서 편집·승인·내보내기 및 원문 열람이 잠기는 동작을 확인합니다.",
   },
   {
     id: "deletion_pending",
-    label: "삭제 펜스 활성 (DELETION_PENDING · OD-003)",
+    label: "삭제 진행 중 잠금 (편집·승인·내보내기 잠금)",
     shortDescription:
-      "삭제 진행 중 펜스가 활성화되어 모든 변경·승인·Export 액션이 즉시 잠깁니다.",
+      "데이터 삭제가 진행 중인 동안 모든 편집·승인·내보내기 및 원문 열람이 안전하게 잠기는 동작을 확인합니다.",
   },
   {
     id: "import_not_ready",
-    label: "가져오기 미준비 진입 가드 (import_ready=false)",
+    label: "가져오기 미완료 진입 제한",
     shortDescription:
-      "SUCCESS + import_ready=true 조건을 만족하지 않을 때 Claim Review 진입이 안전하게 잠기는 가드를 검증합니다.",
+      "프로젝트 가져오기가 정상 완료되기 전에 성과 문장 검토 화면 진입이 안전하게 제한되는 동작을 확인합니다.",
   },
 ];
 
 export const FREE_ALTERNATIVES_DEFAULT: string[] = [
-  "Reduce scope",
-  "Manual retry after quota reset",
-  "Non-AI curation / manual draft",
-  "Synthetic fixture preview in prototype mode",
+  "분석 범위 줄이기",
+  "사용량 초기화 후 다시 시도",
+  "직접 문장 작성 및 편집",
+  "체험용 샘플 데이터로 미리보기",
 ];
+
+const FREE_ALTERNATIVE_TRANSLATIONS: Record<string, string> = {
+  "Reduce scope": "분석 범위 줄이기",
+  "Manual retry after quota reset": "사용량 초기화 후 다시 시도",
+  "Non-AI curation / manual draft": "직접 문장 작성 및 편집",
+  "Synthetic fixture preview in prototype mode": "체험용 샘플 데이터로 미리보기",
+};
+
+export function formatFreeAlternativeLabel(alternative: string): string {
+  return FREE_ALTERNATIVE_TRANSLATIONS[alternative] ?? alternative;
+}
 
 export interface BadgeInfo {
   label: string;
+  tone: SemanticBadgeTone;
   badgeClass: string;
   description?: string;
+}
+
+function makeBadge(
+  label: string,
+  tone: SemanticBadgeTone,
+  description?: string
+): BadgeInfo {
+  return {
+    label,
+    tone,
+    badgeClass: `badge--${tone}`,
+    description,
+  };
 }
 
 /**
@@ -87,47 +124,47 @@ export interface BadgeInfo {
 export function formatClaimStatusBadge(status: ClaimStatus): BadgeInfo {
   switch (status) {
     case "DRAFT":
-      return {
-        label: "초안 (DRAFT)",
-        badgeClass: "badge--info",
-        description: "편집 또는 생성 직후 상태이며 Atomization & Support Validation 재검증이 필요합니다.",
-      };
+      return makeBadge(
+        "초안",
+        "info",
+        "편집 또는 생성 직후 상태입니다. 승인 전에 원문 근거를 다시 확인해 주세요."
+      );
     case "DRAFT_INVALID":
-      return {
-        label: "초안 검증 실패 (DRAFT_INVALID)",
-        badgeClass: "badge--danger",
-        description: "스키마 또는 근거 구조 검증을 통과하지 못했습니다.",
-      };
+      return makeBadge(
+        "형식 확인 필요",
+        "danger",
+        "문장 형식 또는 근거 구조 확인을 통과하지 못했습니다."
+      );
     case "SUPPORT_VALIDATED":
-      return {
-        label: "근거 검증 완료 (SUPPORT_VALIDATED)",
-        badgeClass: "badge--info",
-        description: "Atom 분해 및 Support Validation이 완료되어 승인 여부를 검토할 수 있습니다.",
-      };
+      return makeBadge(
+        "검토 대기",
+        "info",
+        "근거 대조가 완료되었습니다. 내용을 검토한 뒤 승인할 수 있습니다."
+      );
     case "APPROVED":
-      return {
-        label: "승인됨 (APPROVED)",
-        badgeClass: "badge--success",
-        description: "사용자가 최종 승인한 Claim이며 Export 대상으로 선택할 수 있습니다.",
-      };
+      return makeBadge(
+        "승인됨",
+        "success",
+        "검토를 마치고 승인한 성과 문장이며 내보내기 대상으로 선택할 수 있습니다."
+      );
     case "REJECTED":
-      return {
-        label: "제외됨 (REJECTED)",
-        badgeClass: "badge--neutral",
-        description: "사용자가 제외한 Claim입니다.",
-      };
+      return makeBadge(
+        "제외됨",
+        "neutral",
+        "목록에서 제외한 성과 문장입니다."
+      );
     case "STALE":
-      return {
-        label: "근거 만료 (STALE)",
-        badgeClass: "badge--warning",
-        description: "하위 Fact 또는 원문 리비전 변경으로 재검증이 필요합니다.",
-      };
+      return makeBadge(
+        "근거 재확인 필요",
+        "warning",
+        "연결된 핵심 사실이나 원문이 변경되어 다시 확인해야 합니다."
+      );
     case "SUPERSEDED":
-      return {
-        label: "이전 버전 (SUPERSEDED)",
-        badgeClass: "badge--neutral",
-        description: "편집으로 새 버전이 생성되어 보존된 과거 이력입니다.",
-      };
+      return makeBadge(
+        "이전 버전",
+        "neutral",
+        "편집으로 새 버전이 생성되어 기록으로 보존된 이전 문장입니다."
+      );
   }
 }
 
@@ -140,94 +177,241 @@ export function formatComputedVerificationBadge(
 ): BadgeInfo {
   switch (verification) {
     case "SOURCE_VERIFIED":
-      return {
-        label: "원본 근거 검증 (SOURCE_VERIFIED · 읽기 전용)",
-        badgeClass: "badge--success",
-        description:
-          "모든 Atom이 원본 리비전 해시·위치(cm-locator-v1) 검증을 통과한 DIRECT SUPPORTED Fact에 의해 뒷받침됩니다.",
-      };
+      return makeBadge(
+        "원문 근거 확인됨",
+        "success",
+        "모든 세부 내용이 저장소 원문과 대조되어 확인되었습니다."
+      );
     case "USER_CONFIRMED":
-      return {
-        label: "사용자 확인 근거 (USER_CONFIRMED · 읽기 전용)",
-        badgeClass: "badge--warning",
-        description:
-          "원본 자동 검증 대신 사용자가 직접 확인(USER_CONFIRMED)한 Fact에 의존합니다. 승인 및 Export 시 한계 고지가 필요합니다.",
-      };
+      return makeBadge(
+        "직접 작성 문장",
+        "warning",
+        "원문 자동 대조 대신 사용자가 직접 확인·작성한 사실에 기반합니다. 승인 및 내보내기 시 한계 확인이 필요합니다."
+      );
     case "MIXED":
-      return {
-        label: "혼합 근거 (MIXED · 읽기 전용)",
-        badgeClass: "badge--warning",
-        description:
-          "원본 검증 Atom과 사용자 확인(USER_CONFIRMED) Atom이 혼합되어 있습니다. 승인 전 사용자 확인 한계를 명시적으로 인지해야 합니다.",
-      };
+      return makeBadge(
+        "원문 근거 + 직접 확인",
+        "warning",
+        "원문에서 확인된 내용과 사용자가 직접 확인한 내용이 함께 포함되어 있습니다. 승인 전 직접 확인 항목을 인지해 주세요."
+      );
     case "UNVERIFIED":
-      return {
-        label: "미검증 (UNVERIFIED · 읽기 전용)",
-        badgeClass: "badge--danger",
-        description:
-          "지원되지 않는(UNSUPPORTED) 또는 만료된(STALE) Atom이 있거나 아직 검증되지 않아 승인할 수 없습니다.",
-      };
+      return makeBadge(
+        "근거 재확인 필요",
+        "danger",
+        "근거가 부족하거나 원문이 변경된 항목이 있어 아직 승인할 수 없습니다."
+      );
   }
 }
 
 export function formatFactStatusBadge(status: FactStatus): BadgeInfo {
   switch (status) {
     case "SUPPORTED":
-      return { label: "근거 검증됨 (SUPPORTED)", badgeClass: "badge--success" };
+      return makeBadge("원문 근거 확인됨", "success");
     case "USER_CONFIRMED":
-      return { label: "사용자 확인 (USER_CONFIRMED)", badgeClass: "badge--warning" };
+      return makeBadge("직접 확인됨", "warning");
     case "CANDIDATE":
-      return { label: "후보 (CANDIDATE)", badgeClass: "badge--info" };
+      return makeBadge("확인 대기", "info");
     case "CONFLICTED":
-      return { label: "근거 충돌 (CONFLICTED)", badgeClass: "badge--danger" };
+      return makeBadge("근거 충돌", "danger");
     case "STALE":
-      return { label: "재검토 필요 (STALE)", badgeClass: "badge--warning" };
+      return makeBadge("근거 재확인 필요", "warning");
     case "REJECTED":
-      return { label: "제외됨 (REJECTED)", badgeClass: "badge--neutral" };
+      return makeBadge("제외됨", "neutral");
     case "SUPERSEDED":
-      return { label: "대체됨 (SUPERSEDED)", badgeClass: "badge--neutral" };
+      return makeBadge("이전 버전", "neutral");
+  }
+}
+
+export function formatFactTypeLabel(factType: FactType | string): string {
+  switch (factType) {
+    case "PROBLEM":
+      return "문제";
+    case "ACTION":
+      return "수행 작업";
+    case "TECHNOLOGY":
+      return "사용 기술";
+    case "RESULT":
+      return "결과";
+    case "ROLE":
+      return "기여 역할";
+    case "METRIC":
+      return "성과 지표";
+    case "DECISION":
+      return "의사결정";
+    case "CONTRIBUTION":
+      return "기여 내역";
+    default:
+      return factType;
   }
 }
 
 export function formatAtomStatusBadge(status: ClaimAtomStatus): BadgeInfo {
   switch (status) {
     case "SUPPORTED":
-      return { label: "SUPPORTED", badgeClass: "badge--success" };
+      return makeBadge("원문 확인됨", "success");
     case "USER_CONFIRMED":
-      return { label: "USER_CONFIRMED", badgeClass: "badge--warning" };
+      return makeBadge("직접 확인", "warning");
     case "UNSUPPORTED":
-      return { label: "UNSUPPORTED", badgeClass: "badge--danger" };
+      return makeBadge("근거 부족", "danger");
     case "STALE":
-      return { label: "STALE", badgeClass: "badge--warning" };
+      return makeBadge("근거 재확인 필요", "warning");
   }
 }
 
 export function formatAtomTypeLabel(atomType: ClaimAtomType): string {
   switch (atomType) {
     case "PROBLEM":
-      return "PROBLEM (문제)";
+      return "문제";
     case "ACTION":
-      return "ACTION (조치)";
+      return "수행 작업";
     case "TECHNOLOGY":
-      return "TECHNOLOGY (기술)";
+      return "사용 기술";
     case "RESULT":
-      return "RESULT (결과)";
+      return "결과";
     case "ROLE":
-      return "ROLE (역할 · CLAIM-05)";
+      return "기여 역할";
     case "METRIC":
-      return "METRIC (지표 · CLAIM-06)";
+      return "성과 지표";
   }
 }
 
 export function formatSupportTypeBadge(supportType: SupportType): BadgeInfo {
   switch (supportType) {
     case "DIRECT":
-      return { label: "DIRECT (직접 근거)", badgeClass: "badge--success" };
+      return makeBadge("직접 근거", "success");
     case "CONTEXT":
-      return { label: "CONTEXT (참고 문맥)", badgeClass: "badge--neutral" };
+      return makeBadge("참고 문맥", "neutral");
     case "CONTRADICTS":
-      return { label: "CONTRADICTS (반증/충돌)", badgeClass: "badge--danger" };
+      return makeBadge("상충 근거", "danger");
   }
+}
+
+export function formatExportStatusBadge(status: ExportStatus): BadgeInfo {
+  switch (status) {
+    case "READY":
+    case "ACTIVE":
+      return makeBadge("사용 가능", "success");
+    case "PENDING":
+      return makeBadge("생성 중", "info");
+    case "INVALIDATED":
+      return makeBadge("재생성 필요", "warning");
+    case "FAILED":
+      return makeBadge("생성 실패", "danger");
+    case "DELETED":
+      return makeBadge("삭제됨", "neutral");
+  }
+}
+
+export function formatExportPolicyLabel(policy: ExportPolicy): string {
+  switch (policy) {
+    case "SOURCE_VERIFIED_ONLY":
+      return "원문 근거 확인 문장만 포함";
+    case "ALLOW_USER_CONFIRMED":
+      return "직접 확인 문장 포함";
+  }
+}
+
+export function formatUnitTypeLabel(unitType: string): string {
+  switch (unitType) {
+    case "DIFF_HUNK":
+      return "코드 변경 구간";
+    case "PR_BODY_SECTION":
+      return "PR 본문";
+    case "PR_TITLE":
+      return "PR 제목";
+    case "COMMIT_MESSAGE":
+      return "커밋 메시지";
+    case "REVIEW_COMMENT":
+      return "리뷰 코멘트";
+    case "ISSUE_SECTION":
+      return "이슈 내용";
+    case "FILE_SNIPPET":
+      return "파일 일부";
+    default:
+      return "원문 항목";
+  }
+}
+
+export function formatQualifierLabel(
+  kind: "completion" | "scope" | "environment",
+  value: string
+): string {
+  if (kind === "completion") {
+    switch (value) {
+      case "COMPLETED":
+        return "완료됨";
+      case "PLANNED":
+        return "예정";
+      case "NEGATED":
+        return "미수행";
+      case "TARGET_UNMET":
+        return "목표 미달";
+      default:
+        return value;
+    }
+  }
+  if (kind === "scope") {
+    switch (value) {
+      case "INDIVIDUAL":
+        return "개인 수행";
+      case "TEAM":
+        return "팀 협업";
+      case "UNSPECIFIED":
+        return "범위 미지정";
+      default:
+        return value;
+    }
+  }
+  switch (value) {
+    case "PRODUCTION":
+      return "운영 환경";
+    case "STAGING_TEST":
+      return "테스트 환경";
+    case "UNSPECIFIED":
+      return "환경 미지정";
+    default:
+      return value;
+  }
+}
+
+export function formatClaimAtomCountsSummary(item: {
+  atom_count: number;
+  supported_atom_count: number;
+  user_confirmed_atom_count: number;
+  unsupported_atom_count: number;
+  stale_atom_count: number;
+}): string {
+  const parts: string[] = [`세부 항목 ${item.atom_count}개`];
+  if (item.supported_atom_count > 0) {
+    parts.push(`원문 확인 ${item.supported_atom_count}개`);
+  }
+  if (item.user_confirmed_atom_count > 0) {
+    parts.push(`직접 확인 ${item.user_confirmed_atom_count}개`);
+  }
+  if (item.unsupported_atom_count > 0) {
+    parts.push(`근거 부족 ${item.unsupported_atom_count}개`);
+  }
+  if (item.stale_atom_count > 0) {
+    parts.push(`재확인 필요 ${item.stale_atom_count}개`);
+  }
+  return parts.join(" · ");
+}
+
+export function formatAtomBlockReason(atom: ClaimAtomDetailItem): string | null {
+  if (atom.status !== "UNSUPPORTED" && atom.status !== "STALE") {
+    return null;
+  }
+  const typeLabel = formatAtomTypeLabel(atom.atom_type);
+  if (atom.status === "UNSUPPORTED") {
+    if (atom.atom_type === "ROLE") {
+      return `항목 ${atom.ordinal}(${typeLabel})의 역할 범위를 뒷받침하는 직접 원문 근거와 작성자 확인 정보가 부족합니다.`;
+    }
+    return `항목 ${atom.ordinal}(${typeLabel})을 뒷받침하는 확인된 근거가 없습니다.`;
+  }
+  if (atom.atom_type === "METRIC") {
+    return `항목 ${atom.ordinal}(${typeLabel})의 필수 측정 요소가 부족하거나 연결된 원문이 변경되어 다시 확인해야 합니다.`;
+  }
+  return `항목 ${atom.ordinal}(${typeLabel})의 연결 원문이 변경되어 다시 확인해야 합니다.`;
 }
 
 // =============================================================================
@@ -238,6 +422,7 @@ export interface WorkspaceMutationGate {
   canEnter: boolean;
   mutationsLocked: boolean;
   lockReason: string | null;
+  technicalNotice: string | null;
   lockCode: "OK" | "IMPORT_NOT_READY" | "POLICY_BLOCKED" | "DELETION_PENDING";
 }
 
@@ -250,8 +435,8 @@ export function evaluateWorkspaceGuard(
       mutationsLocked: true,
       lockCode: "IMPORT_NOT_READY",
       lockReason:
-        guard.notice ??
-        "완료된 최초 가져오기(SUCCESS · import_ready=true) 이후에만 Grounded Claim Review를 사용할 수 있습니다.",
+        "프로젝트 가져오기가 정상 완료된 이후에 성과 문장 및 근거 검토를 이용할 수 있습니다.",
+      technicalNotice: guard.notice ?? null,
     };
   }
   if (guard.policy_status === "DELETION_PENDING") {
@@ -260,8 +445,8 @@ export function evaluateWorkspaceGuard(
       mutationsLocked: true,
       lockCode: "DELETION_PENDING",
       lockReason:
-        guard.notice ??
-        "삭제 펜스(DELETION_PENDING · OD-003)가 활성화되어 모든 Fact/Claim 변경·승인·Export 및 원문 열람이 즉시 잠겼습니다.",
+        "데이터 삭제가 진행 중이어서 편집·승인·내보내기 및 원문 열람이 일시 잠겼습니다.",
+      technicalNotice: guard.notice ?? null,
     };
   }
   if (
@@ -273,8 +458,8 @@ export function evaluateWorkspaceGuard(
       mutationsLocked: true,
       lockCode: "POLICY_BLOCKED",
       lockReason:
-        guard.notice ??
-        "공개 정책 차단(POLICY_BLOCKED · 원본 삭제 아님)으로 모든 Fact/Claim 변경·승인·Export 및 원문 열람이 즉시 잠겼습니다.",
+        "저장소 공개 설정 변경 또는 접근 권한 회수로 편집·승인·내보내기 및 원문 열람이 제한되었습니다.",
+      technicalNotice: guard.notice ?? null,
     };
   }
   return {
@@ -282,11 +467,12 @@ export function evaluateWorkspaceGuard(
     mutationsLocked: false,
     lockCode: "OK",
     lockReason: null,
+    technicalNotice: null,
   };
 }
 
 // =============================================================================
-// Approval Gate Evaluation (T-406)
+// Approval Gate Evaluation
 // =============================================================================
 
 export interface ClaimApprovalGateResult {
@@ -294,6 +480,7 @@ export interface ClaimApprovalGateResult {
   requiresUserConfirmedAck: boolean;
   needsRevalidation: boolean;
   blockReasons: string[];
+  technicalBlockReasons: string[];
   perAtomBlockReasons: Array<{
     atom_id: string;
     ordinal: number;
@@ -319,16 +506,15 @@ export function evaluateClaimApprovalGate(
   const perAtomBlockReasons: ClaimApprovalGateResult["perAtomBlockReasons"] = [];
   for (const atom of claim.atoms) {
     if (atom.status === "UNSUPPORTED" || atom.status === "STALE") {
+      const reason =
+        formatAtomBlockReason(atom) ??
+        `항목 ${atom.ordinal}(${formatAtomTypeLabel(atom.atom_type)})의 근거를 다시 확인해야 합니다.`;
       perAtomBlockReasons.push({
         atom_id: atom.atom_id,
         ordinal: atom.ordinal,
         atom_type: atom.atom_type,
         status: atom.status,
-        reason:
-          atom.block_reason ??
-          (atom.status === "UNSUPPORTED"
-            ? `Atom #${atom.ordinal} (${atom.atom_type})에 유효한 DIRECT/USER_CONFIRMED 근거가 없습니다.`
-            : `Atom #${atom.ordinal} (${atom.atom_type})의 하위 근거가 만료(STALE)되어 재검증이 필요합니다.`),
+        reason,
       });
     }
   }
@@ -339,41 +525,41 @@ export function evaluateClaimApprovalGate(
     claim.user_confirmed_atom_count > 0;
 
   const blockReasons: string[] = [];
+  const technicalBlockReasons: string[] = [...claim.approval_block_reasons];
+
+  for (const atom of claim.atoms) {
+    if (atom.block_reason && !technicalBlockReasons.includes(atom.block_reason)) {
+      technicalBlockReasons.push(atom.block_reason);
+    }
+  }
 
   if (options.workspaceMutationsLocked) {
     blockReasons.push(
-      "정책 차단 또는 삭제 펜스(POLICY_BLOCKED / DELETION_PENDING)로 승인할 수 없습니다."
+      "저장소 접근 제한 또는 삭제 진행 중에는 문장을 승인할 수 없습니다."
     );
   }
   if (claim.status === "APPROVED") {
-    blockReasons.push("이미 승인(APPROVED)된 Claim입니다.");
+    blockReasons.push("이미 승인된 성과 문장입니다.");
   }
   if (claim.status === "REJECTED" || claim.status === "SUPERSEDED") {
     blockReasons.push(
-      `현재 워크플로 상태(${claim.status})에서는 승인할 수 없습니다.`
+      `현재 상태(${formatClaimStatusBadge(claim.status).label})에서는 승인할 수 없습니다.`
     );
   }
   if (needsRevalidation) {
     blockReasons.push(
-      "편집 또는 변경 후 재검증 필요(Needs Revalidation): 먼저 'Run Atomization & Support Validation'을 실행하세요."
+      "문장이 수정되었거나 원문이 변경되었습니다. 먼저 '원문 근거 다시 확인'을 실행해 주세요."
     );
-  }
-  if (!claim.approvable) {
-    for (const reason of claim.approval_block_reasons) {
-      if (!blockReasons.includes(reason)) {
-        blockReasons.push(reason);
-      }
-    }
-    if (claim.approval_block_reasons.length === 0 && !needsRevalidation) {
-      blockReasons.push(
-        "서버 승인 가능 조건(approvable=true)을 만족하지 않아 승인할 수 없습니다."
-      );
-    }
   }
   for (const item of perAtomBlockReasons) {
     if (!blockReasons.includes(item.reason)) {
       blockReasons.push(item.reason);
     }
+  }
+  if (!claim.approvable && blockReasons.length === 0) {
+    blockReasons.push(
+      "승인에 필요한 원문 근거 조건을 아직 충족하지 못했습니다."
+    );
   }
 
   const ackSatisfied =
@@ -392,18 +578,20 @@ export function evaluateClaimApprovalGate(
     requiresUserConfirmedAck,
     needsRevalidation,
     blockReasons,
+    technicalBlockReasons,
     perAtomBlockReasons,
   };
 }
 
 // =============================================================================
-// CLAIM-06 6-Element Metric Pills & CLAIM-05 Role Grounding
+// 6-Element Metric Pills & Role Grounding
 // =============================================================================
 
 export interface MetricPillItem {
   key: keyof MetricDetailsDto;
   label: string;
   value: string | null;
+  displayValue: string | null;
   present: boolean;
 }
 
@@ -432,12 +620,12 @@ export function extractMetricSixElementPills(
   };
 
   const fields: Array<{ key: keyof MetricDetailsDto; label: string }> = [
-    { key: "value", label: "수치 (value)" },
-    { key: "unit", label: "단위 (unit)" },
-    { key: "period", label: "기간 (period)" },
-    { key: "source_basis", label: "측정 근거 (source_basis)" },
-    { key: "environment_scope", label: "환경 (environment_scope)" },
-    { key: "measurement_scope", label: "측정 범위 (measurement_scope)" },
+    { key: "value", label: "수치" },
+    { key: "unit", label: "단위" },
+    { key: "period", label: "기간" },
+    { key: "source_basis", label: "측정 근거" },
+    { key: "environment_scope", label: "환경" },
+    { key: "measurement_scope", label: "측정 범위" },
   ];
 
   const pills: MetricPillItem[] = fields.map(({ key, label }) => {
@@ -445,7 +633,13 @@ export function extractMetricSixElementPills(
     const present =
       value !== null &&
       !(key === "environment_scope" && value === "UNSPECIFIED");
-    return { key, label, value, present };
+    const displayValue =
+      !present || value === null
+        ? null
+        : key === "environment_scope"
+          ? formatQualifierLabel("environment", value)
+          : value;
+    return { key, label, value, displayValue, present };
   });
 
   const completeCount = pills.filter((p) => p.present).length;
@@ -456,11 +650,42 @@ export function extractMetricSixElementPills(
   };
 }
 
+function formatRoleLabel(role: string): string {
+  switch (role) {
+    case "IMPLEMENTED":
+      return "직접 구현";
+    case "ARCHITECTED":
+      return "아키텍처 설계";
+    case "REVIEWED":
+      return "코드 리뷰";
+    case "LED":
+      return "주도";
+    default:
+      return role;
+  }
+}
+
+function formatIdentityStatusLabel(identityStatus: string): string {
+  switch (identityStatus) {
+    case "VERIFIED_PERSON":
+      return "작성자 본인 확인됨";
+    case "CONFLICTED":
+      return "작성자 정보 충돌";
+    case "HEURISTIC":
+      return "추정 작성자";
+    default:
+      return identityStatus;
+  }
+}
+
 export function extractRoleGroundingSummary(atom: ClaimAtomDetailItem): {
   roleLabel: string;
+  roleDisplay: string;
   identityStatus: string;
+  identityDisplay: string;
   sourceVerifiedEligible: boolean;
   note: string;
+  technicalNote: string | null;
 } | null {
   if (atom.atom_type !== "ROLE" && !atom.role_grounding) {
     return null;
@@ -468,27 +693,40 @@ export function extractRoleGroundingSummary(atom: ClaimAtomDetailItem): {
   const rg = atom.role_grounding;
   const roleLabel = rg?.role ?? "IMPLEMENTED";
   const identityStatus = rg?.identity_status ?? "VERIFIED_PERSON";
-  const sourceVerifiedEligible = rg?.can_support_source_verified ?? atom.status === "SUPPORTED";
-  const note =
-    rg?.note ??
-    (sourceVerifiedEligible
-      ? "CLAIM-05: 활성 VERIFIED PERSON 신원 및 DIRECT SUPPORTED Fact에 의해 역할이 뒷받침됩니다."
-      : "CLAIM-05: 신원 미확정(HEURISTIC/CONFLICTED) 또는 직접 역할 근거 부족으로 SOURCE_VERIFIED로 승격할 수 없습니다.");
+  const sourceVerifiedEligible =
+    rg?.can_support_source_verified ?? atom.status === "SUPPORTED";
+
+  let note: string;
+  if (sourceVerifiedEligible) {
+    note =
+      "작성자 본인 신원과 직접 원문 근거를 통해 기여 역할이 확인되었습니다.";
+  } else if (atom.status === "USER_CONFIRMED") {
+    note =
+      "사용자가 직접 확인한 역할 근거이며 원문 자동 확인 등급으로 자동 승격되지 않습니다.";
+  } else {
+    note =
+      "작성자 신원이 불확실하거나 역할 범위를 뒷받침하는 직접 원문 근거가 부족합니다.";
+  }
+
   return {
     roleLabel,
+    roleDisplay: formatRoleLabel(roleLabel),
     identityStatus,
+    identityDisplay: formatIdentityStatusLabel(identityStatus),
     sourceVerifiedEligible,
     note,
+    technicalNote: rg?.note ?? null,
   };
 }
 
 // =============================================================================
-// Plan C Ephemeral Source Viewer 6-State Classifier
+// Ephemeral Source Viewer 6-State Classifier (Memory-only Refetch)
 // =============================================================================
 
 export interface EphemeralViewerViewModel {
   uiState: EphemeralViewerUiState;
   badgeLabel: string;
+  tone: SemanticBadgeTone;
   badgeClass: string;
   bannerTone: "info" | "success" | "warning" | "danger" | "neutral";
   headline: string;
@@ -504,12 +742,13 @@ export function buildEphemeralViewerStateFromSuccess(
 ): EphemeralViewerViewModel {
   return {
     uiState: "MATCHED",
-    badgeLabel: "일치 확인 (MATCHED)",
+    badgeLabel: "원문 일치 확인",
+    tone: "success",
     badgeClass: "badge--success",
     bannerTone: "success",
-    headline: "원본 리비전 해시 및 위치(cm-locator-v1) 일치 확인 — 메모리 전용 표시",
+    headline: "저장소 원문과 대조하여 일치함을 확인했습니다",
     explanation:
-      "이 원문은 Plan C(ADR-013)에 따라 React 컴포넌트 메모리에만 임시 유지되며 localStorage, sessionStorage, URL 또는 콘솔 로그에 저장되지 않습니다.",
+      "이 원문은 지금 화면 메모리에만 잠시 표시되며 서버 데이터베이스, 브라우저 저장소, 주소창 또는 로그에 남지 않습니다.",
     canRetry: false,
     resolution: response.source_resolution,
     content: response.content,
@@ -533,16 +772,15 @@ export function buildEphemeralViewerStateFromError(
       status === "INVALID_LOCATOR" || error.code === "SOURCE_LOCATOR_INVALID";
     return {
       uiState: "CHANGED",
-      badgeLabel: isLocator
-        ? "위치 변경/불일치 (INVALID_LOCATOR)"
-        : "원문 변경 감지 (REVISION_MISMATCH)",
+      badgeLabel: isLocator ? "원문 위치 변경" : "원문 변경 감지",
+      tone: "warning",
       badgeClass: "badge--warning",
       bannerTone: "warning",
       headline: isLocator
-        ? "저장된 스팬 위치(cm-locator-v1)가 현재 원문 구조와 일치하지 않습니다"
-        : "현재 GitHub 원문이 과거 관측 리비전 해시와 달라졌습니다 (드리프트 감지)",
+        ? "저장소 원문 구조가 바뀌어 기존 위치에서 내용을 찾을 수 없습니다"
+        : "현재 저장소 원문이 처음 확인한 시점과 달라졌습니다",
       explanation:
-        "이는 과거 관측 시점 대비 현재 원문이 변경되었음을 뜻하며, 과거 기록이 허위이거나 사용자가 삭제했다는 의미가 아닙니다. 역사적 리비전 해시는 덮어쓰지 않고 보존됩니다.",
+        "과거 확인 시점 이후 원문이 수정되었음을 뜻하며, 과거 기록이 허위이거나 사용자가 삭제했다는 의미가 아닙니다. 기존 확인 기록은 덮어쓰지 않고 보존됩니다.",
       canRetry: false,
       resolution: sr,
       content: null,
@@ -557,13 +795,13 @@ export function buildEphemeralViewerStateFromError(
   ) {
     return {
       uiState: "POLICY_BLOCKED",
-      badgeLabel: "정책 차단 (POLICY_BLOCKED)",
+      badgeLabel: "원문 열람 제한",
+      tone: "danger",
       badgeClass: "badge--danger",
       bannerTone: "danger",
-      headline: "공개 정책 변경·권한 회수 또는 삭제 펜스로 원문 열람이 차단되었습니다",
+      headline: "저장소 공개 설정 변경·권한 회수 또는 삭제 진행으로 원문을 열람할 수 없습니다",
       explanation:
-        error.message ||
-        "원문 재조회 전 정책 펜스에서 차단되었습니다(원본 삭제와 별도). 메타데이터만 안전하게 표시합니다.",
+        "접근 정책에 따라 원문 조회가 제한되었습니다. 원본 삭제와는 별개이며 요약 출처 정보만 안전하게 표시합니다.",
       canRetry: false,
       resolution: sr,
       content: null,
@@ -578,13 +816,13 @@ export function buildEphemeralViewerStateFromError(
   ) {
     return {
       uiState: "LIMIT",
-      badgeLabel: "조회 한도 초과 (PARTIAL_WITH_LIMIT)",
+      badgeLabel: "조회 한도 초과",
+      tone: "warning",
       badgeClass: "badge--warning",
       bannerTone: "warning",
-      headline: "원문 조회 크기 또는 요청 예산 한도에 도달하여 임의 절단 없이 중단했습니다",
+      headline: "원문 크기가 크거나 조회 한도에 도달해 내용을 표시하지 않았습니다",
       explanation:
-        error.message ||
-        "무음 절단(silent truncation)을 방지하기 위해 원문을 표시하지 않았습니다. 출처 위치 메타데이터와 해시는 계속 확인할 수 있습니다.",
+        "내용이 임의로 잘리는 것을 방지하기 위해 원문 표시를 중단했습니다. 출처 위치 정보는 계속 확인할 수 있습니다.",
       canRetry: false,
       resolution: sr,
       content: null,
@@ -599,19 +837,18 @@ export function buildEphemeralViewerStateFromError(
 
   return {
     uiState: "UNAVAILABLE",
-    badgeLabel: retryable
-      ? "일시적 조회 불가 (UNAVAILABLE · 재시도 가능)"
-      : "공급자 응답 없음 (UNAVAILABLE · 404/410)",
+    badgeLabel: retryable ? "일시적 조회 불가" : "원문을 찾을 수 없음",
+    tone: "neutral",
     badgeClass: "badge--neutral",
     bannerTone: "neutral",
     headline: retryable
-      ? "원본 공급자 일시 오류(429/503/시간 초과)로 지금 원문을 가져올 수 없습니다"
-      : "현재 공급자에서 해당 객체를 조회할 수 없습니다 (404/410 — 사용자 삭제나 허위 단정 아님)",
+      ? "일시적인 응답 지연으로 지금 원문을 가져올 수 없습니다"
+      : "현재 저장소에서 해당 원문을 찾을 수 없습니다",
     explanation: retryable
-      ? "일시적인 네트워크 또는 공급자 제한입니다. 과거 기록의 진실성이나 사용자 삭제를 의미하지 않으며 잠시 후 다시 시도할 수 있습니다."
+      ? "일시적인 네트워크 또는 공급자 제한입니다. 과거 기록의 사실 여부나 사용자 삭제를 의미하지 않으며 잠시 후 다시 시도할 수 있습니다."
       : isProviderNotFound
-        ? "공급자 측 404/410 응답은 권한 변경·리포지토리 이동·히스토리 재작성 등 여러 원인이 있을 수 있으므로 사용자 삭제(OD-003)나 과거 사실의 허위로 분류하지 않습니다."
-        : error.message,
+        ? "권한 변경, 저장소 이동, 커밋 이력 변경 등 여러 원인이 있을 수 있으므로 사용자 삭제나 과거 기록의 허위로 분류하지 않습니다."
+        : "현재 원문을 불러올 수 없습니다. 잠시 후 다시 확인해 주세요.",
     canRetry: retryable,
     resolution: sr,
     content: null,
@@ -639,7 +876,7 @@ export function evaluateExportSelection(
     return {
       valid: false,
       eligibleClaims: [],
-      ineligibleReason: "Export할 승인(APPROVED) Claim을 1개 이상 선택하세요.",
+      ineligibleReason: "내보낼 승인 문장을 1개 이상 선택해 주세요.",
       requiresLimitationNotice: false,
       limitationNotice: null,
     };
@@ -650,7 +887,7 @@ export function evaluateExportSelection(
     return {
       valid: false,
       eligibleClaims: [],
-      ineligibleReason: `승인되지 않은 Claim(${nonApproved.map((c) => c.claim_id).join(", ")})은 Export할 수 없습니다.`,
+      ineligibleReason: `승인되지 않은 문장 ${nonApproved.length}건은 내보낼 수 없습니다.`,
       requiresLimitationNotice: false,
       limitationNotice: null,
     };
@@ -669,7 +906,7 @@ export function evaluateExportSelection(
     return {
       valid: false,
       eligibleClaims: [],
-      ineligibleReason: "미검증(UNVERIFIED) Claim은 Export에 포함할 수 없습니다.",
+      ineligibleReason: "근거 재확인이 필요한 문장은 내보내기에 포함할 수 없습니다.",
       requiresLimitationNotice: false,
       limitationNotice: null,
     };
@@ -680,7 +917,7 @@ export function evaluateExportSelection(
       valid: false,
       eligibleClaims: [],
       ineligibleReason:
-        "기본 정책(SOURCE_VERIFIED_ONLY)에서는 USER_CONFIRMED / MIXED Claim을 포함할 수 없습니다. 포함하려면 ALLOW_USER_CONFIRMED 정책을 명시적으로 선택하세요.",
+        "기본 정책에서는 원문 근거가 확인된 문장만 포함할 수 있습니다. 직접 확인 문장을 포함하려면 내보내기 정책을 변경해 주세요.",
       requiresLimitationNotice: false,
       limitationNotice: null,
     };
@@ -695,7 +932,7 @@ export function evaluateExportSelection(
     ineligibleReason: null,
     requiresLimitationNotice,
     limitationNotice: requiresLimitationNotice
-      ? "한계 고지: 선택된 항목 중 사용자 확인(USER_CONFIRMED/MIXED) 근거에 의존하는 Claim이 포함됩니다. Export 매니페스트에 해당 검증 수준과 비인용 출처 메타데이터(URL · locator · hash · observed_at · checked_at)가 함께 기록됩니다."
+      ? "안내: 선택한 항목에 직접 확인 근거에 기반한 문장이 포함되어 있습니다. 내보내기 결과에 검증 등급과 출처 위치 정보가 함께 기록됩니다."
       : null,
   };
 }

@@ -8,6 +8,7 @@ import type {
 import {
   computeActiveTopLevelCount,
   formatAnchorModeBadge,
+  formatEventStatusLabel,
   REVIEW_FLAG_CATALOG,
   validateMergeSelection,
   validateSplitPartitions,
@@ -123,7 +124,7 @@ describe("Event Inbox entry gate (Product Spec §5)", () => {
 });
 
 describe("Event Review domain presenters & validators", () => {
-  it("defines all 7 deterministic review_flags with Korean labels and descriptions", () => {
+  it("defines all 7 deterministic review_flags with everyday Korean labels and descriptions", () => {
     const all7: ReviewFlagCode[] = [
       "AMBIGUOUS_AUTHOR_IDENTITY",
       "DIRECT_COMMIT_ASSOCIATION_CONFIRMATION_NEEDED",
@@ -138,7 +139,46 @@ describe("Event Review domain presenters & validators", () => {
       expect(REVIEW_FLAG_CATALOG[code].code).toBe(code);
       expect(REVIEW_FLAG_CATALOG[code].label.length).toBeGreaterThan(3);
       expect(REVIEW_FLAG_CATALOG[code].description.length).toBeGreaterThan(10);
+      expect(REVIEW_FLAG_CATALOG[code].description).not.toContain("NO_MATCH_OBSERVED");
+      expect(REVIEW_FLAG_CATALOG[code].description).not.toContain("CONTEXT_ONLY");
     }
+  });
+
+  it("maps statuses and anchor modes to everyday Korean labels without raw enum codes", () => {
+    expect(formatEventStatusLabel("CANDIDATE").label).toBe("검토 대기");
+    expect(formatEventStatusLabel("CONFIRMED").label).toBe("확정됨");
+    expect(formatEventStatusLabel("REJECTED").label).toBe("제외됨");
+    expect(formatEventStatusLabel("SUPERSEDED").label).toBe("통합·대체됨");
+    expect(formatEventStatusLabel("STALE").label).toBe("재확인 필요");
+
+    expect(
+      formatAnchorModeBadge({
+        anchor_mode: "PR",
+        composite_summary: null,
+        direct_commit_badge: null,
+      }).label
+    ).toBe("Pull Request 기반");
+    expect(
+      formatAnchorModeBadge({
+        anchor_mode: "DIRECT_COMMIT",
+        composite_summary: null,
+        direct_commit_badge: null,
+      }).label
+    ).toBe("커밋 이력 기반");
+    expect(
+      formatAnchorModeBadge({
+        anchor_mode: "USER_COMPOSITE",
+        composite_summary: null,
+        direct_commit_badge: null,
+      }).label
+    ).toBe("직접 묶은 활동");
+    expect(
+      formatAnchorModeBadge({
+        anchor_mode: "PR_SEGMENT",
+        composite_summary: null,
+        direct_commit_badge: null,
+      }).label
+    ).toBe("Pull Request 분할");
   });
 
   it("counts USER_COMPOSITE as exactly 1 logical Event and excludes SUPERSEDED members (EV-010)", async () => {
@@ -155,12 +195,10 @@ describe("Event Review domain presenters & validators", () => {
     const composite = allList.data.items.find(
       (i) => i.anchor_mode === "USER_COMPOSITE"
     )!;
-    expect(formatAnchorModeBadge(composite).label).toBe("2개 Event를 사용자가 병합");
+    expect(formatAnchorModeBadge(composite).label).toBe("직접 묶은 활동");
 
     const dc = allList.data.items.find((i) => i.event_id === "evt_dc_215")!;
-    expect(formatAnchorModeBadge(dc).label).toBe(
-      "PR 없음 · default branch 직접 반영"
-    );
+    expect(formatAnchorModeBadge(dc).label).toBe("커밋 이력 기반");
     expect(dc.direct_commit_badge?.default_branch).toBe("trunk");
   });
 
@@ -206,7 +244,7 @@ describe("Event Review domain presenters & validators", () => {
     );
     expect(cannotLink.valid).toBe(false);
     expect(cannotLink.code).toBe("CANNOT_LINK_CONFLICT");
-    expect(cannotLink.reason).toContain("CANNOT_LINK");
+    expect(cannotLink.reason).toContain("분리 유지 규칙");
   });
 
   it("validates disjoint non-empty split partitions strictly against MUST_LINK evidence IDs", () => {

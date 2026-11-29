@@ -1,7 +1,9 @@
 "use client";
 
 import React, { useState } from "react";
+import { ChevronDown, ChevronUp } from "lucide-react";
 import type { ClaimReviewAdapter } from "@/adapters/claim-review-adapter";
+import { Badge, Button, InfoTooltip } from "@/components/ui";
 import type {
   ClaimDetailResponse,
   ClaimSupportsResponse,
@@ -9,20 +11,18 @@ import type {
 import {
   extractMetricSixElementPills,
   extractRoleGroundingSummary,
+  formatAtomBlockReason,
   formatAtomStatusBadge,
   formatAtomTypeLabel,
   formatFactStatusBadge,
+  formatFactTypeLabel,
   formatSupportTypeBadge,
 } from "@/domain/claim-review-presenter";
 import { EphemeralSourceViewer } from "./EphemeralSourceViewer";
 
 /**
- * Interactive 5-level Provenance Citation Drill-Down:
- * Claim -> Claim Atom (CLAIM-05 role / CLAIM-06 6-element metric)
- *       -> Canonical Fact (DIRECT | CONTEXT | CONTRADICTS)
- *       -> Content Unit (cm-locator-v1 line/char span & span_sha256)
- *       -> Source Object Revision (revision_content_hash, observed_at vs last_verified_at vs checked_at)
- *       + Plan C Ephemeral Source Viewer (memory-only on demand).
+ * Interactive Provenance Citation Drill-Down:
+ * Claim -> Claim Item -> Key Fact -> Source Unit + Ephemeral Source Viewer.
  */
 
 interface ClaimProvenanceDrilldownProps {
@@ -66,24 +66,26 @@ export function ClaimProvenanceDrilldown({
     >
       <div className="subcard__header">
         <div>
-          <h4 id="provenance-drilldown-heading" className="subcard__title">
-            근거 체인 드릴다운 (Claim → Atom → Fact → Content Unit → Source Revision)
-          </h4>
+          <div className="section-header__title-wrap">
+            <h4 id="provenance-drilldown-heading" className="subcard__title">
+              세부 근거 확인
+            </h4>
+            <InfoTooltip
+              label="세부 근거 확인 안내"
+              content="성과 문장을 구성하는 각 세부 항목이 어떤 핵심 사실과 실제 저장소 원문에 연결되어 있는지 단계별로 확인할 수 있습니다. 원문은 저장하지 않으며 필요할 때만 실시간으로 대조합니다."
+            />
+          </div>
           <p className="field-help">
-            메타데이터만으로 전체 근거 구조를 검증할 수 있으며, 필요 시 각 Content
-            Unit에서 <code className="mono">View Ephemeral Source</code>를 눌러
-            실시간 해시 검증 원문을 메모리 전용으로 열람합니다.
+            항목별 연결 근거를 펼치고, 필요할 때 &apos;원문 보기&apos;로 실제
+            저장소 내용을 실시간 대조할 수 있습니다.
           </p>
         </div>
-        <span className="badge badge--neutral mono">
-          epoch #{claim.support_graph_epoch} · last_verified_at:{" "}
-          {claim.last_verified_at ?? "미검증"}
-        </span>
+        <Badge tone="neutral">세부 항목 {claim.atoms.length}개</Badge>
       </div>
 
       {isLoadingSupports && !supports && (
         <p className="field-help" role="status">
-          Claim 근거 그래프(/supports)를 불러오는 중...
+          연결된 근거 정보를 불러오는 중입니다...
         </p>
       )}
 
@@ -93,6 +95,7 @@ export function ClaimProvenanceDrilldown({
           const isOpen = Boolean(expandedAtomIds[atom.atom_id]);
           const atomSupports = supportsByAtomId.get(atom.atom_id)?.supports ?? [];
           const roleSummary = extractRoleGroundingSummary(atom);
+          const atomBlockReason = formatAtomBlockReason(atom);
           const metricInfo =
             atom.atom_type === "METRIC"
               ? extractMetricSixElementPills(atom.metric_details)
@@ -108,90 +111,100 @@ export function ClaimProvenanceDrilldown({
             >
               <div className="atom-card__header">
                 <div className="status-banner__badges">
-                  <span className="badge badge--neutral mono">
-                    Atom #{atom.ordinal} · {formatAtomTypeLabel(atom.atom_type)}
-                  </span>
-                  <span
-                    className={`badge ${atomStatusBadge.badgeClass} mono`}
+                  <Badge tone="neutral">
+                    항목 {atom.ordinal} · {formatAtomTypeLabel(atom.atom_type)}
+                  </Badge>
+                  <Badge
+                    tone={atomStatusBadge.tone}
                     data-testid={`atom-status-${atom.atom_id}`}
                   >
                     {atomStatusBadge.label}
-                  </span>
-                  <span className="badge badge--neutral mono">
-                    연결 Fact {atomSupports.length}건
-                  </span>
+                  </Badge>
+                  <Badge tone="neutral">연결 근거 {atomSupports.length}건</Badge>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--sm"
+                <Button
+                  variant="ghost"
+                  size="sm"
                   data-testid={`toggle-atom-${atom.atom_id}`}
                   aria-expanded={isOpen}
                   onClick={() => toggleAtom(atom.atom_id)}
                 >
-                  {isOpen ? "드릴다운 접기" : "근거 체인 펼치기"}
-                </button>
+                  {isOpen ? (
+                    <>
+                      <ChevronUp className="ui-icon-xs" aria-hidden="true" />
+                      근거 접기
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="ui-icon-xs" aria-hidden="true" />
+                      근거 펼치기
+                    </>
+                  )}
+                </Button>
               </div>
 
               <p className="atom-card__text">{atom.atom_text}</p>
 
               {/* Per-atom block reason */}
-              {atom.block_reason && (
+              {atomBlockReason && (
                 <p
                   className="inline-alert inline-alert--danger"
                   data-testid={`atom-block-reason-${atom.atom_id}`}
                 >
-                  {atom.block_reason}
+                  {atomBlockReason}
                 </p>
               )}
 
-              {/* CLAIM-05 Role Grounding Pill */}
+              {/* Role Grounding Pill */}
               {roleSummary && (
                 <div
                   className="grounding-callout"
                   data-testid={`atom-role-grounding-${atom.atom_id}`}
                 >
                   <div className="status-banner__badges">
-                    <span
-                      className={`badge ${
-                        roleSummary.sourceVerifiedEligible
-                          ? "badge--success"
-                          : "badge--warning"
-                      } mono`}
+                    <Badge
+                      tone={
+                        roleSummary.sourceVerifiedEligible ? "success" : "warning"
+                      }
                     >
-                      CLAIM-05 역할: {roleSummary.roleLabel} · 신원:{" "}
-                      {roleSummary.identityStatus}
-                    </span>
+                      기여 역할: {roleSummary.roleDisplay} ·{" "}
+                      {roleSummary.identityDisplay}
+                    </Badge>
                   </div>
                   <p className="field-help">{roleSummary.note}</p>
                 </div>
               )}
 
-              {/* CLAIM-06 6-Element Metric Pills */}
+              {/* 6-Element Metric Pills */}
               {metricInfo && (
                 <div
                   className="metric-pills-box"
                   data-testid={`atom-metric-pills-${atom.atom_id}`}
                 >
-                  <p className="field-label">
-                    CLAIM-06 6요소 지표 검증 ({metricInfo.completeCount}/6)
-                  </p>
+                  <div className="section-header__title-wrap">
+                    <p className="field-label" style={{ margin: 0 }}>
+                      성과 지표 근거 요소 ({metricInfo.completeCount}/6)
+                    </p>
+                    <InfoTooltip
+                      label="성과 지표 근거 요소 안내"
+                      content="수치·단위·기간·측정 근거·환경·측정 범위의 6가지 요소가 원문에서 확인되어야 수치 성과로 인정됩니다."
+                    />
+                  </div>
                   <div className="metric-pills-row">
                     {metricInfo.pills.map((pill) => (
-                      <span
+                      <Badge
                         key={pill.key}
-                        className={`badge ${
-                          pill.present ? "badge--success" : "badge--danger"
-                        } mono`}
+                        tone={pill.present ? "success" : "danger"}
                         data-testid={`metric-pill-${atom.atom_id}-${pill.key}`}
                       >
-                        {pill.key}: {pill.value ?? "누락"}
-                      </span>
+                        {pill.label}: {pill.displayValue ?? "미기재"}
+                      </Badge>
                     ))}
                   </div>
                 </div>
               )}
 
-              {/* Expanded Level 3 -> 4 -> 5: Fact -> Content Unit -> Source Object Revision */}
+              {/* Expanded Provenance Tree: Fact -> Source Unit -> Ephemeral Viewer */}
               {isOpen && (
                 <div
                   className="provenance-tree"
@@ -202,8 +215,8 @@ export function ClaimProvenanceDrilldown({
                       className="inline-alert inline-alert--danger"
                       data-testid={`atom-no-supports-${atom.atom_id}`}
                     >
-                      이 Atom을 뒷받침하는 Canonical Fact 링크가 없습니다. 편집 후
-                      재검증하거나 과장된 표현을 제거해야 승인할 수 있습니다.
+                      이 항목을 뒷받침하는 핵심 사실이 연결되지 않았습니다. 문구를
+                      다듬거나 과장된 표현을 줄인 뒤 근거를 다시 확인해 주세요.
                     </div>
                   ) : (
                     atomSupports.map((link) => {
@@ -217,26 +230,27 @@ export function ClaimProvenanceDrilldown({
                           data-testid={`provenance-fact-${link.fact.fact_id}`}
                         >
                           <div className="status-banner__badges">
-                            <span className={`badge ${linkBadge.badgeClass}`}>
+                            <Badge tone={linkBadge.tone}>
                               {linkBadge.label}
-                            </span>
-                            <span className={`badge ${factBadge.badgeClass}`}>
-                              Fact: {factBadge.label}
-                            </span>
-                            <span className="badge badge--neutral mono">
-                              {link.fact.fact_id} · v{link.fact.version} ·{" "}
-                              {link.fact.fact_type}
-                            </span>
+                            </Badge>
+                            <Badge tone={factBadge.tone}>
+                              {factBadge.label}
+                            </Badge>
+                            <Badge tone="neutral">
+                              {formatFactTypeLabel(link.fact.fact_type)} · v
+                              {link.fact.version}
+                            </Badge>
                           </div>
 
                           <p className="provenance-fact-node__text">
-                            <strong className="mono">{link.fact.predicate}</strong>:{" "}
                             {link.fact.object_text}
                           </p>
 
-                          {/* Level 4 & 5: Content Unit + Source Object Revision + Ephemeral Viewer */}
+                          {/* Connected Source Units + Ephemeral Source Viewer */}
                           {link.fact_supports.map((fs) => {
-                            const fsBadge = formatSupportTypeBadge(fs.support_type);
+                            const fsBadge = formatSupportTypeBadge(
+                              fs.support_type
+                            );
                             return (
                               <div
                                 key={fs.fact_support_id}
@@ -244,53 +258,13 @@ export function ClaimProvenanceDrilldown({
                                 data-testid={`provenance-unit-${fs.content_unit_id}`}
                               >
                                 <div className="status-banner__badges">
-                                  <span className={`badge ${fsBadge.badgeClass}`}>
-                                    FactSupport: {fsBadge.label}
-                                  </span>
-                                  <span className="badge badge--neutral mono">
-                                    {fs.unit_type} · {fs.locator?.schema ?? "cm-locator-v1"}
-                                  </span>
-                                  <span className="badge badge--neutral mono">
-                                    rev: {fs.source_object_revision_id ?? "N/A"}
-                                    {fs.revision_is_tombstone ? " (TOMBSTONE)" : ""}
-                                  </span>
-                                  {fs.last_resolution_status && (
-                                    <span className="badge badge--info mono">
-                                      last_resolution: {fs.last_resolution_status}
-                                    </span>
+                                  <Badge tone={fsBadge.tone}>
+                                    {fsBadge.label}
+                                  </Badge>
+                                  {fs.revision_is_tombstone && (
+                                    <Badge tone="warning">보존 기록</Badge>
                                   )}
                                 </div>
-
-                                {/* Timestamps comparison: observed_at vs last_verified_at vs checked_at */}
-                                <dl className="plan-meta-grid provenance-meta-grid mono">
-                                  <div>
-                                    <dt>Source Revision Hash</dt>
-                                    <dd>{fs.revision_content_hash ?? "N/A"}</dd>
-                                  </div>
-                                  <div>
-                                    <dt>Observed vs Last Verified</dt>
-                                    <dd>
-                                      observed: {fs.revision_observed_at ?? "N/A"}
-                                      <br />
-                                      verified: {claim.last_verified_at ?? "미검증"}
-                                    </dd>
-                                  </div>
-                                  <div>
-                                    <dt>Locator & Span SHA-256</dt>
-                                    <dd>
-                                      {fs.locator?.file_path ??
-                                        fs.locator?.section ??
-                                        "cm-locator-v1"}
-                                      {fs.locator?.start_line != null
-                                        ? ` L${fs.locator.start_line}-L${fs.locator.end_line ?? fs.locator.start_line}`
-                                        : ""}
-                                      <br />
-                                      {fs.locator?.span_sha256
-                                        ? `${fs.locator.span_sha256.slice(0, 28)}...`
-                                        : "N/A"}
-                                    </dd>
-                                  </div>
-                                </dl>
 
                                 <EphemeralSourceViewer
                                   adapter={adapter}
@@ -301,6 +275,12 @@ export function ClaimProvenanceDrilldown({
                                   revisionContentHash={fs.revision_content_hash}
                                   revisionObservedAt={fs.revision_observed_at}
                                   lastCheckedAt={fs.last_checked_at}
+                                  sourceObjectRevisionId={
+                                    fs.source_object_revision_id
+                                  }
+                                  lastVerifiedAt={claim.last_verified_at}
+                                  lastResolutionStatus={fs.last_resolution_status}
+                                  revisionIsTombstone={fs.revision_is_tombstone}
                                   disabledByPolicyOrFence={mutationsLocked}
                                 />
                               </div>

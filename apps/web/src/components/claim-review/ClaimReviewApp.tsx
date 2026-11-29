@@ -1,12 +1,24 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { RefreshCw, ShieldCheck, Sparkles } from "lucide-react";
 import type {
   ClaimReviewAdapter,
   ClaimReviewHarnessControls,
   EphemeralResolutionOverrideMode,
 } from "@/adapters/claim-review-adapter";
 import { MockClaimReviewAdapter } from "@/adapters/mock-claim-review-adapter";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  DisclosureAccordion,
+  InfoTooltip,
+  Tabs,
+  TabsList,
+  TabsTrigger,
+} from "@/components/ui";
 import type {
   ClaimDetailResponse,
   ClaimGenerationResponse,
@@ -24,8 +36,11 @@ import type {
 } from "@/domain/claim-review-models";
 import {
   evaluateWorkspaceGuard,
+  formatClaimAtomCountsSummary,
   formatClaimStatusBadge,
   formatComputedVerificationBadge,
+  formatFreeAlternativeLabel,
+  MANUAL_MODE_NOTICE,
 } from "@/domain/claim-review-presenter";
 import { ClaimReviewDetailPanel } from "./ClaimReviewDetailPanel";
 import { ClaimReviewScenarioBar } from "./ClaimReviewScenarioBar";
@@ -261,7 +276,7 @@ export function ClaimReviewApp({
       const firstNew = res.data.claims[0];
       setClaimDetailsById((prev) => ({ ...prev, [firstNew.claim_id]: firstNew }));
       setActionNotice(
-        `신규 Grounded Claim(${firstNew.claim_id}) ${res.data.claims.length}건이 생성되었습니다.`
+        `새 성과 문장 초안 ${res.data.claims.length}건이 생성되었습니다.`
       );
       await loadAllWorkspaceData({ preserveClaimId: firstNew.claim_id });
     }
@@ -296,7 +311,7 @@ export function ClaimReviewApp({
     // Non-optimistic: follow up with GET /v1/claims/{new_claim_id} and show Needs Revalidation!
     const newId = res.data.claim_id;
     setActionNotice(
-      `새 초안 버전(${newId} · v${res.data.version} · DRAFT)이 생성되었습니다. 승인하려면 'Run Atomization & Support Validation'을 실행하세요.`
+      `새 초안 버전(v${res.data.version})이 저장되었습니다. 승인하려면 '원문 근거 다시 확인'을 실행해 주세요.`
     );
     await loadAllWorkspaceData({ preserveClaimId: newId });
   };
@@ -320,8 +335,11 @@ export function ClaimReviewApp({
     }
 
     setClaimDetailsById((prev) => ({ ...prev, [res.data.claim_id]: res.data }));
+    const verLabel = formatComputedVerificationBadge(
+      res.data.computed_verification
+    ).label;
     setActionNotice(
-      `Atomization & Support Validation 완료: status=${res.data.status}, computed_verification=${res.data.computed_verification}, approvable=${String(res.data.approvable)}.`
+      `원문 근거 확인이 완료되었습니다. 자동 검증 등급: ${verLabel}.`
     );
     await loadAllWorkspaceData({ preserveClaimId: res.data.claim_id });
   };
@@ -350,8 +368,11 @@ export function ClaimReviewApp({
     }
 
     setClaimDetailsById((prev) => ({ ...prev, [res.data.claim_id]: res.data }));
+    const verLabel = formatComputedVerificationBadge(
+      res.data.computed_verification
+    ).label;
     setActionNotice(
-      `Claim(${res.data.claim_id} · v${res.data.version})이 최종 승인(APPROVED)되었습니다. computed_verification은 서버 계산값(${res.data.computed_verification})으로 유지됩니다.`
+      `성과 문장(v${res.data.version})을 승인했습니다. 자동 검증 등급은 '${verLabel}'으로 유지됩니다.`
     );
     await loadAllWorkspaceData({ preserveClaimId: res.data.claim_id });
   };
@@ -379,7 +400,7 @@ export function ClaimReviewApp({
     }
 
     setClaimDetailsById((prev) => ({ ...prev, [res.data.claim_id]: res.data }));
-    setActionNotice(`Claim(${res.data.claim_id})이 제외(REJECTED)되었습니다.`);
+    setActionNotice("선택한 성과 문장을 목록에서 제외했습니다.");
     await loadAllWorkspaceData({ preserveClaimId: res.data.claim_id });
   };
 
@@ -412,9 +433,7 @@ export function ClaimReviewApp({
       setActiveError(res.error);
       return;
     }
-    setActionNotice(
-      `Fact(${res.data.fact.fact_id})가 사용자 확인(${res.data.fact.status}) 상태로 승인되었습니다.`
-    );
+    setActionNotice("핵심 사실을 직접 확인 상태로 승인했습니다.");
     await loadAllWorkspaceData({ preserveClaimId: selectedClaimId });
   };
 
@@ -434,7 +453,7 @@ export function ClaimReviewApp({
       setActiveError(res.error);
       return;
     }
-    setActionNotice(`Fact(${res.data.fact.fact_id})가 제외(REJECTED)되었습니다.`);
+    setActionNotice("선택한 핵심 사실을 제외했습니다.");
     await loadAllWorkspaceData({ preserveClaimId: selectedClaimId });
   };
 
@@ -460,7 +479,7 @@ export function ClaimReviewApp({
       return;
     }
     setActionNotice(
-      `ER-012 비덮어쓰기 편집 완료: 새 CANDIDATE 버전(${res.data.fact.fact_id} · v${res.data.fact.version})이 생성되었습니다.`
+      `기존 기록을 유지한 채 새 핵심 사실 버전(v${res.data.fact.version})이 저장되었습니다.`
     );
     await loadAllWorkspaceData({ preserveClaimId: selectedClaimId });
   };
@@ -494,7 +513,7 @@ export function ClaimReviewApp({
 
     setSelectedExport(res.data);
     setActionNotice(
-      `비인용 ${res.data.format} Export(${res.data.export_id})가 생성되었습니다(contains_raw_quotes=false).`
+      `원문 인용 없이 출처 정보만 포함된 ${res.data.format === "MARKDOWN" ? "Markdown" : "JSON"} 내보내기를 생성했습니다.`
     );
     await loadAllWorkspaceData({ preserveClaimId: selectedClaimId });
   };
@@ -527,7 +546,7 @@ export function ClaimReviewApp({
     if (selectedExport?.export_id === exportId) {
       setSelectedExport(null);
     }
-    setActionNotice(`Export(${exportId})가 삭제(DELETED)되었습니다.`);
+    setActionNotice("선택한 내보내기 항목을 삭제했습니다.");
     await loadAllWorkspaceData({ preserveClaimId: selectedClaimId });
   };
 
@@ -537,7 +556,7 @@ export function ClaimReviewApp({
     const targetId = activeError?.conflictDetails?.claim_id ?? selectedClaimId;
     setActiveError(null);
     setActionNotice(
-      "서버에서 최신 Claim 상태와 근거 그래프를 GET으로 다시 불러왔습니다(자동 재전송 없음). 변경 내용을 확인한 뒤 직접 재적용하세요."
+      "최신 성과 문장과 연결 근거를 다시 불러왔습니다. 변경 내용을 확인한 뒤 직접 다시 적용해 주세요."
     );
     await loadAllWorkspaceData({
       preserveClaimId: targetId,
@@ -573,7 +592,7 @@ export function ClaimReviewApp({
     if (!harness || !selectedClaimId) return;
     harness.simulateConcurrentClaimUpdate(selectedClaimId);
     setActionNotice(
-      `테스트 주입 완료: 서버 측 ${selectedClaimId} 버전이 증가했습니다. 지금 편집/재검증/승인을 시도하면 409 CLAIM_VERSION_CONFLICT가 발생합니다.`
+      "동시 수정 시뮬레이션이 준비되었습니다. 지금 편집·승인·근거 재확인을 시도하면 충돌 복구 안내가 표시됩니다."
     );
   };
 
@@ -612,42 +631,31 @@ export function ClaimReviewApp({
                 CM
               </span>
               <div>
-                <p className="brand-kicker">
-                  Career Memory · M4 Grounded Claim Review &amp; Export
-                </p>
-                <h1 className="page-title">
-                  근거 기반 Claim 검토 · 출처 드릴다운 · 비인용 Export
-                </h1>
+                <p className="brand-kicker">Career Memory</p>
+                <h1 className="page-title">성과 문장 및 근거 검토</h1>
               </div>
             </div>
             <div className="action-row">
-              <a
-                href="/search"
-                className="btn btn--secondary btn--sm"
-                data-testid="open-memory-ops-link"
-              >
-                메모리 검색 · 삭제 · 한도 관리 (/search)
-              </a>
-              <a
-                href="/event-review"
-                className="btn btn--secondary btn--sm"
-                data-testid="back-to-event-review-link"
-              >
-                Event Inbox로 돌아가기 (/event-review)
-              </a>
-              <a
-                href="/"
-                className="btn btn--ghost btn--sm"
-                data-testid="back-to-import-link"
-              >
-                가져오기 화면 (/)
-              </a>
+              <Button asChild variant="outline" size="sm">
+                <a href="/search" data-testid="open-memory-ops-link">
+                  검색 및 관리
+                </a>
+              </Button>
+              <Button asChild variant="outline" size="sm">
+                <a href="/event-review" data-testid="back-to-event-review-link">
+                  이벤트 검토로 돌아가기
+                </a>
+              </Button>
+              <Button asChild variant="ghost" size="sm">
+                <a href="/" data-testid="back-to-import-link">
+                  프로젝트 불러오기
+                </a>
+              </Button>
             </div>
           </div>
           <p className="page-lead">
-            확정된 Work Event(<code className="mono">{guard.event_id}</code> ·{" "}
-            {guard.event_title})의 Canonical Fact, Atom 근거 체인, Plan C 메모리
-            전용 임시 원문, 비인용 Markdown/JSON Export를 검증합니다.
+            확정한 경력 활동({guard.event_title})의 성과 문장과 핵심 사실을 원문
+            근거와 대조해 검토하고, 이력서용 문서로 안전하게 내보냅니다.
           </p>
         </div>
       </header>
@@ -657,19 +665,6 @@ export function ClaimReviewApp({
         className="main-content main-content--wide"
         tabIndex={-1}
       >
-        {harness && (
-          <ClaimReviewScenarioBar
-            scenarioId={scenarioId}
-            ephemeralOverride={ephemeralOverride}
-            selectedClaimId={selectedClaimId}
-            disabled={inFlightAction !== null}
-            onScenarioChange={handleScenarioChange}
-            onEphemeralOverrideChange={handleEphemeralOverrideChange}
-            onSimulateConcurrentClaimUpdate={handleSimulateConcurrentClaimUpdate}
-            onReset={handleReset}
-          />
-        )}
-
         {/* Entry Guard: SUCCESS + import_ready=true */}
         {!workspaceGate.canEnter ? (
           <section
@@ -678,19 +673,16 @@ export function ClaimReviewApp({
             data-testid="claim-review-entry-guard-blocked"
           >
             <div className="status-banner__top">
-              <span className="badge badge--danger mono">
-                ENTRY GUARD BLOCKED (import_ready=false)
-              </span>
+              <Badge tone="danger">가져오기 완료 필요</Badge>
             </div>
             <h2 className="status-banner__headline">
-              완료된 가져오기(SUCCESS + import_ready=true) 전에는 Claim Review에
-              진입할 수 없습니다
+              프로젝트 가져오기가 완료된 뒤 성과 문장을 검토할 수 있습니다
             </h2>
             <p className="status-banner__detail">{workspaceGate.lockReason}</p>
             <div className="action-row">
-              <a href="/" className="btn btn--primary btn--sm">
-                가져오기 상태 확인하기
-              </a>
+              <Button asChild variant="primary" size="sm">
+                <a href="/">가져오기 상태 확인하기</a>
+              </Button>
             </div>
           </section>
         ) : (
@@ -703,15 +695,22 @@ export function ClaimReviewApp({
                 data-testid="claim-policy-blocked-banner"
               >
                 <div className="status-banner__top">
-                  <span className="badge badge--danger">
-                    정책 차단 (POLICY_BLOCKED · 삭제 아님)
-                  </span>
+                  <Badge tone="danger">저장소 접근 제한</Badge>
                 </div>
                 <p className="status-banner__headline">
-                  공개 정책 차단 상태로 모든 Fact/Claim 편집·승인·Export 및 원문
-                  열람이 즉시 잠겼습니다
+                  저장소 공개 설정 변경 또는 권한 제한으로 편집·승인·내보내기 및
+                  원문 열람이 잠겼습니다
                 </p>
-                <p className="status-banner__detail">{workspaceGate.lockReason}</p>
+                <p className="status-banner__detail">
+                  {workspaceGate.lockReason}
+                </p>
+                {workspaceGate.technicalNotice && (
+                  <DisclosureAccordion title="제한 사유 기술 정보 자세히 보기">
+                    <p className="status-banner__meta mono">
+                      {workspaceGate.technicalNotice}
+                    </p>
+                  </DisclosureAccordion>
+                )}
               </div>
             )}
 
@@ -722,246 +721,283 @@ export function ClaimReviewApp({
                 data-testid="claim-deletion-pending-banner"
               >
                 <div className="status-banner__top">
-                  <span className="badge badge--warning">
-                    삭제 펜스 활성 (DELETION_PENDING · OD-003)
-                  </span>
+                  <Badge tone="warning">삭제 진행 중</Badge>
                 </div>
                 <p className="status-banner__headline">
-                  삭제 진행 중 펜스 활성화로 모든 변경·승인·Export 및 원문 열람이
-                  즉시 잠겼습니다
+                  데이터 삭제가 진행 중이어서 편집·승인·내보내기 및 원문 열람이
+                  잠겼습니다
                 </p>
-                <p className="status-banner__detail">{workspaceGate.lockReason}</p>
+                <p className="status-banner__detail">
+                  {workspaceGate.lockReason}
+                </p>
+                {workspaceGate.technicalNotice && (
+                  <DisclosureAccordion title="삭제 잠금 기술 정보 자세히 보기">
+                    <p className="status-banner__meta mono">
+                      {workspaceGate.technicalNotice}
+                    </p>
+                  </DisclosureAccordion>
+                )}
               </div>
             )}
 
-            {/* Overview + Generate Claims + Navigation Tabs */}
-            <section className="card" aria-label="Claim Review 개요 및 탭">
-              <div className="event-inbox-topbar">
-                <div>
-                  <span className="step-kicker">
-                    CONFIRMED WORK EVENT · {guard.repository_label}
-                  </span>
-                  <h2 className="section-title" data-testid="claim-event-heading">
-                    {guard.event_title}
-                  </h2>
-                  <p className="section-subtitle mono">
-                    event_id={guard.event_id} · status={guard.event_status} ·
-                    import_ready={String(guard.import_ready)}
-                  </p>
-                </div>
-
-                <div className="action-row">
-                  <button
-                    type="button"
-                    className="btn btn--primary btn--sm"
-                    data-testid="generate-claims-button"
-                    disabled={
-                      workspaceGate.mutationsLocked || inFlightAction !== null
-                    }
-                    onClick={() => void handleGenerateClaims()}
-                  >
-                    {inFlightAction === "generate"
-                      ? "Claim 생성 요청 중..."
-                      : "Claim 생성 요청 (POST /v1/claims/generations)"}
-                  </button>
-                </div>
-              </div>
-
-              {/* Section Tabs */}
-              <div
-                className="filter-tab-row"
-                role="tablist"
-                aria-label="M4 검토 영역 전환"
-                data-testid="claim-review-tabs"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === "claims"}
-                  data-testid="tab-grounded-claims"
-                  className={`btn btn--sm ${
-                    activeTab === "claims" ? "btn--primary" : "btn--ghost"
-                  }`}
-                  onClick={() => setActiveTab("claims")}
-                >
-                  1. Grounded Claims &amp; Provenance ({claims.length})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === "facts"}
-                  data-testid="tab-canonical-facts"
-                  className={`btn btn--sm ${
-                    activeTab === "facts" ? "btn--primary" : "btn--ghost"
-                  }`}
-                  onClick={() => setActiveTab("facts")}
-                >
-                  2. Canonical Facts ({facts.length})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === "exports"}
-                  data-testid="tab-zero-quote-exports"
-                  className={`btn btn--sm ${
-                    activeTab === "exports" ? "btn--primary" : "btn--ghost"
-                  }`}
-                  onClick={() => setActiveTab("exports")}
-                >
-                  3. Markdown / JSON Export ({exportsList.length})
-                </button>
-              </div>
-
-              {/* MANUAL_ONLY_BLOCKED / Generation Result Banner */}
-              {generationBanner &&
-                generationBanner.generation_status === "MANUAL_ONLY_BLOCKED" && (
-                  <div
-                    className="status-banner status-banner--warning"
-                    role="status"
-                    data-testid="manual-only-blocked-banner"
-                  >
-                    <div className="status-banner__top">
-                      <span className="badge badge--warning mono">
-                        MANUAL_ONLY_BLOCKED
-                        {generationBanner.reason_code
-                          ? ` · ${generationBanner.reason_code}`
-                          : ""}
-                      </span>
-                    </div>
-                    <p className="status-banner__headline">
-                      호스팅 LLM 기본 비활성화(OFF) — 외부 AI 호출 없이 안전하게
-                      중단되었습니다
-                    </p>
-                    <p className="status-banner__detail">
-                      {generationBanner.reason_message ??
-                        "기본 설정에서는 라이브 외부 LLM을 호출하지 않습니다. 아래 무료 대안을 선택하세요."}
-                    </p>
-                    <ul
-                      className="bullet-list"
-                      data-testid="manual-only-free-alternatives"
+            {/* Overview + Mode Notice + Navigation Tabs */}
+            <Card aria-label="성과 문장 검토 개요 및 탭">
+              <CardContent>
+                <div className="event-inbox-topbar">
+                  <div>
+                    <span className="step-kicker">
+                      확정된 경력 활동 · {guard.repository_label}
+                    </span>
+                    <h2
+                      className="section-title"
+                      data-testid="claim-event-heading"
                     >
-                      {generationBanner.free_alternatives.map((alt) => (
-                        <li key={alt}>{alt}</li>
-                      ))}
-                    </ul>
+                      {guard.event_title}
+                    </h2>
+                    <div
+                      className="section-header__title-wrap"
+                      style={{ marginTop: 6 }}
+                      data-testid="claim-manual-mode-notice"
+                    >
+                      <ShieldCheck className="ui-icon-xs" aria-hidden="true" />
+                      <span className="field-help">{MANUAL_MODE_NOTICE}</span>
+                      <InfoTooltip
+                        testId="claim-manual-mode-tooltip"
+                        label="작성 모드 및 보안 정책 안내"
+                        content="외부 AI 모델로 코드나 원문을 전송하지 않습니다. 확정된 핵심 사실을 바탕으로 문장을 직접 편집하고 원문 근거를 대조할 수 있습니다."
+                      />
+                    </div>
+                  </div>
+
+                  <div className="action-row">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      data-testid="generate-claims-button"
+                      disabled={
+                        workspaceGate.mutationsLocked || inFlightAction !== null
+                      }
+                      onClick={() => void handleGenerateClaims()}
+                    >
+                      <Sparkles className="ui-icon-xs" aria-hidden="true" />
+                      {inFlightAction === "generate"
+                        ? "초안 생성 확인 중..."
+                        : "새 문장 초안 생성"}
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Section Tabs */}
+                <Tabs
+                  value={activeTab}
+                  onValueChange={(val) => setActiveTab(val as ActiveSectionTab)}
+                >
+                  <TabsList
+                    aria-label="성과 문장 검토 영역 전환"
+                    data-testid="claim-review-tabs"
+                  >
+                    <TabsTrigger
+                      value="claims"
+                      data-testid="tab-grounded-claims"
+                    >
+                      성과 문장 ({claims.length})
+                    </TabsTrigger>
+                    <TabsTrigger
+                      value="facts"
+                      data-testid="tab-canonical-facts"
+                    >
+                      핵심 사실 ({facts.length})
+                    </TabsTrigger>
+                    <TabsTrigger
+                      value="exports"
+                      data-testid="tab-zero-quote-exports"
+                    >
+                      내보내기 ({exportsList.length})
+                    </TabsTrigger>
+                  </TabsList>
+                </Tabs>
+
+                {/* MANUAL_ONLY_BLOCKED / Generation Result Banner */}
+                {generationBanner &&
+                  generationBanner.generation_status ===
+                    "MANUAL_ONLY_BLOCKED" && (
+                    <div
+                      className="status-banner status-banner--warning"
+                      role="status"
+                      data-testid="manual-only-blocked-banner"
+                    >
+                      <div className="status-banner__top">
+                        <Badge tone="warning">수동 작성 모드</Badge>
+                      </div>
+                      <p className="status-banner__headline">
+                        {MANUAL_MODE_NOTICE}
+                      </p>
+                      <p className="status-banner__detail">
+                        외부 AI 자동 생성 호출 없이 안전하게 중단되었습니다. 아래
+                        무료 대안 중 하나를 이용해 계속 작업할 수 있습니다.
+                      </p>
+                      <ul
+                        className="bullet-list"
+                        data-testid="manual-only-free-alternatives"
+                      >
+                        {generationBanner.free_alternatives.map((alt) => (
+                          <li key={alt}>{formatFreeAlternativeLabel(alt)}</li>
+                        ))}
+                      </ul>
+                      <DisclosureAccordion
+                        title="생성 정책 기술 정보 자세히 보기"
+                        testId="manual-only-tech-accordion"
+                      >
+                        <p className="status-banner__meta mono">
+                          status={generationBanner.generation_status}
+                          {generationBanner.reason_code
+                            ? ` · reason_code=${generationBanner.reason_code}`
+                            : ""}
+                        </p>
+                        {generationBanner.reason_message && (
+                          <p className="status-banner__meta">
+                            {generationBanner.reason_message}
+                          </p>
+                        )}
+                      </DisclosureAccordion>
+                    </div>
+                  )}
+
+                {generationBanner &&
+                  generationBanner.generation_status === "DRAFT_INVALID" && (
+                    <div
+                      className="status-banner status-banner--danger"
+                      role="alert"
+                      data-testid="generation-draft-invalid-banner"
+                    >
+                      <p className="status-banner__headline">
+                        생성된 초안이 근거 형식 검증을 통과하지 못했습니다
+                      </p>
+                      <p className="status-banner__detail">
+                        근거 범위를 벗어난 내용이 포함되어 저장되지 않았습니다.
+                        핵심 사실을 확인한 뒤 문장을 직접 편집해 주세요.
+                      </p>
+                    </div>
+                  )}
+
+                {/* Action Feedback Notice */}
+                {actionNotice && !activeError && (
+                  <div
+                    className="inline-alert inline-alert--info"
+                    role="status"
+                    aria-live="polite"
+                    data-testid="claim-action-notice"
+                  >
+                    {actionNotice}
                   </div>
                 )}
 
-              {generationBanner &&
-                generationBanner.generation_status === "DRAFT_INVALID" && (
+                {/* 409 Non-Destructive Conflict Recovery Banner (Zero Auto-POST!) */}
+                {is409Conflict && activeError && (
+                  <div
+                    className="status-banner status-banner--warning"
+                    role="alert"
+                    aria-live="assertive"
+                    data-testid="claim-conflict-recovery-banner"
+                    data-error-code={activeError.code}
+                  >
+                    <div className="status-banner__top">
+                      <Badge tone="warning">동시 수정 충돌</Badge>
+                      {activeError.conflictDetails?.current_version !==
+                        undefined && (
+                        <span
+                          className="run-id-chip"
+                          data-testid="claim-conflict-latest-meta"
+                        >
+                          최신 버전 v
+                          {activeError.conflictDetails.current_version}
+                        </span>
+                      )}
+                    </div>
+                    <p className="status-banner__headline">
+                      다른 곳에서 문장이 먼저 변경되어 저장을 중단했습니다
+                    </p>
+                    <p className="status-banner__detail">
+                      변경 내용이 덮어쓰이지 않도록 자동으로 다시 전송하지
+                      않았습니다. 최신 문장을 불러온 뒤 확인하고 다시 적용해
+                      주세요.
+                    </p>
+                    <div className="action-row">
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        data-testid="reload-latest-claim-button"
+                        onClick={() => void handleReloadLatestClaim()}
+                      >
+                        <RefreshCw className="ui-icon-xs" aria-hidden="true" />
+                        최신 문장 불러오기
+                      </Button>
+                    </div>
+                    <DisclosureAccordion
+                      title="충돌 기술 정보 자세히 보기"
+                      testId="claim-conflict-tech-accordion"
+                    >
+                      <p className="status-banner__meta mono">
+                        HTTP 409 · {activeError.code}
+                        {activeError.conflictDetails?.current_status
+                          ? ` · status=${activeError.conflictDetails.current_status}`
+                          : ""}
+                      </p>
+                      <p className="status-banner__meta">{activeError.message}</p>
+                    </DisclosureAccordion>
+                  </div>
+                )}
+
+                {/* Non-409 Error Banner */}
+                {activeError && !is409Conflict && (
                   <div
                     className="status-banner status-banner--danger"
                     role="alert"
-                    data-testid="generation-draft-invalid-banner"
+                    data-testid="claim-error-banner"
+                    data-error-code={activeError.code}
                   >
+                    <div className="status-banner__top">
+                      <Badge tone="danger">요청 처리 오류</Badge>
+                    </div>
                     <p className="status-banner__headline">
-                      생성 초안 검증 실패 (DRAFT_INVALID ·{" "}
-                      {generationBanner.reason_code ?? "SCHEMA_INVALID"})
+                      요청을 처리하는 중 문제가 발생했습니다. 잠시 후 다시
+                      시도해 주세요.
                     </p>
-                    <p className="status-banner__detail">
-                      {generationBanner.reason_message ??
-                        "생성된 초안이 스키마 또는 근거 경계를 위반하여 저장되지 않았습니다."}
-                    </p>
+                    <DisclosureAccordion title="오류 상세 정보 자세히 보기">
+                      <p className="status-banner__meta mono">
+                        {activeError.code}: {activeError.message}
+                      </p>
+                    </DisclosureAccordion>
                   </div>
                 )}
-
-              {/* Action Feedback Notice */}
-              {actionNotice && !activeError && (
-                <div
-                  className="inline-alert inline-alert--info"
-                  role="status"
-                  aria-live="polite"
-                  data-testid="claim-action-notice"
-                >
-                  {actionNotice}
-                </div>
-              )}
-
-              {/* 409 Non-Destructive Conflict Recovery Banner (Zero Auto-POST!) */}
-              {is409Conflict && activeError && (
-                <div
-                  className="status-banner status-banner--warning"
-                  role="alert"
-                  aria-live="assertive"
-                  data-testid="claim-conflict-recovery-banner"
-                  data-error-code={activeError.code}
-                >
-                  <div className="status-banner__top">
-                    <span className="badge badge--warning mono">
-                      409 {activeError.code}
-                    </span>
-                    {activeError.conflictDetails?.current_version !==
-                      undefined && (
-                      <span
-                        className="mono run-id-chip"
-                        data-testid="claim-conflict-latest-meta"
-                      >
-                        최신 버전: v{activeError.conflictDetails.current_version}
-                        {activeError.conflictDetails.current_status
-                          ? ` · 상태: ${activeError.conflictDetails.current_status}`
-                          : ""}
-                      </span>
-                    )}
-                  </div>
-                  <p className="status-banner__headline">
-                    충돌이 감지되어 변경을 중단했습니다 — 자동 재전송(auto-POST)을
-                    수행하지 않았습니다
-                  </p>
-                  <p className="status-banner__detail">{activeError.message}</p>
-                  <div className="action-row">
-                    <button
-                      type="button"
-                      className="btn btn--primary btn--sm"
-                      data-testid="reload-latest-claim-button"
-                      onClick={() => void handleReloadLatestClaim()}
-                    >
-                      Reload Latest Claim
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Non-409 Error Banner */}
-              {activeError && !is409Conflict && (
-                <div
-                  className="status-banner status-banner--danger"
-                  role="alert"
-                  data-testid="claim-error-banner"
-                  data-error-code={activeError.code}
-                >
-                  <div className="status-banner__top">
-                    <span className="badge badge--danger mono">
-                      {activeError.code}
-                    </span>
-                  </div>
-                  <p className="status-banner__headline">
-                    {activeError.message}
-                  </p>
-                </div>
-              )}
-            </section>
+              </CardContent>
+            </Card>
 
             {/* Tab 1: Grounded Claims Master-Detail */}
             {activeTab === "claims" && (
               <div className="event-inbox-grid" data-testid="claims-workspace">
                 <section
                   className="card event-list-pane"
-                  aria-label="Claim 목록"
+                  aria-label="성과 문장 목록"
                   data-testid="claim-list-pane"
                 >
                   <div className="subcard__header">
-                    <h3 className="subcard__title">
-                      Claim 목록 ({claims.length}건)
-                    </h3>
-                    <span className="field-help">
-                      status와 verification 분리 표시
-                    </span>
+                    <div className="section-header__title-wrap">
+                      <h3 className="subcard__title">
+                        성과 문장 ({claims.length}건)
+                      </h3>
+                      <InfoTooltip
+                        label="목록 표시 안내"
+                        content="각 문장의 검토 상태(승인됨·검토 대기 등)와 자동 검증 등급(원문 근거 확인됨 등)을 구분해 표시합니다."
+                      />
+                    </div>
                   </div>
                   {isLoadingClaims ? (
-                    <p className="field-help">Claim 목록을 불러오는 중...</p>
+                    <p className="field-help">성과 문장을 불러오는 중입니다...</p>
                   ) : claims.length === 0 ? (
                     <p className="field-help">
-                      생성된 Claim이 없습니다. 상단에서 생성 요청을 실행하세요.
+                      등록된 성과 문장이 없습니다. 상단에서 초안 생성을
+                      시도하거나 핵심 사실을 먼저 확인해 주세요.
                     </p>
                   ) : (
                     <ul className="event-list" data-testid="claim-list">
@@ -990,27 +1026,17 @@ export function ClaimReviewApp({
                               }}
                             >
                               <div className="status-banner__badges">
-                                <span
-                                  className={`badge ${statusB.badgeClass}`}
-                                >
-                                  {item.status}
-                                </span>
-                                <span className={`badge ${verB.badgeClass}`}>
-                                  {item.computed_verification}
-                                </span>
-                                <span className="badge badge--neutral mono">
-                                  v{item.version}
-                                </span>
+                                <Badge tone={statusB.tone}>
+                                  {statusB.label}
+                                </Badge>
+                                <Badge tone={verB.tone}>{verB.label}</Badge>
+                                <Badge tone="neutral">v{item.version}</Badge>
                               </div>
                               <span className="event-list-item__title">
                                 {item.claim_text}
                               </span>
-                              <span className="event-list-item__meta mono">
-                                Atoms {item.atom_count} · SUPPORTED{" "}
-                                {item.supported_atom_count} · USER_CONFIRMED{" "}
-                                {item.user_confirmed_atom_count} · UNSUPPORTED{" "}
-                                {item.unsupported_atom_count} · STALE{" "}
-                                {item.stale_atom_count}
+                              <span className="event-list-item__meta">
+                                {formatClaimAtomCountsSummary(item)}
                               </span>
                             </button>
                           </li>
@@ -1036,7 +1062,7 @@ export function ClaimReviewApp({
               </div>
             )}
 
-            {/* Tab 2: Canonical Facts */}
+            {/* Tab 2: Key Facts */}
             {activeTab === "facts" && (
               <FactReviewPanel
                 adapter={adapter}
@@ -1066,6 +1092,19 @@ export function ClaimReviewApp({
               />
             )}
           </>
+        )}
+
+        {harness && (
+          <ClaimReviewScenarioBar
+            scenarioId={scenarioId}
+            ephemeralOverride={ephemeralOverride}
+            selectedClaimId={selectedClaimId}
+            disabled={inFlightAction !== null}
+            onScenarioChange={handleScenarioChange}
+            onEphemeralOverrideChange={handleEphemeralOverrideChange}
+            onSimulateConcurrentClaimUpdate={handleSimulateConcurrentClaimUpdate}
+            onReset={handleReset}
+          />
         )}
       </main>
     </div>

@@ -406,8 +406,12 @@ describe("M5 Memory Ops real 127.0.0.1 FastAPI HTTP wire contract", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByTestId("quota-admission-badge")).toHaveTextContent(
+      expect(screen.getByTestId("quota-admission-badge")).toHaveAttribute(
+        "data-state-code",
         "CUTOFF_95_PERCENT"
+      );
+      expect(screen.getByTestId("quota-admission-badge")).toHaveTextContent(
+        "일시 제한됨"
       );
     });
     expect(

@@ -9,6 +9,7 @@ from typing import Annotated, Any, Protocol
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from career_memory_api.auth.http import install_auth_error_handlers
 from career_memory_api.auth.redaction import redact_text
@@ -230,6 +231,7 @@ def create_facts_router(
     *,
     service: FactsPort | None = None,
     resolve_access: AccessResolver | None = None,
+    byok_pipeline: Any | None = None,
 ) -> APIRouter:
     """Create the mountable M4 Facts APIRouter (/v1/facts*)."""
     bound_service: FactsPort = InMemoryFactsService() if service is None else service
@@ -241,6 +243,85 @@ def create_facts_router(
         return access_resolver(request)
 
     router = APIRouter(tags=["facts"])
+
+    @router.post(
+        "/v1/facts/extractions",
+        status_code=200,
+        include_in_schema=False,
+    )
+    async def extract_event_facts_route(
+        request: Request,
+        response: Response,
+        access: WorkspaceAccessContext = Depends(_get_access),
+    ) -> dict[str, Any]:
+        from career_memory_api.llm_byok.models import (
+            ByokErrorCode,
+            ByokFactExtractionRequest,
+            ByokFactExtractionResponse,
+            parse_byok_headers,
+        )
+
+        assert_no_prohibited_project_id(dict(request.query_params))
+        raw = await _parse_json_object(request, allow_empty=False)
+        assert_no_forbidden_fact_write_keys(raw)
+        try:
+            parsed_req = ByokFactExtractionRequest.model_validate(raw)
+        except ValidationError as exc:
+            raise FactError(
+                status_code=422,
+                code="INVALID_FACT_EXTRACTION_REQUEST",
+                message="Fact extraction request failed schema validation.",
+                details={"errors": exc.errors(include_context=False)},
+            ) from exc
+
+        request_id = _resolve_request_id(request)
+        response.headers["Cache-Control"] = FACTS_NO_STORE_HEADER
+        response.headers["CDN-Cache-Control"] = "no-store"
+        response.headers["X-Request-ID"] = request_id
+
+        header_res = parse_byok_headers(request.headers)
+        if not header_res.present:
+            blocked = ByokFactExtractionResponse(
+                event_id=parsed_req.event_id,
+                status="MANUAL_ONLY_BLOCKED",
+                reason_code="HOSTED_DEPLOYMENT_NOT_APPROVED",
+                facts_created=0,
+                facts=[],
+            )
+            return blocked.model_dump(mode="json")
+
+        if header_res.config is None:
+            is_consent_err = header_res.error_code is ByokErrorCode.AI_CONSENT_REQUIRED
+            err_resp = ByokFactExtractionResponse(
+                event_id=parsed_req.event_id,
+                status="MANUAL_ONLY_BLOCKED" if is_consent_err else "FAILED",
+                reason_code=(
+                    header_res.error_code.value
+                    if header_res.error_code is not None
+                    else ByokErrorCode.AI_INVALID_CONFIG.value
+                ),
+                facts_created=0,
+                facts=[],
+            )
+            return err_resp.model_dump(mode="json")
+
+        if byok_pipeline is None:
+            blocked = ByokFactExtractionResponse(
+                event_id=parsed_req.event_id,
+                status="MANUAL_ONLY_BLOCKED",
+                reason_code="HOSTED_DEPLOYMENT_NOT_APPROVED",
+                facts_created=0,
+                facts=[],
+            )
+            return blocked.model_dump(mode="json")
+
+        result: ByokFactExtractionResponse = await run_in_threadpool(
+            byok_pipeline.extract_event_facts_byok,
+            access,
+            event_id=parsed_req.event_id,
+            config=header_res.config,
+        )
+        return result.model_dump(mode="json")
 
     @router.get(
         "/v1/facts",

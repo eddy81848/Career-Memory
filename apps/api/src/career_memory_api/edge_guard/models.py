@@ -242,7 +242,7 @@ class EdgeRuntimeCaps:
     max_concurrent_requests: int = 16
     rate_limit_per_window: int = 60
     rate_window_seconds: float = 60.0
-    api_request_slice_timeout_seconds: float = 30.0
+    api_request_slice_timeout_seconds: float = 60.0
     worker_request_slice_timeout_seconds: float = 60.0
     retry_after_concurrency_seconds: int = 5
     retry_after_paused_seconds: int = 300

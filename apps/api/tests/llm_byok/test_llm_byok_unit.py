@@ -1,0 +1,374 @@
+"""Unit tests for BYOK provider allowlist, SSRF defense, secret redaction, consent, and client."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from career_memory_api.auth.postgres_guard import WorkspaceRole
+from career_memory_api.authz import (
+    AuthenticatedUser,
+    AuthSubject,
+    WorkspaceAccessContext,
+    WorkspaceMembership,
+)
+from career_memory_api.llm_byok import (
+    BYOK_API_KEY_HEADER,
+    BYOK_CONSENT_ACK_HEADER,
+    BYOK_MODEL_HEADER,
+    BYOK_PROVIDER_DEFAULT_MODELS,
+    BYOK_PROVIDER_ENDPOINTS,
+    BYOK_PROVIDER_HEADER,
+    ByokErrorCode,
+    ByokLlmConfig,
+    ByokLlmError,
+    ByokOpenAiCompatibleClient,
+    ByokProvider,
+    ByokWireResponse,
+    assert_allowlisted_byok_url,
+    create_ai_connections_router,
+    extract_json_object_from_text,
+    parse_byok_config_from_body_and_headers,
+    parse_byok_headers,
+    redact_byok_secrets,
+)
+
+
+def _openai_envelope(content: str, *, usage: dict[str, int] | None = None) -> bytes:
+    payload: dict[str, Any] = {
+        "id": "chatcmpl-test-1",
+        "object": "chat.completion",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+    if usage is not None:
+        payload["usage"] = usage
+    return json.dumps(payload).encode("utf-8")
+
+
+def _fake_access(_request: Any) -> WorkspaceAccessContext:
+    ws_id = str(uuid.uuid4())
+    uid = str(uuid.uuid4())
+    return WorkspaceAccessContext(
+        user=AuthenticatedUser(
+            user_id=uid,
+            auth_subject=AuthSubject(issuer="https://auth.example.test", subject="sub-1"),
+        ),
+        membership=WorkspaceMembership(
+            workspace_id=ws_id,
+            user_id=uid,
+            role=WorkspaceRole.OWNER,
+        ),
+    )
+
+
+def test_provider_allowlist_and_ssrf_rejection() -> None:
+    expected = {
+        ByokProvider.GEMINI: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ByokProvider.GROQ: "https://api.groq.com/openai/v1/chat/completions",
+        ByokProvider.CEREBRAS: "https://api.cerebras.ai/v1/chat/completions",
+        ByokProvider.OPENAI: "https://api.openai.com/v1/chat/completions",
+    }
+    assert BYOK_PROVIDER_ENDPOINTS == expected
+    for provider, url in expected.items():
+        assert assert_allowlisted_byok_url(url) == url
+        cfg = ByokLlmConfig(
+            provider=provider,
+            model=BYOK_PROVIDER_DEFAULT_MODELS[provider],
+            api_key="sk-test-1234567890",
+            consent_acknowledged=True,
+        )
+        assert cfg.endpoint_url == url
+
+    bad_urls = [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "https://evil.example.com/v1/chat/completions",
+        "https://api.openai.com/v1/chat/completions?redirect=evil",
+        "http://api.openai.com/v1/chat/completions",
+        "file:///etc/passwd",
+        "",
+    ]
+    for bad in bad_urls:
+        with pytest.raises(ByokLlmError) as exc_info:
+            assert_allowlisted_byok_url(bad)
+        assert exc_info.value.error_code is ByokErrorCode.AI_PROVIDER_UNSUPPORTED
+
+
+def test_secret_redaction_in_config_errors_and_text() -> None:
+    keys = [
+        "sk-proj-SUPERSECRET1234567890",
+        "AIzaSyD-TOPSECRET-GEMINI-KEY-98765",
+        "gsk_GROQ_SECRET_TOKEN_ABCDEF1234",
+        "csk-CEREBRAS-SECRET-KEY-XYZ7890",
+    ]
+    for key in keys:
+        cfg = ByokLlmConfig(
+            provider=ByokProvider.OPENAI,
+            model="gpt-4o-mini",
+            api_key=key,
+            consent_acknowledged=True,
+        )
+        assert key not in repr(cfg)
+        assert key not in str(cfg)
+        assert "[REDACTED]" in repr(cfg)
+
+        err = ByokLlmError(
+            error_code=ByokErrorCode.AI_AUTH_INVALID,
+            message=f"Upstream rejected Authorization: Bearer {key} (key={key})",
+            http_status=401,
+            api_key_to_redact=key,
+        )
+        assert key not in str(err)
+        assert key not in repr(err)
+        assert key not in err.message
+
+        redacted = redact_byok_secrets(f"leaked {key} in log")
+        assert key not in redacted
+        assert "[REDACTED]" in redacted
+
+
+def test_header_parsing_consent_enforcement_and_validation() -> None:
+    # No headers -> present=False (default OFF_MANUAL_ONLY preserved)
+    empty = parse_byok_headers({"Authorization": "Bearer jwt-token"})
+    assert empty.present is False
+    assert empty.config is None
+
+    # Headers present WITHOUT consent -> AI_CONSENT_REQUIRED
+    no_consent = parse_byok_headers(
+        {
+            BYOK_PROVIDER_HEADER: "gemini",
+            BYOK_MODEL_HEADER: "gemini-2.5-flash-lite",
+            BYOK_API_KEY_HEADER: "AIzaSyValidKey1234567890",
+        }
+    )
+    assert no_consent.present is True
+    assert no_consent.config is None
+    assert no_consent.error_code is ByokErrorCode.AI_CONSENT_REQUIRED
+
+    # Consent = false -> AI_CONSENT_REQUIRED
+    false_consent = parse_byok_headers(
+        {
+            BYOK_PROVIDER_HEADER: "groq",
+            BYOK_MODEL_HEADER: "llama-3.3-70b-versatile",
+            BYOK_API_KEY_HEADER: "gsk_ValidKey1234567890",
+            BYOK_CONSENT_ACK_HEADER: "false",
+        }
+    )
+    assert false_consent.error_code is ByokErrorCode.AI_CONSENT_REQUIRED
+
+    # Unsupported provider -> AI_PROVIDER_UNSUPPORTED
+    bad_prov = parse_byok_headers(
+        {
+            BYOK_PROVIDER_HEADER: "ollama-local",
+            BYOK_MODEL_HEADER: "llama3",
+            BYOK_API_KEY_HEADER: "sk-12345678",
+            BYOK_CONSENT_ACK_HEADER: "true",
+        }
+    )
+    assert bad_prov.error_code is ByokErrorCode.AI_PROVIDER_UNSUPPORTED
+
+    # Invalid model ID -> AI_INVALID_CONFIG
+    bad_model = parse_byok_headers(
+        {
+            BYOK_PROVIDER_HEADER: "openai",
+            BYOK_MODEL_HEADER: "gpt-4o; drop table facts",
+            BYOK_API_KEY_HEADER: "sk-12345678",
+            BYOK_CONSENT_ACK_HEADER: "true",
+        }
+    )
+    assert bad_model.error_code is ByokErrorCode.AI_INVALID_CONFIG
+
+    # Whitespace in API key -> AI_INVALID_CONFIG
+    bad_key = parse_byok_headers(
+        {
+            BYOK_PROVIDER_HEADER: "openai",
+            BYOK_MODEL_HEADER: "gpt-4o-mini",
+            BYOK_API_KEY_HEADER: "sk-1234 5678",
+            BYOK_CONSENT_ACK_HEADER: "true",
+        }
+    )
+    assert bad_key.error_code is ByokErrorCode.AI_INVALID_CONFIG
+
+    # Custom URL attempt in body -> AI_INVALID_CONFIG (SSRF rejected)
+    ssrf_body = parse_byok_config_from_body_and_headers(
+        {},
+        {
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "api_key": "sk-12345678",
+            "consent_acknowledged": True,
+            "base_url": "http://169.254.169.254/latest/meta-data/",
+        },
+    )
+    assert ssrf_body.config is None
+    assert ssrf_body.error_code is ByokErrorCode.AI_INVALID_CONFIG
+
+    # Valid headers (case-insensitive consent, default model fallback)
+    valid = parse_byok_headers(
+        {
+            "x-cm-ai-provider": "CEREBRAS",
+            "x-cm-ai-api-key": "csk-valid-key-12345",
+            "x-cm-ai-consent-ack": "TRUE",
+        }
+    )
+    assert valid.present is True
+    assert valid.config is not None
+    assert valid.config.provider is ByokProvider.CEREBRAS
+    assert valid.config.model == "qwen-3-32b"
+
+
+def test_json_extraction_variants() -> None:
+    assert extract_json_object_from_text('{"ok": true}') == {"ok": True}
+    assert extract_json_object_from_text('```json\n{"ok": true, "n": 1}\n```') == {"ok": True, "n": 1}
+    assert extract_json_object_from_text('Here is the result:\n{"facts": []}\nDone.') == {"facts": []}
+    with pytest.raises(ByokLlmError) as exc_info:
+        extract_json_object_from_text("not json at all")
+    assert exc_info.value.error_code is ByokErrorCode.AI_RESPONSE_INVALID
+
+
+def test_client_response_format_retry_and_error_classification() -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _retry_transport(
+        url: str, headers: dict[str, str], body: bytes, timeout: float
+    ) -> ByokWireResponse:
+        del url, headers, timeout
+        parsed = json.loads(body.decode("utf-8"))
+        seen_payloads.append(parsed)
+        if "response_format" in parsed:
+            return ByokWireResponse(
+                status_code=400,
+                body=b'{"error":{"message":"response_format json_object not supported"}}',
+            )
+        return ByokWireResponse(
+            status_code=200,
+            body=_openai_envelope('```json\n{"ok": true}\n```', usage={"total_tokens": 12}),
+        )
+
+    cfg = ByokLlmConfig(
+        provider=ByokProvider.GROQ,
+        model="llama-3.3-70b-versatile",
+        api_key="gsk_test_retry_secret_999",
+        consent_acknowledged=True,
+    )
+    client = ByokOpenAiCompatibleClient(wire_transport=_retry_transport)
+    res = client.complete_json(cfg, system_prompt="sys", user_prompt="usr")
+    assert res.parsed_json == {"ok": True}
+    assert res.total_tokens == 12
+    assert len(seen_payloads) == 2
+    assert "response_format" in seen_payloads[0]
+    assert "response_format" not in seen_payloads[1]
+
+    # Error classification matrix
+    cases = [
+        (401, b'{"error":{"message":"Invalid key gsk_test_retry_secret_999"}}', ByokErrorCode.AI_AUTH_INVALID),
+        (403, b'{"error":{"message":"Forbidden"}}', ByokErrorCode.AI_AUTH_INVALID),
+        (429, b'{"error":{"message":"Rate limit"}}', ByokErrorCode.AI_RATE_LIMITED),
+        (404, b'{"error":{"message":"Model not found"}}', ByokErrorCode.AI_MODEL_NOT_FOUND),
+        (502, b'{"error":{"message":"Bad gateway"}}', ByokErrorCode.AI_UPSTREAM_ERROR),
+    ]
+    for code, body, expected_err in cases:
+        err_client = ByokOpenAiCompatibleClient(
+            wire_transport=lambda _u, _h, _b, _t, c=code, bd=body: ByokWireResponse(c, bd)
+        )
+        test_res = err_client.test_connection(cfg)
+        assert test_res.ok is False
+        assert test_res.error_code == expected_err.value
+        assert cfg.api_key not in test_res.message
+
+    # Timeout classification
+    def _timeout_transport(_u: str, _h: dict[str, str], _b: bytes, _t: float) -> ByokWireResponse:
+        raise TimeoutError("timed out")
+
+    timeout_client = ByokOpenAiCompatibleClient(wire_transport=_timeout_transport)
+    timeout_res = timeout_client.test_connection(cfg)
+    assert timeout_res.ok is False
+    assert timeout_res.error_code == ByokErrorCode.AI_TIMEOUT.value
+
+
+def test_ai_connections_test_route_headers_body_consent_and_no_openapi_leak() -> None:
+    calls: list[str] = []
+
+    def _ok_transport(
+        url: str, headers: dict[str, str], body: bytes, timeout: float
+    ) -> ByokWireResponse:
+        del body, timeout
+        calls.append(url)
+        assert headers["Authorization"].startswith("Bearer ")
+        return ByokWireResponse(200, _openai_envelope('{"ok": true}'))
+
+    client = ByokOpenAiCompatibleClient(wire_transport=_ok_transport)
+    app = FastAPI()
+    app.include_router(create_ai_connections_router(client=client, resolve_access=_fake_access))
+
+    # Must NOT appear in OpenAPI schema
+    schema = app.openapi()
+    assert "/v1/ai-connections/test" not in schema.get("paths", {})
+
+    tc = TestClient(app)
+    secret_key = "AIzaSyTestRouteSecretKey99999"
+
+    # 1. Missing consent -> 200 OK with ok=False, AI_CONSENT_REQUIRED, 0 external calls
+    r_no_consent = tc.post(
+        "/v1/ai-connections/test",
+        json={
+            "provider": "gemini",
+            "model": "gemini-2.5-flash-lite",
+            "api_key": secret_key,
+            "consent_acknowledged": False,
+        },
+    )
+    assert r_no_consent.status_code == 200
+    assert r_no_consent.headers["cache-control"] == "private, no-store"
+    body_nc = r_no_consent.json()
+    assert body_nc["ok"] is False
+    assert body_nc["error_code"] == "AI_CONSENT_REQUIRED"
+    assert secret_key not in r_no_consent.text
+    assert len(calls) == 0
+
+    # 2. Body mode success
+    r_ok = tc.post(
+        "/v1/ai-connections/test",
+        json={
+            "provider": "gemini",
+            "model": "gemini-2.5-flash-lite",
+            "api_key": secret_key,
+            "consent_acknowledged": True,
+        },
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.headers["cache-control"] == "private, no-store"
+    body_ok = r_ok.json()
+    assert body_ok["ok"] is True
+    assert body_ok["provider"] == "gemini"
+    assert body_ok["model"] == "gemini-2.5-flash-lite"
+    assert body_ok["error_code"] is None
+    assert secret_key not in r_ok.text
+    assert calls == [BYOK_PROVIDER_ENDPOINTS[ByokProvider.GEMINI]]
+
+    # 3. Header mode success (Groq)
+    r_hdr = tc.post(
+        "/v1/ai-connections/test",
+        headers={
+            BYOK_PROVIDER_HEADER: "groq",
+            BYOK_MODEL_HEADER: "llama-3.3-70b-versatile",
+            BYOK_API_KEY_HEADER: "gsk_header_secret_12345",
+            BYOK_CONSENT_ACK_HEADER: "true",
+        },
+    )
+    assert r_hdr.status_code == 200
+    assert r_hdr.json()["ok"] is True
+    assert r_hdr.json()["provider"] == "groq"
+    assert "gsk_header_secret_12345" not in r_hdr.text
+    assert calls[-1] == BYOK_PROVIDER_ENDPOINTS[ByokProvider.GROQ]

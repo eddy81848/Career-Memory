@@ -13,6 +13,7 @@ from typing import Annotated, Any, Protocol
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from career_memory_api.auth.http import install_auth_error_handlers
 from career_memory_api.auth.redaction import redact_text
@@ -265,6 +266,7 @@ def create_claims_router(
     *,
     service: ClaimsPort | None = None,
     resolve_access: AccessResolver | None = None,
+    byok_pipeline: Any | None = None,
 ) -> APIRouter:
     """Create the mountable M4 Wave 3A Claims APIRouter."""
     bound_service: ClaimsPort = InMemoryClaimsService() if service is None else service
@@ -382,11 +384,53 @@ def create_claims_router(
             ) from exc
 
         request_id = _resolve_request_id(request)
-        result = bound_service.generate_event_claims(
-            access,
-            idempotency_key=normalized_key,
-            request=parsed,
-        )
+        from career_memory_api.llm_byok.models import ByokErrorCode, parse_byok_headers
+
+        header_res = parse_byok_headers(request.headers)
+        if not header_res.present:
+            result = await run_in_threadpool(
+                bound_service.generate_event_claims,
+                access,
+                idempotency_key=normalized_key,
+                request=parsed,
+            )
+        elif header_res.config is None:
+            if header_res.error_code is ByokErrorCode.AI_CONSENT_REQUIRED:
+                result = GenerateEventClaimsResponse(
+                    event_id=parsed.confirmed_event_id,
+                    generation_status=ClaimGenerationStatus.MANUAL_ONLY_BLOCKED,
+                    reason_code=ByokErrorCode.AI_CONSENT_REQUIRED.value,
+                    free_alternatives=[alt.value for alt in DEFAULT_FREE_ALTERNATIVES],
+                    claims=[],
+                )
+            else:
+                result = GenerateEventClaimsResponse(
+                    event_id=parsed.confirmed_event_id,
+                    generation_status=ClaimGenerationStatus.DRAFT_INVALID,
+                    reason_code=(
+                        header_res.error_code.value
+                        if header_res.error_code is not None
+                        else ByokErrorCode.AI_INVALID_CONFIG.value
+                    ),
+                    free_alternatives=[],
+                    claims=[],
+                )
+        elif byok_pipeline is not None:
+            result = await run_in_threadpool(
+                byok_pipeline.generate_event_claims_byok,
+                access,
+                idempotency_key=normalized_key,
+                request=parsed,
+                config=header_res.config,
+            )
+        else:
+            result = await run_in_threadpool(
+                bound_service.generate_event_claims,
+                access,
+                idempotency_key=normalized_key,
+                request=parsed,
+            )
+
         if result.generation_status is not ClaimGenerationStatus.SUCCEEDED:
             response.status_code = 200
         response.headers["Cache-Control"] = CLAIMS_NO_STORE_HEADER

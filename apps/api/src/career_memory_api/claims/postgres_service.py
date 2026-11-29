@@ -2399,6 +2399,17 @@ class PostgresClaimService:
         }
         return snapshots, contributions, eligibilities
 
+    def get_claim_detail_in_tx(
+        self,
+        cur: psycopg.Cursor,
+        *,
+        workspace_id: str,
+        claim_id: str,
+    ) -> ClaimDetailResponse:
+        """Build a full ``ClaimDetailResponse`` inside an existing workspace-scoped transaction."""
+        row = self._select_claim_row(cur, workspace_id=workspace_id, claim_id=claim_id)
+        return self._build_claim_detail(cur, workspace_id=workspace_id, row=row)
+
     def _build_claim_summary(
         self,
         cur: psycopg.Cursor,

@@ -71,6 +71,25 @@ def make_initial_events() -> dict[str, dict[str, Any]]:
             "context_count": 1,
             "direct_commit_badge": None,
             "composite_summary": None,
+            "activity_summary": {
+                "activity_kind": "PULL_REQUEST",
+                "pr_number": 104,
+                "pr_state": "MERGED",
+                "opened_at": "2026-09-10T02:15:00Z",
+                "merged_at": "2026-09-12T08:40:00Z",
+                "commit_count": 2,
+                "changed_files": 4,
+                "additions": 184,
+                "deletions": 42,
+                "top_paths": ["src/ledger/idempotency.ts", "src/worker/batch.ts"],
+                "file_extensions": [".ts"],
+                "labels": ["ledger", "reliability"],
+                "linked_issue_count": 1,
+                "author_login": "seoyeon-dev",
+                "html_url": "https://github.com/seoyeon-lab-demo/ledger-engine/pull/104",
+                "summary_line": "정산 원장 멱등성 해시 락 추가 및 배치 러너 분리",
+                "summary_version": "v1",
+            },
             "policy_state": deepcopy(policy_active),
             "primary_anchor_source_object_id": "so_pr_104",
             "anchor_scope": {"kind": "PR", "file_paths": ["src/ledger/idempotency.ts", "src/worker/batch.ts"]},
@@ -170,6 +189,7 @@ def make_initial_events() -> dict[str, dict[str, Any]]:
                 "requires_user_confirmation": True,
             },
             "composite_summary": None,
+            "activity_summary": None,
             "policy_state": deepcopy(policy_active),
             "primary_anchor_source_object_id": "so_commit_dc209",
             "anchor_scope": {"kind": "DIRECT_COMMIT", "file_paths": ["src/ledger/rounding.test.ts"]},
@@ -221,11 +241,17 @@ class StubStore:
         self.events: dict[str, dict[str, Any]] = make_initial_events()
         self.request_log: list[dict[str, Any]] = []
         self.seq = 500
+        self.disable_bulk_confirm = False
+        self.detail_delay_ms = 0
+        self.next_confirm_status: int | None = None
 
     def reset(self) -> None:
         self.events = make_initial_events()
         self.request_log = []
         self.seq = 500
+        self.disable_bulk_confirm = False
+        self.detail_delay_ms = 0
+        self.next_confirm_status = None
 
 
 store = StubStore()
@@ -257,9 +283,10 @@ def to_summary(detail: dict[str, Any]) -> dict[str, Any]:
         "context_count",
         "direct_commit_badge",
         "composite_summary",
+        "activity_summary",
         "policy_state",
     ]
-    return {k: deepcopy(detail[k]) for k in keys}
+    return {k: deepcopy(detail.get(k)) for k in keys}
 
 
 def record_request(request: Request, status_code: int) -> None:
@@ -307,6 +334,24 @@ def check_version_conflict(
 async def control_reset():
     store.reset()
     return {"ok": True}
+
+
+@app.post("/__control/config")
+async def control_config(request: Request):
+    body = await request.json()
+    if "disable_bulk_confirm" in body:
+        store.disable_bulk_confirm = bool(body["disable_bulk_confirm"])
+    if "detail_delay_ms" in body:
+        store.detail_delay_ms = int(body["detail_delay_ms"])
+    if "next_confirm_status" in body:
+        val = body["next_confirm_status"]
+        store.next_confirm_status = int(val) if val is not None else None
+    return {
+        "ok": True,
+        "disable_bulk_confirm": store.disable_bulk_confirm,
+        "detail_delay_ms": store.detail_delay_ms,
+        "next_confirm_status": store.next_confirm_status,
+    }
 
 
 @app.post("/__control/bump-version")
@@ -366,6 +411,8 @@ async def list_work_events(
 
 @app.get("/v1/work-events/{event_id}")
 async def get_work_event_detail(event_id: str, request: Request):
+    if store.detail_delay_ms > 0:
+        await asyncio.sleep(store.detail_delay_ms / 1000.0)
     ev = store.events.get(event_id)
     if not ev:
         record_request(request, 404)
@@ -382,8 +429,130 @@ async def get_work_event_detail(event_id: str, request: Request):
     )
 
 
+@app.post("/v1/work-events/actions/bulk-confirm")
+async def bulk_confirm_work_events(request: Request):
+    if store.disable_bulk_confirm:
+        record_request(request, 404)
+        return JSONResponse(
+            status_code=404,
+            headers=NO_STORE_HEADERS,
+            content={"error": {"code": "NOT_FOUND", "message": "Endpoint unavailable"}},
+        )
+
+    body = await request.json()
+    items = body.get("items", [])
+    reason = body.get("reason") or "Bulk confirmed"
+    results: list[dict[str, Any]] = []
+    confirmed_count = 0
+    skipped_count = 0
+    failed_count = 0
+    ts = now_iso()
+
+    for entry in items:
+        ev_id = entry.get("event_id")
+        expected_version = entry.get("expected_version")
+        ev = store.events.get(ev_id)
+        if not ev:
+            results.append(
+                {
+                    "event_id": ev_id,
+                    "outcome": "FAILED",
+                    "version": None,
+                    "error_code": "EVENT_NOT_FOUND",
+                }
+            )
+            failed_count += 1
+            continue
+        if ev["status"] == "CONFIRMED":
+            results.append(
+                {
+                    "event_id": ev_id,
+                    "outcome": "ALREADY_CONFIRMED",
+                    "version": ev["version"],
+                    "error_code": None,
+                }
+            )
+            skipped_count += 1
+            continue
+        if ev["version"] != expected_version:
+            results.append(
+                {
+                    "event_id": ev_id,
+                    "outcome": "CONFLICT",
+                    "version": ev["version"],
+                    "error_code": "EVENT_VERSION_CONFLICT",
+                }
+            )
+            failed_count += 1
+            continue
+        prev = ev["version"]
+        ev["version"] += 1
+        ev["etag"] = f'"v{ev["version"]}"'
+        ev["status"] = "CONFIRMED"
+        ev["reviewed_at"] = ts
+        ev["updated_at"] = ts
+        ev["version_history"].append(
+            {
+                "version": ev["version"],
+                "status": "CONFIRMED",
+                "action": "CONFIRM",
+                "actor": "USER",
+                "reason": reason,
+                "created_at": ts,
+            }
+        )
+        ev["review_actions"].append(
+            {
+                "action_id": f"ra_{store.seq}",
+                "action": "CONFIRM",
+                "actor": "USER",
+                "from_version": prev,
+                "to_version": ev["version"],
+                "reason": reason,
+                "created_at": ts,
+            }
+        )
+        store.seq += 1
+        results.append(
+            {
+                "event_id": ev_id,
+                "outcome": "CONFIRMED",
+                "version": ev["version"],
+                "error_code": None,
+            }
+        )
+        confirmed_count += 1
+
+    record_request(request, 200)
+    return JSONResponse(
+        status_code=200,
+        headers=NO_STORE_HEADERS,
+        content={
+            "results": results,
+            "confirmed_count": confirmed_count,
+            "skipped_count": skipped_count,
+            "failed_count": failed_count,
+        },
+    )
+
+
 @app.post("/v1/work-events/{event_id}/actions/confirm")
 async def confirm_work_event(event_id: str, request: Request):
+    if store.next_confirm_status is not None:
+        forced = store.next_confirm_status
+        store.next_confirm_status = None
+        record_request(request, forced)
+        return JSONResponse(
+            status_code=forced,
+            headers=NO_STORE_HEADERS,
+            content={
+                "error": {
+                    "code": f"HTTP_{forced}",
+                    "message": f"Injected HTTP {forced}",
+                    "retryable": forced == 504,
+                }
+            },
+        )
     ev = store.events.get(event_id)
     if not ev:
         record_request(request, 404)

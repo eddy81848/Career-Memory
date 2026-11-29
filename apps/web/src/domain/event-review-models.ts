@@ -70,6 +70,32 @@ export interface CompositeSummaryDto {
   regeneration_status?: "PENDING" | "RUNNING" | "COMPLETE" | "FAILED";
 }
 
+export type ActivityKind = "PULL_REQUEST" | "DIRECT_COMMIT";
+
+export type PullRequestState = "MERGED" | "CLOSED" | "OPEN";
+
+export interface ActivitySummaryDto {
+  activity_kind?: ActivityKind | string | null;
+  pr_number?: number | null;
+  pr_state?: PullRequestState | string | null;
+  opened_at?: string | null;
+  merged_at?: string | null;
+  first_commit_at?: string | null;
+  last_commit_at?: string | null;
+  commit_count?: number | null;
+  changed_files?: number | null;
+  additions?: number | null;
+  deletions?: number | null;
+  top_paths?: string[] | null;
+  file_extensions?: string[] | null;
+  labels?: string[] | null;
+  linked_issue_count?: number | null;
+  author_login?: string | null;
+  html_url?: string | null;
+  summary_line?: string | null;
+  summary_version?: string | number | null;
+}
+
 export interface WorkEventSummaryItem {
   event_id: string;
   workspace_id: string;
@@ -94,6 +120,7 @@ export interface WorkEventSummaryItem {
   context_count: number;
   direct_commit_badge: DirectCommitBadgeDto | null;
   composite_summary: CompositeSummaryDto | null;
+  activity_summary?: ActivitySummaryDto | null;
   policy_state: EventPolicyState;
 }
 
@@ -270,6 +297,28 @@ export interface DissolveWorkEventResponse {
     stale_claim_count: number;
     stale_export_count: number;
   };
+}
+
+export type BulkConfirmOutcome =
+  | "CONFIRMED"
+  | "ALREADY_CONFIRMED"
+  | "SKIPPED"
+  | "CONFLICT"
+  | "FAILED";
+
+export interface BulkConfirmItemResult {
+  event_id: string;
+  outcome: BulkConfirmOutcome;
+  version: number | null;
+  error_code: string | null;
+}
+
+export interface BulkConfirmWorkEventsResponse {
+  results: BulkConfirmItemResult[];
+  confirmed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  used_fallback?: boolean;
 }
 
 export interface EventVersionConflictDetails {

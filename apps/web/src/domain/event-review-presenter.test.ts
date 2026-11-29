@@ -6,10 +6,16 @@ import type {
   WorkEventSummaryItem,
 } from "@/domain/event-review-models";
 import {
+  buildActivitySummaryView,
+  chunkItems,
   computeActiveTopLevelCount,
   formatAnchorModeBadge,
   formatEventStatusLabel,
+  getBulkConfirmableEvents,
+  getSelectableEvents,
+  isUnconfirmedTimeoutOrNetworkError,
   REVIEW_FLAG_CATALOG,
+  sanitizeGithubActivityUrl,
   validateMergeSelection,
   validateSplitPartitions,
 } from "@/domain/event-review-presenter";
@@ -290,5 +296,126 @@ describe("Event Review domain presenters & validators", () => {
       allowed
     );
     expect(contextObj.valid).toBe(false);
+  });
+
+  it("builds activity summary views for full, partial, and null activity_summary and caps preview chips at 3", () => {
+    const full = buildActivitySummaryView({
+      anchor_mode: "PR",
+      occurred_start_at: "2026-09-10T00:00:00Z",
+      occurred_end_at: "2026-09-12T00:00:00Z",
+      activity_summary: {
+        activity_kind: "PULL_REQUEST",
+        pr_number: 104,
+        pr_state: "MERGED",
+        opened_at: "2026-09-10T02:15:00Z",
+        merged_at: "2026-09-12T08:40:00Z",
+        commit_count: 3,
+        changed_files: 5,
+        additions: 120,
+        deletions: 30,
+        top_paths: ["src/a.ts", "src/b.ts"],
+        labels: ["backend", "perf"],
+        linked_issue_count: 2,
+        author_login: "seoyeon",
+        html_url: "https://github.com/org/repo/pull/104",
+        summary_line: "정산 배치 파이프라인 개선",
+      },
+    });
+    expect(full.hasSummary).toBe(true);
+    expect(full.kindLabel).toBe("Pull Request");
+    expect(full.prStateLabel).toBe("병합됨");
+    expect(full.summaryLine).toBe("정산 배치 파이프라인 개선");
+    expect(full.metricChips).toContain("커밋 3");
+    expect(full.metricChips).toContain("파일 5");
+    expect(full.metricChips).toContain("+120 / −30");
+    expect(full.listPreviewChips).toHaveLength(3);
+    expect(full.hiddenPreviewChipCount).toBe(1);
+    expect(full.githubUrl).toBe("https://github.com/org/repo/pull/104");
+
+    const partial = buildActivitySummaryView({
+      anchor_mode: "DIRECT_COMMIT",
+      occurred_start_at: "2026-09-13T00:00:00Z",
+      occurred_end_at: "2026-09-13T00:00:00Z",
+      activity_summary: {
+        commit_count: 1,
+        top_paths: ["src/only.ts"],
+      },
+    });
+    expect(partial.hasSummary).toBe(true);
+    expect(partial.kindLabel).toBe("커밋");
+    expect(partial.summaryLine).toBeNull();
+    expect(partial.metricChips).toContain("커밋 1");
+    expect(partial.listPreviewChips).toHaveLength(1);
+    expect(partial.githubUrl).toBeNull();
+
+    const absent = buildActivitySummaryView({
+      anchor_mode: "PR",
+      occurred_start_at: "2026-09-10T00:00:00Z",
+      occurred_end_at: "2026-09-10T00:00:00Z",
+      activity_summary: null,
+    });
+    expect(absent.hasSummary).toBe(false);
+    expect(absent.metricChips).toHaveLength(0);
+    expect(absent.listPreviewChips).toHaveLength(0);
+  });
+
+  it("sanitizes GitHub activity URLs strictly to https://github.com", () => {
+    expect(
+      sanitizeGithubActivityUrl("https://github.com/org/repo/pull/12")
+    ).toBe("https://github.com/org/repo/pull/12");
+    expect(
+      sanitizeGithubActivityUrl("https://www.github.com/org/repo/commit/abc")
+    ).toBe("https://www.github.com/org/repo/commit/abc");
+    expect(sanitizeGithubActivityUrl("javascript:alert(1)")).toBeNull();
+    expect(
+      sanitizeGithubActivityUrl("http://github.com/org/repo/pull/12")
+    ).toBeNull();
+    expect(
+      sanitizeGithubActivityUrl("https://evil.example/org/repo/pull/12")
+    ).toBeNull();
+    expect(sanitizeGithubActivityUrl(null)).toBeNull();
+  });
+
+  it("filters selectable and bulk-confirmable items, chunks by 50, and classifies timeout/network errors", async () => {
+    const adapter = new MockEventReviewAdapter({ latencyMs: 0 });
+    const allList = await adapter.listWorkEvents({ status: "ALL" });
+    expect(allList.ok).toBe(true);
+    if (!allList.ok) return;
+
+    // 4 CANDIDATE + 1 CONFIRMED are selectable; 2 SUPERSEDED are excluded
+    const selectable = getSelectableEvents(allList.data.items);
+    expect(selectable).toHaveLength(5);
+
+    // Only the 4 CANDIDATE items are bulk-confirmable
+    const confirmable = getBulkConfirmableEvents(allList.data.items);
+    expect(confirmable).toHaveLength(4);
+
+    // Chunking 105 items into 50-item batches
+    const chunks = chunkItems(Array.from({ length: 105 }, (_, i) => i), 50);
+    expect(chunks.map((c) => c.length)).toEqual([50, 50, 5]);
+
+    expect(
+      isUnconfirmedTimeoutOrNetworkError({
+        kind: "request_rejected",
+        httpStatus: 504,
+        code: "HTTP_504",
+        message: "timeout",
+      })
+    ).toBe(true);
+    expect(
+      isUnconfirmedTimeoutOrNetworkError({
+        kind: "network_error",
+        code: "NETWORK_ERROR",
+        message: "network",
+      })
+    ).toBe(true);
+    expect(
+      isUnconfirmedTimeoutOrNetworkError({
+        kind: "version_conflict",
+        httpStatus: 409,
+        code: "EVENT_VERSION_CONFLICT",
+        message: "conflict",
+      })
+    ).toBe(false);
   });
 });

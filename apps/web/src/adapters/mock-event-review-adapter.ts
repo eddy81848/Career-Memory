@@ -1,4 +1,5 @@
 import type {
+  BulkConfirmWorkEventsInput,
   ConfirmWorkEventInput,
   DissolveWorkEventInput,
   EditWorkEventInput,
@@ -12,6 +13,8 @@ import type {
 } from "@/adapters/event-review-adapter";
 import type {
   AllowedEventAction,
+  BulkConfirmItemResult,
+  BulkConfirmWorkEventsResponse,
   CompositeMemberSnapshot,
   DissolveWorkEventResponse,
   EventInboxAvailabilityState,
@@ -80,6 +83,9 @@ function toSummary(detail: WorkEventDetailResponse): WorkEventSummaryItem {
     composite_summary: detail.composite_summary
       ? clone(detail.composite_summary)
       : null,
+    activity_summary: detail.activity_summary
+      ? clone(detail.activity_summary)
+      : null,
     policy_state: clone(detail.policy_state),
   };
 }
@@ -130,6 +136,32 @@ function buildDefaultEvents(
     context_count: 2,
     direct_commit_badge: null,
     composite_summary: null,
+    activity_summary: {
+      activity_kind: "PULL_REQUEST",
+      pr_number: 104,
+      pr_state: "MERGED",
+      opened_at: "2026-09-10T02:15:00Z",
+      merged_at: "2026-09-12T08:40:00Z",
+      first_commit_at: "2026-09-10T05:10:00Z",
+      last_commit_at: "2026-09-11T11:20:00Z",
+      commit_count: 2,
+      changed_files: 4,
+      additions: 184,
+      deletions: 42,
+      top_paths: [
+        "src/ledger/idempotency.ts",
+        "src/worker/batch-runner.ts",
+        "src/worker/connection-pool.ts",
+        "src/ledger/idempotency.test.ts",
+      ],
+      file_extensions: [".ts"],
+      labels: ["ledger", "reliability", "batch"],
+      linked_issue_count: 2,
+      author_login: "seoyeon-dev",
+      html_url: "https://github.com/seoyeon-lab-demo/ledger-engine/pull/104",
+      summary_line: "정산 원장 멱등성 해시 락 추가 및 청크 단위 배치 커밋 파이프라인 분리",
+      summary_version: "v1",
+    },
     policy_state: clone(policyState),
     primary_anchor_source_object_id: "so_pr_104",
     anchor_scope: {
@@ -285,6 +317,27 @@ function buildDefaultEvents(
       requires_user_confirmation: true,
     },
     composite_summary: null,
+    activity_summary: {
+      activity_kind: "DIRECT_COMMIT",
+      pr_number: null,
+      pr_state: null,
+      opened_at: null,
+      merged_at: null,
+      first_commit_at: "2026-09-13T04:10:00Z",
+      last_commit_at: "2026-09-13T04:10:00Z",
+      commit_count: 1,
+      changed_files: 1,
+      additions: 58,
+      deletions: 6,
+      top_paths: ["src/ledger/rounding.test.ts"],
+      file_extensions: [".ts"],
+      labels: [],
+      linked_issue_count: 1,
+      author_login: "seoyeon-dev",
+      html_url: "https://github.com/seoyeon-lab-demo/ledger-engine/commit/a8f3c1e",
+      summary_line: "환율 소수점 반올림 경계값 단위 테스트 및 스냅샷 검증 추가",
+      summary_version: "v1",
+    },
     policy_state: clone(policyState),
     primary_anchor_source_object_id: "so_commit_dc209",
     anchor_scope: {
@@ -385,6 +438,7 @@ function buildDefaultEvents(
       requires_user_confirmation: true,
     },
     composite_summary: null,
+    activity_summary: null,
     policy_state: clone(policyState),
     primary_anchor_source_object_id: "so_commit_dc215",
     anchor_scope: {
@@ -467,6 +521,27 @@ function buildDefaultEvents(
     context_count: 0,
     direct_commit_badge: null,
     composite_summary: null,
+    activity_summary: {
+      activity_kind: "PULL_REQUEST",
+      pr_number: 112,
+      pr_state: "MERGED",
+      opened_at: "2026-09-15T14:00:00Z",
+      merged_at: "2026-09-16T03:30:00Z",
+      first_commit_at: "2026-09-16T02:10:00Z",
+      last_commit_at: "2026-09-16T02:10:00Z",
+      commit_count: 1,
+      changed_files: 2,
+      additions: 96,
+      deletions: 12,
+      top_paths: ["src/audit/redactor.ts", "src/audit/redactor.test.ts"],
+      file_extensions: [".ts"],
+      labels: ["security", "audit"],
+      linked_issue_count: 0,
+      author_login: "seoyeon-dev",
+      html_url: "https://github.com/seoyeon-lab-demo/ledger-engine/pull/112",
+      summary_line: "외부 전달 감사 로그의 민감 헤더를 allowlist 기반으로 마스킹",
+      summary_version: "v1",
+    },
     policy_state: clone(policyState),
     primary_anchor_source_object_id: "so_pr_112",
     anchor_scope: {
@@ -741,6 +816,25 @@ function buildDefaultEvents(
       merge_reason: "결제 Webhook 서명 및 타임스탬프 방어 작업 통합",
       regeneration_status: regenerationStatus,
     },
+    activity_summary: {
+      activity_kind: "PULL_REQUEST",
+      pr_number: 88,
+      pr_state: "MERGED",
+      opened_at: "2026-08-20T01:00:00Z",
+      merged_at: "2026-08-21T08:00:00Z",
+      commit_count: 2,
+      changed_files: 2,
+      additions: 140,
+      deletions: 18,
+      top_paths: ["src/webhook/signature.ts", "src/webhook/replay-window.ts"],
+      file_extensions: [".ts"],
+      labels: ["security", "webhook"],
+      linked_issue_count: 0,
+      author_login: "seoyeon-dev",
+      html_url: "https://github.com/seoyeon-lab-demo/ledger-engine/pull/88",
+      summary_line: "결제 Webhook HMAC 서명 검증 미들웨어 및 리플레이 허용 오차 통합",
+      summary_version: "v1",
+    },
     policy_state: clone(policyState),
     primary_anchor_source_object_id: null,
     anchor_scope: {
@@ -860,11 +954,13 @@ export class MockEventReviewAdapter
   private sequenceCounter = 400;
 
   public confirmCallCount = 0;
+  public bulkConfirmCallCount = 0;
   public editCallCount = 0;
   public rejectCallCount = 0;
   public splitCallCount = 0;
   public mergeCallCount = 0;
   public dissolveCallCount = 0;
+  public getDetailCallCount = 0;
   public lastRequestedPath: string | null = null;
   public lastMutationPath: string | null = null;
   public requestedPaths: string[] = [];
@@ -1114,6 +1210,7 @@ export class MockEventReviewAdapter
     eventId: string
   ): Promise<EventReviewResult<WorkEventDetailResponse>> {
     await this.delay();
+    this.getDetailCallCount += 1;
     this.recordPath(`/v1/work-events/${eventId}`);
     const event = this.events.get(eventId);
     if (!event) {
@@ -1192,6 +1289,128 @@ export class MockEventReviewAdapter
       ok: true,
       data: clone(event),
       meta: { httpStatus: 200, etag: event.etag, cacheControl: "private, no-store" },
+    };
+  }
+
+  public async bulkConfirmWorkEvents(
+    input: BulkConfirmWorkEventsInput
+  ): Promise<EventReviewResult<BulkConfirmWorkEventsResponse>> {
+    await this.delay();
+    this.bulkConfirmCallCount += 1;
+    this.recordPath("/v1/work-events/actions/bulk-confirm", true);
+
+    const results: BulkConfirmItemResult[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const item of input.items) {
+      const event = this.events.get(item.event_id);
+      if (!event) {
+        results.push({
+          event_id: item.event_id,
+          outcome: "FAILED",
+          version: null,
+          error_code: "EVENT_NOT_FOUND",
+        });
+        continue;
+      }
+
+      const blocked = this.checkPolicyOrDeletion(event);
+      if (blocked && !blocked.ok) {
+        results.push({
+          event_id: item.event_id,
+          outcome: "FAILED",
+          version: event.version,
+          error_code: blocked.error.code,
+        });
+        continue;
+      }
+
+      if (event.status === "CONFIRMED") {
+        results.push({
+          event_id: item.event_id,
+          outcome: "ALREADY_CONFIRMED",
+          version: event.version,
+          error_code: null,
+        });
+        continue;
+      }
+
+      if (
+        event.status === "SUPERSEDED" ||
+        event.status === "REJECTED" ||
+        !event.allowed_actions.includes("CONFIRM")
+      ) {
+        results.push({
+          event_id: item.event_id,
+          outcome: "SKIPPED",
+          version: event.version,
+          error_code: "ACTION_NOT_ALLOWED",
+        });
+        continue;
+      }
+
+      const conflict = this.checkVersionConflict(event, item.expected_version);
+      if (conflict && !conflict.ok) {
+        results.push({
+          event_id: item.event_id,
+          outcome: "CONFLICT",
+          version: event.version,
+          error_code: conflict.error.code,
+        });
+        continue;
+      }
+
+      const prevVersion = event.version;
+      event.version += 1;
+      event.etag = `"v${event.version}"`;
+      event.status = "CONFIRMED";
+      event.reviewed_at = nowIso;
+      event.updated_at = nowIso;
+      event.version_history.push({
+        version: event.version,
+        status: "CONFIRMED",
+        action: "CONFIRM",
+        actor: "USER",
+        reason: input.reason ?? "일괄 확정",
+        created_at: nowIso,
+      });
+      event.review_actions.push({
+        action_id: `ra_${++this.sequenceCounter}`,
+        action: "CONFIRM",
+        actor: "USER",
+        from_version: prevVersion,
+        to_version: event.version,
+        reason: input.reason ?? "일괄 확정",
+        created_at: nowIso,
+      });
+
+      results.push({
+        event_id: item.event_id,
+        outcome: "CONFIRMED",
+        version: event.version,
+        error_code: null,
+      });
+    }
+
+    const confirmedCount = results.filter(
+      (r) => r.outcome === "CONFIRMED"
+    ).length;
+    const skippedCount = results.filter(
+      (r) => r.outcome === "ALREADY_CONFIRMED" || r.outcome === "SKIPPED"
+    ).length;
+    const failedCount = results.filter(
+      (r) => r.outcome === "CONFLICT" || r.outcome === "FAILED"
+    ).length;
+
+    return {
+      ok: true,
+      data: {
+        results,
+        confirmed_count: confirmedCount,
+        skipped_count: skippedCount,
+        failed_count: failedCount,
+      },
+      meta: { httpStatus: 200, cacheControl: "private, no-store" },
     };
   }
 

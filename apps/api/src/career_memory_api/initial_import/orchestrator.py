@@ -15,7 +15,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -77,6 +77,7 @@ from career_memory_api.github_provider.models import (
     format_utc_iso,
     parse_github_iso_timestamp,
     safe_json_dumps,
+    sanitize_single_line_title,
 )
 from career_memory_api.github_provider.plan import (
     CompletionGateEvaluator,
@@ -100,7 +101,10 @@ from career_memory_api.schema_contracts.enums import (
     ResourceVisibility,
     SourceObjectType,
 )
-from career_memory_api.schema_contracts.metadata_guard import assert_no_forbidden_raw_keys
+from career_memory_api.schema_contracts.metadata_guard import (
+    assert_no_forbidden_raw_keys,
+    assert_no_forbidden_secret_keys,
+)
 from career_memory_api.sync_runs.models import ProcessingStatus, SyncRunMode, SyncRunStatus
 from career_memory_api.telemetry.models import StageCategory
 from career_memory_api.telemetry.recorder import get_current_telemetry_recorder
@@ -406,6 +410,8 @@ class InitialBackfillOrchestrator:
     - Production `BackfillLifecycleHookPort` (default no-op) around page commits and finalization.
     """
 
+    DEFAULT_MAX_PR_DETAIL_ENRICHMENTS_PER_RUN = 200
+
     def __init__(
         self,
         *,
@@ -417,6 +423,7 @@ class InitialBackfillOrchestrator:
         completion_gate: CompletionGateEvaluator | None = None,
         association_classifier: CommitPrAssociationClassifier | None = None,
         clock: Callable[[], datetime] | None = None,
+        max_pr_detail_enrichments: int = DEFAULT_MAX_PR_DETAIL_ENRICHMENTS_PER_RUN,
     ) -> None:
         self._worker_connection_factory = worker_connection_factory
         self._github_client = github_client
@@ -431,6 +438,7 @@ class InitialBackfillOrchestrator:
         )
         self._completion_gate = completion_gate or CompletionGateEvaluator()
         self._association_classifier = association_classifier or CommitPrAssociationClassifier()
+        self._max_pr_detail_enrichments = max(0, int(max_pr_detail_enrichments))
 
     @property
     def page_committer(self) -> PostgresBackfillPageCommitter:
@@ -900,12 +908,18 @@ class InitialBackfillOrchestrator:
         )
         cues_by_pr: dict[int, MergedPullRequestCue] = {}
         referenced_issues_set: set[int] = set()
+        referenced_issues_by_pr: dict[str, set[int]] = {}
         if prs_cp is not None:
             for raw_cue in prs_cp.cursor_metadata.get("merged_pr_cues", []):
                 cue_obj = _deserialize_cue(raw_cue)
                 cues_by_pr[cue_obj.pr_number] = cue_obj
             for issue_num in prs_cp.cursor_metadata.get("referenced_issue_numbers", []):
                 referenced_issues_set.add(int(issue_num))
+            raw_by_pr = prs_cp.cursor_metadata.get("referenced_issues_by_pr")
+            if isinstance(raw_by_pr, dict):
+                for pr_key, issue_nums in raw_by_pr.items():
+                    if isinstance(issue_nums, list):
+                        referenced_issues_by_pr[str(pr_key)] = {int(n) for n in issue_nums}
 
         if not (
             prs_cp is not None
@@ -919,6 +933,11 @@ class InitialBackfillOrchestrator:
             )
             expected_version = prs_cp.checkpoint_version if prs_cp is not None else 0
             expected_cursor = prs_cp.current_cursor if prs_cp is not None else None
+            pr_enrichment_budget: dict[str, Any] = {
+                "detail_used": 0,
+                "files_used": 0,
+                "rate_limited": False,
+            }
 
             while True:
                 try:
@@ -1007,14 +1026,28 @@ class InitialBackfillOrchestrator:
                 for cue in pr_page.cues:
                     cues_by_pr[cue.pr_number] = cue
                 for rev in pr_page.items:
-                    for issue_num in rev.referenced_issue_numbers:
-                        referenced_issues_set.add(issue_num)
+                    if rev.referenced_issue_numbers:
+                        pr_key = str(rev.parent_pr_number or rev.provider_object_id)
+                        pr_refs = referenced_issues_by_pr.setdefault(pr_key, set())
+                        for issue_num in rev.referenced_issue_numbers:
+                            referenced_issues_set.add(issue_num)
+                            pr_refs.add(issue_num)
+
+                enriched_pr_items = self._enrich_pr_page_items(
+                    items=decision.deduplicated_items,
+                    plan=plan,
+                    token_secret_ref=token_secret_ref,
+                    budget_state=pr_enrichment_budget,
+                )
 
                 extra_meta = {
                     "merged_pr_cues": [
                         _serialize_cue(cues_by_pr[n]) for n in sorted(cues_by_pr.keys())
                     ],
                     "referenced_issue_numbers": sorted(referenced_issues_set),
+                    "referenced_issues_by_pr": {
+                        k: sorted(v) for k, v in sorted(referenced_issues_by_pr.items()) if v
+                    },
                 }
                 status, new_ver, new_cur, reason = _commit_and_hook(
                     stream_name=BackfillStreamName.PRS,
@@ -1023,7 +1056,7 @@ class InitialBackfillOrchestrator:
                     expected_cursor=expected_cursor,
                     next_cursor=next_cursor,
                     page_fingerprint=decision.page_fingerprint,
-                    items=decision.deduplicated_items,
+                    items=enriched_pr_items,
                     item_outcomes=decision.item_outcomes,
                     commit_associations=(),
                     stream_completed=not pr_page.has_next,
@@ -2870,6 +2903,121 @@ class InitialBackfillOrchestrator:
             initial_bytes=initial_bytes,
         )
 
+    def _enrich_pr_page_items(
+        self,
+        *,
+        items: tuple[Any, ...],
+        plan: FrozenImportPlan,
+        token_secret_ref: str | None,
+        budget_state: dict[str, Any],
+    ) -> tuple[Any, ...]:
+        """Best-effort PR detail/files metadata enrichment capped per run (never fails import)."""
+        if not items or self._max_pr_detail_enrichments <= 0:
+            return items
+
+        files_fn = getattr(self._github_client, "fetch_pull_request_files_summary", None)
+        enriched: list[Any] = []
+
+        for item in items:
+            if item.object_type is not SourceObjectType.PR:
+                enriched.append(item)
+                continue
+
+            meta = dict(item.normalized_metadata or {})
+            raw_num = meta.get("provider_number") or item.provider_object_id
+            try:
+                pr_num = int(str(raw_num).strip())
+            except (TypeError, ValueError):
+                enriched.append(item)
+                continue
+            if pr_num < 1:
+                enriched.append(item)
+                continue
+
+            changed = False
+            needs_detail = any(
+                meta.get(k) is None
+                for k in ("changed_files_count", "additions", "deletions", "commit_count")
+            )
+            if (
+                needs_detail
+                and not budget_state["rate_limited"]
+                and budget_state["detail_used"] < self._max_pr_detail_enrichments
+            ):
+                budget_state["detail_used"] += 1
+                try:
+                    detail_rev = _github_call_with_telemetry(
+                        span_name="github.fetch_pr_detail_enrichment",
+                        stream_name=BackfillStreamName.PRS.value,
+                        page_number=None,
+                        clock=self._clock,
+                        fn=lambda pn=pr_num: self._github_client.fetch_pull_request_detail(
+                            plan,
+                            pr_number=pn,
+                            token_secret_ref=token_secret_ref,
+                        ),
+                    )
+                    for key in (
+                        "title",
+                        "changed_files_count",
+                        "additions",
+                        "deletions",
+                        "commit_count",
+                        "comment_count",
+                        "review_count",
+                        "top_paths",
+                        "file_extensions",
+                    ):
+                        val = detail_rev.normalized_metadata.get(key)
+                        if val is not None and (key != "title" or not meta.get("title")):
+                            meta[key] = val
+                            changed = True
+                except GitHubProviderError as exc:
+                    if exc.code is GitHubErrorCode.RATE_LIMITED:
+                        budget_state["rate_limited"] = True
+                except Exception:  # noqa: BLE001
+                    pass
+
+            if (
+                callable(files_fn)
+                and not meta.get("top_paths")
+                and not budget_state["rate_limited"]
+                and budget_state["files_used"] < self._max_pr_detail_enrichments
+            ):
+                budget_state["files_used"] += 1
+                try:
+                    top_paths, file_extensions = _github_call_with_telemetry(
+                        span_name="github.fetch_pr_files_enrichment",
+                        stream_name=BackfillStreamName.PRS.value,
+                        page_number=None,
+                        clock=self._clock,
+                        fn=lambda pn=pr_num: files_fn(
+                            plan,
+                            pr_number=pn,
+                            token_secret_ref=token_secret_ref,
+                        ),
+                    )
+                    if top_paths:
+                        meta["top_paths"] = list(top_paths)
+                        changed = True
+                    if file_extensions:
+                        meta["file_extensions"] = list(file_extensions)
+                        changed = True
+                except GitHubProviderError as exc:
+                    if exc.code is GitHubErrorCode.RATE_LIMITED:
+                        budget_state["rate_limited"] = True
+                except Exception:  # noqa: BLE001
+                    pass
+
+            if changed:
+                assert_no_forbidden_raw_keys(meta, field_name="normalized_metadata")
+                assert_no_forbidden_secret_keys(meta, field_name="normalized_metadata")
+                enriched.append(replace(item, normalized_metadata=meta))
+            else:
+                enriched.append(item)
+
+        return tuple(enriched)
+
     def _load_pr_records_for_classification(
         self,
         *,
@@ -2912,7 +3060,7 @@ class InitialBackfillOrchestrator:
                 PullRequestRecord(
                     provider_object_id=pid,
                     pr_number=pr_num,
-                    title=f"PR #{pr_num}",
+                    title=sanitize_single_line_title(meta.get("title")) or f"PR #{pr_num}",
                     merged=True,
                     in_window=True,
                     base_branch=str(meta.get("base_ref") or plan.default_branch),
@@ -3018,7 +3166,10 @@ class InitialBackfillOrchestrator:
                             pr_candidates.append(
                                 FinalizationPrCandidate(
                                     provider_object_id=pid,
-                                    title=f"PR #{pr_num}",
+                                    title=(
+                                        sanitize_single_line_title(meta.get("title"))
+                                        or f"PR #{pr_num}"
+                                    ),
                                     occurred_start_at=parse_github_iso_timestamp(
                                         meta.get("created_at")
                                     ),
@@ -3042,7 +3193,8 @@ class InitialBackfillOrchestrator:
                             so.provider_object_id,
                             assoc.commit_sha,
                             assoc.default_branch_name,
-                            rev.provider_updated_at
+                            rev.provider_updated_at,
+                            rev.normalized_metadata
                         FROM public.sync_commit_pr_associations assoc
                         JOIN public.source_objects so
                           ON so.workspace_id = assoc.workspace_id
@@ -3057,13 +3209,20 @@ class InitialBackfillOrchestrator:
                         """,
                         (ws_uuid, run_uuid),
                     )
-                    for pid, sha, branch, updated_at in cur.fetchall():
+                    for pid, sha, branch, updated_at, raw_commit_meta in cur.fetchall():
+                        c_meta = dict(raw_commit_meta or {})
+                        commit_title = (
+                            sanitize_single_line_title(
+                                c_meta.get("subject") or c_meta.get("title")
+                            )
+                            or f"Direct commit {str(sha)[:12]} on {branch}"
+                        )
                         direct_candidates.append(
                             FinalizationDirectCommitCandidate(
                                 provider_object_id=str(pid),
                                 commit_sha=str(sha),
                                 default_branch=str(branch),
-                                title=f"Direct commit {str(sha)[:12]} on {branch}",
+                                title=commit_title,
                                 occurred_at=updated_at,
                                 summary_metadata={
                                     "commit_sha": str(sha),

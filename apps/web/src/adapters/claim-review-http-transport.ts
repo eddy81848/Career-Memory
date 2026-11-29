@@ -9,6 +9,8 @@ import type {
   EditClaimInput,
   EditFactInput,
   ExportListResponse,
+  ExtractEventFactsInput,
+  ExtractEventFactsResponse,
   GenerateClaimsInput,
   GetContentUnitContentInput,
   ListClaimsQuery,
@@ -1132,6 +1134,50 @@ export class FetchClaimReviewHttpTransport implements ClaimReviewAdapter {
         ...(input.reason ? { reason: input.reason } : {}),
       },
       normalize: (raw, meta) => normalizeFactMutationResponse(raw, meta.etag),
+    });
+  }
+
+  public async extractEventFacts(
+    input: ExtractEventFactsInput
+  ): Promise<ClaimReviewResult<ExtractEventFactsResponse>> {
+    const idempotencyKey = input.idempotency_key ?? this.keyGenerator();
+    return this.requestJson<ExtractEventFactsResponse>({
+      method: "POST",
+      path: "/v1/facts/extractions",
+      headers: {
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: {
+        event_id: input.event_id,
+      },
+      normalize: (raw) => {
+        const obj = asRecord(raw) ?? {};
+        const rawFacts = Array.isArray(obj.facts)
+          ? obj.facts
+          : Array.isArray(obj.items)
+            ? obj.items
+            : [];
+        const facts = rawFacts.map((item) => normalizeFactSummary(item));
+        return {
+          event_id:
+            typeof obj.event_id === "string" ? obj.event_id : input.event_id,
+          extraction_status:
+            typeof obj.extraction_status === "string"
+              ? obj.extraction_status
+              : typeof obj.status === "string"
+                ? obj.status
+                : "SUCCEEDED",
+          reason_code:
+            typeof obj.reason_code === "string" ? obj.reason_code : null,
+          reason_message:
+            typeof obj.reason_message === "string" ? obj.reason_message : null,
+          facts,
+          extracted_count:
+            typeof obj.extracted_count === "number"
+              ? obj.extracted_count
+              : facts.length,
+        };
+      },
     });
   }
 

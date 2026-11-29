@@ -8,11 +8,21 @@
 
 export const ORIGIN_AUTH_HEADER = "X-CM-Origin-Auth";
 export const EPHEMERAL_GITHUB_PUBLIC_TOKEN_HEADER = "X-CM-GitHub-Public-Token";
+export const AI_PROVIDER_HEADER = "X-CM-AI-Provider";
+export const AI_MODEL_HEADER = "X-CM-AI-Model";
+export const AI_API_KEY_HEADER = "X-CM-AI-Api-Key";
+export const AI_CONSENT_ACK_HEADER = "X-CM-AI-Consent-Ack";
+export const AI_PROXY_ALLOWED_PATHNAMES: ReadonlySet<string> = new Set<string>([
+  "/v1/claims/generations",
+  "/v1/facts/extractions",
+  "/v1/ai-connections/test",
+]);
 export const PRIVATE_NO_STORE_CACHE_CONTROL = "private, no-store";
 export const PUBLIC_HEALTH_CACHE_CONTROL = "no-store";
 export const CDN_NO_STORE_HEADER_VALUE = "no-store";
 export const AUTHENTICATED_API_VARY =
   "Authorization, Cookie, X-Workspace-ID, Origin";
+export const AI_CONFIG_VARY = "Cookie, Origin";
 
 export const SECURITY_RESPONSE_HEADERS: ReadonlyArray<readonly [string, string]> = [
   ["X-Content-Type-Options", "nosniff"],
@@ -31,8 +41,11 @@ export const MIN_COOKIE_SECRET_LENGTH = 32;
 export const DEFAULT_REFRESH_SKEW_SECONDS = 30;
 export const DEFAULT_PKCE_TTL_SECONDS = 300;
 export const DEFAULT_SESSION_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
+export const DEFAULT_AI_CONFIG_COOKIE_NAME = "cm_ai_cfg";
+export const DEFAULT_AI_CONFIG_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
 
 const SAFE_ORIGIN_RE = /^https?:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?$/;
+const SAFE_COOKIE_NAME_RE = /^[A-Za-z0-9._-]+$/;
 
 export class BffConfigurationError extends Error {
   public readonly code = "BFF_NOT_CONFIGURED";
@@ -53,10 +66,12 @@ export interface BffConfig {
   readonly cookieSecure: boolean;
   readonly sessionCookieName: string;
   readonly pkceCookieName: string;
+  readonly aiConfigCookieName: string;
   readonly originHmacSecret: string | null;
   readonly refreshSkewSeconds: number;
   readonly pkceTtlSeconds: number;
   readonly sessionCookieMaxAgeSeconds: number;
+  readonly aiConfigCookieMaxAgeSeconds: number;
 }
 
 export function normalizeOrigin(raw: string, envName: string): string {
@@ -159,6 +174,20 @@ export function loadBffConfig(
   const rawOriginSecret = (env.CAREER_MEMORY_ORIGIN_HMAC_SECRET || "").trim();
   const originHmacSecret = rawOriginSecret.length > 0 ? rawOriginSecret : null;
 
+  const rawAiConfigCookieName = (
+    env.CAREER_MEMORY_AI_CONFIG_COOKIE_NAME || ""
+  ).trim();
+  if (
+    rawAiConfigCookieName &&
+    !SAFE_COOKIE_NAME_RE.test(rawAiConfigCookieName)
+  ) {
+    throw new BffConfigurationError(
+      "CAREER_MEMORY_AI_CONFIG_COOKIE_NAME must be a valid cookie name."
+    );
+  }
+  const aiConfigCookieName =
+    rawAiConfigCookieName || DEFAULT_AI_CONFIG_COOKIE_NAME;
+
   return {
     supabaseUrl: rawSupabaseUrl,
     supabaseAnonKey,
@@ -169,6 +198,7 @@ export function loadBffConfig(
     cookieSecure,
     sessionCookieName: cookieSecure ? "__Host-cm_session" : "cm_session",
     pkceCookieName: cookieSecure ? "__Host-cm_pkce" : "cm_pkce",
+    aiConfigCookieName,
     originHmacSecret,
     refreshSkewSeconds: parsePositiveInt(
       env.CAREER_MEMORY_REFRESH_SKEW_SECONDS,
@@ -184,6 +214,11 @@ export function loadBffConfig(
       env.CAREER_MEMORY_SESSION_COOKIE_MAX_AGE_SECONDS,
       DEFAULT_SESSION_COOKIE_MAX_AGE_SECONDS,
       "CAREER_MEMORY_SESSION_COOKIE_MAX_AGE_SECONDS"
+    ),
+    aiConfigCookieMaxAgeSeconds: parsePositiveInt(
+      env.CAREER_MEMORY_AI_CONFIG_COOKIE_MAX_AGE_SECONDS,
+      DEFAULT_AI_CONFIG_COOKIE_MAX_AGE_SECONDS,
+      "CAREER_MEMORY_AI_CONFIG_COOKIE_MAX_AGE_SECONDS"
     ),
   };
 }

@@ -333,8 +333,8 @@ def test_c3_session_repo_summary_imported_github_estimate_unknown_cache_and_quer
 def test_pooler_idle_only_liveness_check_and_edge_timeout_default_pg18(
     pg18_session_env: dict[str, str],
 ) -> None:
-    # EdgeRuntimeCaps default API slice timeout increased from 15s to 30s
-    assert EdgeRuntimeCaps().api_request_slice_timeout_seconds == 30.0
+    # EdgeRuntimeCaps default API slice timeout increased to 60s for multi-stage BYOK LLM pipelines
+    assert EdgeRuntimeCaps().api_request_slice_timeout_seconds == 60.0
 
     api_dsn = pg18_session_env["api_dsn"]
     fake_clock = [500.0]

@@ -1,5 +1,11 @@
 import crypto from "node:crypto";
 import {
+  AI_API_KEY_HEADER,
+  AI_CONFIG_VARY,
+  AI_CONSENT_ACK_HEADER,
+  AI_MODEL_HEADER,
+  AI_PROVIDER_HEADER,
+  AI_PROXY_ALLOWED_PATHNAMES,
   AUTHENTICATED_API_VARY,
   BffConfigurationError,
   CDN_NO_STORE_HEADER_VALUE,
@@ -11,6 +17,15 @@ import {
   STATE_CHANGING_HTTP_METHODS,
   type BffConfig,
 } from "@/server/bff/config";
+import {
+  buildClearAiConfigCookieHeader,
+  buildConfiguredAiConfigPayload,
+  buildSetAiConfigCookieHeader,
+  buildUnconfiguredAiConfigPayload,
+  readAiConfigForSession,
+  validateSaveAiConfigInput,
+  type AiConfigEnvelope,
+} from "@/server/bff/ai-config";
 import {
   decodeJwtPayloadUnverified,
   decryptPkceCookie,
@@ -603,6 +618,7 @@ export async function handleAuthLogout(
     }
     return jsonPrivateResponse({ authenticated: false }, 200, [
       buildClearSessionCookieHeader(config),
+      buildClearAiConfigCookieHeader(config),
     ]);
   }
 
@@ -646,6 +662,7 @@ export async function handleAuthLogout(
   refreshCoordinator.clearSession(session.session_id);
   return jsonPrivateResponse({ authenticated: false }, 200, [
     buildClearSessionCookieHeader(config),
+    buildClearAiConfigCookieHeader(config),
   ]);
 }
 
@@ -968,6 +985,23 @@ export async function handleBffProxy(
     );
   }
 
+  // R4-C1: Ephemeral BYOK AI config headers — NEVER forwarded from browser;
+  // injected exclusively by the BFF from a valid user-bound `cm_ai_cfg` cookie
+  // on allowlisted AI upstream paths only.
+  if (AI_PROXY_ALLOWED_PATHNAMES.has(apiPathname)) {
+    const aiConfig = readAiConfigForSession(
+      request,
+      config,
+      activeSession.user_sub
+    );
+    if (aiConfig) {
+      upstreamHeaders.set(AI_PROVIDER_HEADER, aiConfig.provider);
+      upstreamHeaders.set(AI_MODEL_HEADER, aiConfig.model);
+      upstreamHeaders.set(AI_API_KEY_HEADER, aiConfig.api_key);
+      upstreamHeaders.set(AI_CONSENT_ACK_HEADER, "true");
+    }
+  }
+
   let bodyBytes: ArrayBuffer | undefined;
   if (isStateChanging) {
     const buf = await request.arrayBuffer();
@@ -1027,4 +1061,329 @@ export async function handleBffProxy(
     status: upstreamResp.status,
     headers: respHeaders,
   });
+}
+
+/**
+ * `GET /auth/ai-config` — Returns non-secret BYOK AI connection status (`key_hint`,
+ * `provider`, `model`, `updated_at`, and curated `presets`) bound to the active
+ * `cm_session`. NEVER exposes the raw API key.
+ */
+export async function handleGetAiConfig(
+  request: Request,
+  deps?: BffDependencies
+): Promise<Response> {
+  let resolved: ReturnType<typeof resolveDeps>;
+  try {
+    resolved = resolveDeps(deps);
+  } catch (err) {
+    return handleConfigError(err);
+  }
+  const { config } = resolved;
+
+  const { session } = readSessionFromRequest(request, config);
+  if (!session) {
+    return jsonPrivateResponse(buildUnconfiguredAiConfigPayload(), 200, [], {
+      Vary: AI_CONFIG_VARY,
+    });
+  }
+
+  const aiConfig = readAiConfigForSession(request, config, session.user_sub);
+  if (!aiConfig) {
+    return jsonPrivateResponse(buildUnconfiguredAiConfigPayload(), 200, [], {
+      Vary: AI_CONFIG_VARY,
+    });
+  }
+
+  return jsonPrivateResponse(buildConfiguredAiConfigPayload(aiConfig), 200, [], {
+    Vary: AI_CONFIG_VARY,
+  });
+}
+
+/**
+ * `POST /auth/ai-config` — Validates Origin + CSRF + session + input, optionally
+ * verifies the API key upstream via `POST /v1/ai-connections/test`, and persists
+ * an encrypted `cm_ai_cfg` HttpOnly cookie bound to `activeSession.user_sub`.
+ */
+export async function handleSaveAiConfig(
+  request: Request,
+  deps?: BffDependencies
+): Promise<Response> {
+  let resolved: ReturnType<typeof resolveDeps>;
+  try {
+    resolved = resolveDeps(deps);
+  } catch (err) {
+    return handleConfigError(err);
+  }
+  const { config, fetchImpl, nowSeconds, refreshCoordinator } = resolved;
+
+  if (!verifyOriginAndFetchSite(request, config)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Cross-origin or invalid Origin header rejected.",
+      false
+    );
+  }
+
+  const { session, hadCookie } = readSessionFromRequest(request, config);
+  if (!session) {
+    return errorResponse(
+      401,
+      "SESSION_TERMINATED",
+      "Authentication session is missing or invalid.",
+      false,
+      hadCookie ? [buildClearSessionCookieHeader(config)] : []
+    );
+  }
+
+  const providedCsrf = request.headers.get("x-csrf-token");
+  if (!verifySessionCsrfToken(config.cookieSecret, session, providedCsrf)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Missing or invalid X-CSRF-Token header.",
+      false
+    );
+  }
+
+  let rawBodyText = "";
+  try {
+    rawBodyText = await request.text();
+  } catch {
+    return jsonPrivateResponse(
+      {
+        ok: false,
+        error_code: "INVALID_REQUEST_BODY",
+        message: "요청 본문을 읽을 수 없습니다.",
+        latency_ms: null,
+      },
+      400,
+      [],
+      { Vary: AI_CONFIG_VARY }
+    );
+  }
+
+  const parsedInput = parseOptionalJsonObject(rawBodyText);
+  const validation = validateSaveAiConfigInput(parsedInput);
+  if (!validation.ok) {
+    return jsonPrivateResponse(
+      {
+        ok: false,
+        error_code: validation.error_code,
+        message: validation.message,
+        latency_ms: null,
+      },
+      400,
+      [],
+      { Vary: AI_CONFIG_VARY }
+    );
+  }
+
+  const now = nowSeconds();
+  const refreshOutcome = await refreshCoordinator.ensureFreshSession({
+    session,
+    config,
+    fetchImpl,
+    nowSeconds: now,
+  });
+
+  if (refreshOutcome.status === "expired") {
+    refreshCoordinator.clearSession(session.session_id);
+    return errorResponse(
+      401,
+      "SESSION_TERMINATED",
+      "Session expired. Please sign in again.",
+      false,
+      [buildClearSessionCookieHeader(config)]
+    );
+  }
+
+  if (refreshOutcome.status === "unavailable") {
+    return errorResponse(
+      503,
+      "AUTH_VERIFICATION_UNAVAILABLE",
+      "Authentication verification is temporarily unavailable.",
+      true
+    );
+  }
+
+  const activeSession = refreshOutcome.session;
+  const setCookies = refreshOutcome.rotated
+    ? [buildSetSessionCookieHeader(activeSession, config)]
+    : [];
+
+  const requestId =
+    request.headers.get("x-request-id")?.trim() || crypto.randomUUID();
+  let latencyMs: number | null = null;
+
+  if (validation.verifyBeforeSave) {
+    const verifyPathname = "/v1/ai-connections/test";
+    const upstreamHeaders = new Headers();
+    upstreamHeaders.set("Authorization", `Bearer ${activeSession.access_token}`);
+    upstreamHeaders.set("Accept", "application/json");
+    upstreamHeaders.set("Content-Type", "application/json");
+    upstreamHeaders.set("X-Request-ID", requestId);
+
+    const workspaceId = request.headers.get("x-workspace-id")?.trim();
+    if (workspaceId) {
+      upstreamHeaders.set("X-Workspace-ID", workspaceId);
+    }
+
+    if (config.originHmacSecret) {
+      upstreamHeaders.set(
+        ORIGIN_AUTH_HEADER,
+        signOriginAuthHeader({
+          secret: config.originHmacSecret,
+          method: "POST",
+          pathname: verifyPathname,
+          timestampSeconds: now,
+        })
+      );
+    }
+
+    upstreamHeaders.set(AI_PROVIDER_HEADER, validation.provider);
+    upstreamHeaders.set(AI_MODEL_HEADER, validation.model);
+    upstreamHeaders.set(AI_API_KEY_HEADER, validation.apiKey);
+    upstreamHeaders.set(AI_CONSENT_ACK_HEADER, "true");
+
+    let upstreamResp: Response;
+    try {
+      upstreamResp = await fetchImpl(`${config.apiOrigin}${verifyPathname}`, {
+        method: "POST",
+        cache: "no-store",
+        headers: upstreamHeaders,
+        body: "{}",
+      });
+    } catch {
+      return jsonPrivateResponse(
+        {
+          ok: false,
+          error_code: "AI_UPSTREAM_ERROR",
+          message: "API 키 연결 확인에 실패했습니다.",
+          latency_ms: null,
+        },
+        502,
+        setCookies,
+        { Vary: AI_CONFIG_VARY, "X-Request-ID": requestId }
+      );
+    }
+
+    const respText = await upstreamResp.text();
+    const data = parseOptionalJsonObject(respText);
+    const upstreamLatency =
+      typeof data?.latency_ms === "number" && Number.isFinite(data.latency_ms)
+        ? data.latency_ms
+        : null;
+
+    if (!upstreamResp.ok || data?.ok !== true) {
+      const nestedError =
+        data?.error &&
+        typeof data.error === "object" &&
+        !Array.isArray(data.error)
+          ? (data.error as Record<string, unknown>)
+          : null;
+      const errorCode =
+        (typeof data?.error_code === "string" && data.error_code.trim()) ||
+        extractErrorCode(data) ||
+        "AI_UPSTREAM_ERROR";
+      const message =
+        (typeof data?.message === "string" && data.message.trim()) ||
+        (typeof nestedError?.message === "string" &&
+          nestedError.message.trim()) ||
+        "API 키 연결 확인에 실패했습니다.";
+
+      return jsonPrivateResponse(
+        {
+          ok: false,
+          error_code: errorCode,
+          message,
+          latency_ms: upstreamLatency,
+        },
+        400,
+        setCookies,
+        { Vary: AI_CONFIG_VARY, "X-Request-ID": requestId }
+      );
+    }
+
+    latencyMs = upstreamLatency;
+  }
+
+  const envelope: AiConfigEnvelope = {
+    provider: validation.provider,
+    model: validation.model,
+    api_key: validation.apiKey,
+    consent_acknowledged: true,
+    user_sub: activeSession.user_sub,
+    updated_at: new Date(now * 1000).toISOString(),
+  };
+
+  setCookies.push(buildSetAiConfigCookieHeader(envelope, config));
+
+  return jsonPrivateResponse(
+    {
+      ok: true,
+      ...buildConfiguredAiConfigPayload(envelope),
+      latency_ms: latencyMs,
+    },
+    200,
+    setCookies,
+    { Vary: AI_CONFIG_VARY, "X-Request-ID": requestId }
+  );
+}
+
+/**
+ * `DELETE /auth/ai-config` — Enforces Origin + CSRF and immediately clears the
+ * encrypted `cm_ai_cfg` cookie (`Max-Age=0`).
+ */
+export async function handleDeleteAiConfig(
+  request: Request,
+  deps?: BffDependencies
+): Promise<Response> {
+  let resolved: ReturnType<typeof resolveDeps>;
+  try {
+    resolved = resolveDeps(deps);
+  } catch (err) {
+    return handleConfigError(err);
+  }
+  const { config } = resolved;
+
+  if (!verifyOriginAndFetchSite(request, config)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Cross-origin or missing Origin header rejected.",
+      false
+    );
+  }
+
+  const { session } = readSessionFromRequest(request, config);
+  const providedCsrf = request.headers.get("x-csrf-token");
+
+  if (!session) {
+    if (!providedCsrf || !providedCsrf.trim()) {
+      return errorResponse(
+        403,
+        "CSRF_VALIDATION_FAILED",
+        "Missing CSRF token.",
+        false
+      );
+    }
+  } else if (!verifySessionCsrfToken(config.cookieSecret, session, providedCsrf)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Invalid or missing CSRF token.",
+      false
+    );
+  }
+
+  return jsonPrivateResponse(
+    {
+      ok: true,
+      ...buildUnconfiguredAiConfigPayload(),
+    },
+    200,
+    [buildClearAiConfigCookieHeader(config)],
+    { Vary: AI_CONFIG_VARY }
+  );
 }

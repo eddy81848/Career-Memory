@@ -801,9 +801,17 @@ describe("OD-010 / OD-013 Next.js BFF Security & Proxy Handlers", () => {
       expect(body.authenticated).toBe(false);
 
       const cookies = getSetCookies(res);
-      expect(cookies).toHaveLength(1);
-      expect(cookies[0]).toContain("__Host-cm_session=;");
-      expect(cookies[0]).toContain("Max-Age=0");
+      expect(cookies).toHaveLength(2);
+      expect(
+        cookies.some(
+          (c) => c.includes("__Host-cm_session=;") && c.includes("Max-Age=0")
+        )
+      ).toBe(true);
+      expect(
+        cookies.some(
+          (c) => c.includes("cm_ai_cfg=;") && c.includes("Max-Age=0")
+        )
+      ).toBe(true);
     });
 
     it("clears BFF session cookie on backend 401 SESSION_TERMINATED", async () => {

@@ -17,6 +17,35 @@ const AES_GCM_TAG_BYTES = 16;
 
 export const SESSION_COOKIE_AAD = "cm_session_v1";
 export const PKCE_COOKIE_AAD = "cm_pkce_v1";
+export const AI_CONFIG_COOKIE_AAD = "cm_ai_cfg_v1";
+
+export type AiProviderId = "gemini" | "groq" | "cerebras" | "openai";
+
+export const AI_PROVIDER_IDS: readonly AiProviderId[] = [
+  "gemini",
+  "groq",
+  "cerebras",
+  "openai",
+] as const;
+
+export const AI_MODEL_NAME_RE = /^[A-Za-z0-9._:/-]{1,80}$/;
+
+export function isValidAiModelName(model: unknown): model is string {
+  return (
+    typeof model === "string" &&
+    AI_MODEL_NAME_RE.test(model) &&
+    !model.includes("..")
+  );
+}
+
+export interface AiConfigEnvelope {
+  provider: AiProviderId;
+  model: string;
+  api_key: string;
+  consent_acknowledged: true;
+  user_sub: string;
+  updated_at: string; // ISO-8601 UTC
+}
 
 export interface SessionEnvelope {
   access_token: string;
@@ -140,6 +169,29 @@ export function isValidPkceEnvelope(value: unknown): value is PkceEnvelope {
   );
 }
 
+export function isValidAiConfigEnvelope(
+  value: unknown
+): value is AiConfigEnvelope {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.provider === "string" &&
+    (AI_PROVIDER_IDS as readonly string[]).includes(obj.provider) &&
+    isValidAiModelName(obj.model) &&
+    typeof obj.api_key === "string" &&
+    obj.api_key.length >= 8 &&
+    obj.api_key.length <= 256 &&
+    obj.api_key === obj.api_key.trim() &&
+    !/\s/.test(obj.api_key) &&
+    obj.consent_acknowledged === true &&
+    typeof obj.user_sub === "string" &&
+    obj.user_sub.trim().length > 0 &&
+    typeof obj.updated_at === "string" &&
+    obj.updated_at.trim().length > 0 &&
+    !Number.isNaN(Date.parse(obj.updated_at))
+  );
+}
+
 export function encryptSessionCookie(
   session: SessionEnvelope,
   secret: string
@@ -168,6 +220,21 @@ export function decryptPkceCookie(
 ): PkceEnvelope | null {
   const parsed = decryptEnvelope(rawCookieValue, secret, PKCE_COOKIE_AAD);
   return isValidPkceEnvelope(parsed) ? parsed : null;
+}
+
+export function encryptAiConfigCookie(
+  aiConfig: AiConfigEnvelope,
+  secret: string
+): string {
+  return encryptEnvelope(aiConfig, secret, AI_CONFIG_COOKIE_AAD);
+}
+
+export function decryptAiConfigCookie(
+  rawCookieValue: string | null | undefined,
+  secret: string
+): AiConfigEnvelope | null {
+  const parsed = decryptEnvelope(rawCookieValue, secret, AI_CONFIG_COOKIE_AAD);
+  return isValidAiConfigEnvelope(parsed) ? parsed : null;
 }
 
 export function timingSafeEqualStrings(a: string, b: string): boolean {

@@ -114,6 +114,12 @@ from career_memory_api.jobs.models import (
     PostCommitWakeNotifierPort,
 )
 from career_memory_api.jobs.postgres_runtime import is_deletion_fence_active
+from career_memory_api.llm_byok import (
+    ByokLlmPipelineService,
+    ByokOpenAiCompatibleClient,
+    ByokWireTransport,
+    create_ai_connections_router,
+)
 from career_memory_api.llm_gate import LlmProviderMode
 from career_memory_api.resolver import (
     EndpointSecurityPolicy,
@@ -278,6 +284,7 @@ class HostedApiRuntime:
         github_wire_transport: GitHubWireTransportPort | None = None,
         github_credential_provider: GitHubCredentialProviderPort | None = None,
         pause_controller: ManualEdgePauseController | None = None,
+        byok_wire_transport: ByokWireTransport | None = None,
     ) -> None:
         self.config = config
         self.pool = HostedTransactionPool(config.db_pool, verify_role_on_first_checkout=True)
@@ -480,6 +487,17 @@ class HostedApiRuntime:
         self.dev_telemetry_service = PostgresDevTelemetryQueryService(
             api_connection_factory=api_factory
         )
+        # Ephemeral user-supplied BYOK LLM client & pipeline (zero server-side key storage;
+        # default path without X-CM-AI-* headers remains strictly OFF_MANUAL_ONLY).
+        self.byok_client = ByokOpenAiCompatibleClient(wire_transport=byok_wire_transport)
+        self.byok_pipeline = ByokLlmPipelineService(
+            api_connection_factory=api_factory,
+            client=self.byok_client,
+            resolver=self.resolver,
+            fact_service=self.fact_service,
+            claim_service=self.claim_service,
+            search_indexer=self.search_indexer,
+        )
 
         # Public API edge guard:
         # - Direct unauthenticated *.run.app requests fail closed (403 ORIGIN_AUTH_REQUIRED).
@@ -495,7 +513,9 @@ class HostedApiRuntime:
             worker_auth=WorkerAuthConfig(token_verifier=None),
             cors_csrf=CorsCsrfConfig(allowed_web_origins=config.allowed_web_origins),
             caps=config.edge_caps,
-            allowed_api_prefixes=DEFAULT_ALLOWED_API_PREFIXES | frozenset({"/v1/dev"}),
+            allowed_api_prefixes=(
+                DEFAULT_ALLOWED_API_PREFIXES | frozenset({"/v1/dev", "/v1/ai-connections"})
+            ),
         )
 
     def _fetch_repo_github_summary(
@@ -1120,6 +1140,7 @@ def create_hosted_api_app(
     github_wire_transport: GitHubWireTransportPort | None = None,
     github_credential_provider: GitHubCredentialProviderPort | None = None,
     pause_controller: ManualEdgePauseController | None = None,
+    byok_wire_transport: ByokWireTransport | None = None,
 ) -> FastAPI:
     """Create the production Cloud Run API FastAPI app with T-507 edge_guard & ``GET /v1/session``.
 
@@ -1134,6 +1155,7 @@ def create_hosted_api_app(
         github_wire_transport=github_wire_transport,
         github_credential_provider=github_credential_provider,
         pause_controller=pause_controller,
+        byok_wire_transport=byok_wire_transport,
     )
 
     app = create_app(
@@ -1163,10 +1185,12 @@ def create_hosted_api_app(
         facts_router=create_facts_router(
             service=runtime.fact_service,
             resolve_access=_guard_access_resolver,
+            byok_pipeline=runtime.byok_pipeline,
         ),
         claims_router=create_claims_router(
             service=runtime.claim_service,
             resolve_access=_guard_access_resolver,
+            byok_pipeline=runtime.byok_pipeline,
         ),
         exports_router=create_exports_router(
             service=runtime.export_service,
@@ -1196,6 +1220,12 @@ def create_hosted_api_app(
     app.include_router(
         create_dev_telemetry_router(
             service=runtime.dev_telemetry_service,
+            resolve_access=_guard_access_resolver,
+        )
+    )
+    app.include_router(
+        create_ai_connections_router(
+            client=runtime.byok_client,
             resolve_access=_guard_access_resolver,
         )
     )

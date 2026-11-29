@@ -10,6 +10,8 @@ import type {
   EditFactInput,
   EphemeralResolutionOverrideMode,
   ExportListResponse,
+  ExtractEventFactsInput,
+  ExtractEventFactsResponse,
   GenerateClaimsInput,
   GetContentUnitContentInput,
   ListClaimsQuery,
@@ -121,6 +123,7 @@ export class MockClaimReviewAdapter
   private scenarioId: ClaimReviewScenarioId;
   private activeEventId: string;
   private ephemeralOverride: EphemeralResolutionOverrideMode = "DEFAULT";
+  private aiConnected = false;
   private conflictArmedForClaimIds = new Set<string>();
   private conflictArmedNextMutation = false;
   private seq = 100;
@@ -1131,6 +1134,10 @@ export class MockClaimReviewAdapter
     return this.ephemeralOverride;
   }
 
+  public setAiConnected(connected: boolean): void {
+    this.aiConnected = connected;
+  }
+
   public reset(): void {
     this.ephemeralOverride = "DEFAULT";
     this.requestedPaths = [];
@@ -1360,6 +1367,93 @@ export class MockClaimReviewAdapter
     };
   }
 
+  public async extractEventFacts(
+    input: ExtractEventFactsInput
+  ): Promise<ClaimReviewResult<ExtractEventFactsResponse>> {
+    await this.delay();
+    const path = "/v1/facts/extractions";
+    this.requestedPaths.push(path);
+    this.mutationPayloads.push({ method: "POST", path, body: input });
+    if (this.isPolicyOrDeletionBlocked()) return this.makeBlockedError();
+
+    if (
+      this.scenarioId === "manual_only_llm_blocked" ||
+      (!this.aiConnected && this.scenarioId !== "generation_synthetic_ready")
+    ) {
+      return {
+        ok: true,
+        data: {
+          event_id: input.event_id,
+          extraction_status: "MANUAL_ONLY_BLOCKED",
+          reason_code: "HOSTED_LLM_DISABLED_BY_DEFAULT",
+          reason_message:
+            "AI 모델이 연결되지 않아 자동 핵심 사실 추출을 실행할 수 없습니다.",
+          facts: [],
+          extracted_count: 0,
+        },
+        meta: { httpStatus: 200, cacheControl: "private, no-store" },
+      };
+    }
+
+    this.seq += 1;
+    const newFactId = `fact_ai_extracted_${this.seq}`;
+    const newFact: FactSummaryItem = {
+      fact_id: newFactId,
+      workspace_id: WORKSPACE_ID,
+      event_id: input.event_id,
+      version: 1,
+      supersedes_fact_id: null,
+      fact_type: "RESULT",
+      subject_identity_id: "id_seoyeon_verified_01",
+      predicate: "prevented_replay_bypass",
+      object_text:
+        "Zero webhook replay bypass incidents observed across 1.2M production deliveries after constant-time HMAC rollout",
+      normalized_value: {
+        completion_state: "COMPLETED",
+        scope: "INDIVIDUAL",
+        environment_scope: "PRODUCTION",
+        causal_basis: "DIRECT_CAUSATION",
+      },
+      fact_metadata: {
+        canonical_key: `sha256:${newFactId}`,
+        extractor: "byok_llm_stage2",
+      },
+      status: "SUPPORTED",
+      extractor_version: "fact-extractor-llm-v2",
+      direct_support_count: 1,
+      context_support_count: 0,
+      contradicts_support_count: 0,
+      etag: '"v1"',
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    };
+
+    this.facts.set(newFactId, newFact);
+    const baseFactSupport = this.factSupports.get("fact_hmac_impl_01")?.[0];
+    if (baseFactSupport) {
+      this.factSupports.set(newFactId, [
+        {
+          ...clone(baseFactSupport),
+          support_id: `fs_ai_${this.seq}`,
+          validator: "HYBRID",
+        },
+      ]);
+    }
+
+    return {
+      ok: true,
+      data: {
+        event_id: input.event_id,
+        extraction_status: "SUCCEEDED",
+        reason_code: null,
+        reason_message: "확정된 경력 활동에서 핵심 사실 1건을 추출했습니다.",
+        facts: [clone(newFact)],
+        extracted_count: 1,
+      },
+      meta: { httpStatus: 200, cacheControl: "private, no-store" },
+    };
+  }
+
   // --- Claims (/v1/claims*) ---
 
   public async listClaims(
@@ -1387,8 +1481,52 @@ export class MockClaimReviewAdapter
     this.mutationPayloads.push({ method: "POST", path, body: input });
     if (this.isPolicyOrDeletionBlocked()) return this.makeBlockedError();
 
-    if (this.scenarioId === "generation_synthetic_ready") {
+    if (
+      this.scenarioId === "generation_synthetic_ready" ||
+      (this.aiConnected && this.scenarioId !== "manual_only_llm_blocked")
+    ) {
       this.seq += 1;
+      const newFactId = `fact_gen_${this.seq}`;
+      const extractedFact: FactSummaryItem = {
+        fact_id: newFactId,
+        workspace_id: WORKSPACE_ID,
+        event_id: input.confirmed_event_id,
+        version: 1,
+        supersedes_fact_id: null,
+        fact_type: "RESULT",
+        subject_identity_id: "id_seoyeon_verified_01",
+        predicate: "verified_webhook_throughput",
+        object_text:
+          "Verified zero replay bypass incidents across 1.2M production webhook deliveries with constant-time HMAC verification",
+        normalized_value: {
+          completion_state: "COMPLETED",
+          scope: "INDIVIDUAL",
+          environment_scope: "PRODUCTION",
+          causal_basis: "DIRECT_CAUSATION",
+        },
+        fact_metadata: {
+          canonical_key: `sha256:${newFactId}`,
+        },
+        status: "SUPPORTED",
+        extractor_version: "fact-extractor-llm-v2",
+        direct_support_count: 1,
+        context_support_count: 0,
+        contradicts_support_count: 0,
+        etag: '"v1"',
+        created_at: nowIso(),
+        updated_at: nowIso(),
+      };
+      this.facts.set(newFactId, extractedFact);
+      const baseFactSupport = this.factSupports.get("fact_hmac_impl_01")?.[0];
+      if (baseFactSupport) {
+        this.factSupports.set(newFactId, [
+          {
+            ...clone(baseFactSupport),
+            support_id: `fs_gen_${this.seq}`,
+          },
+        ]);
+      }
+
       const newClaimId = `clm_synth_${this.seq}`;
       const synthClaim: ClaimDetailResponse = {
         claim_id: newClaimId,

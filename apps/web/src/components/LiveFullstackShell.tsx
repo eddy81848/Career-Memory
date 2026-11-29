@@ -2,7 +2,11 @@
 
 import Link from "next/link";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, GitBranch, LogOut, RefreshCw } from "lucide-react";
+import { ArrowRight, GitBranch, KeyRound, LogOut, RefreshCw } from "lucide-react";
+import {
+  fetchAiConnectionStatus,
+  subscribeAiConnectionUpdated,
+} from "@/adapters/ai-connection-client";
 import {
   createHostedBffFetch,
   createHostedClaimReviewTransport,
@@ -25,6 +29,7 @@ import {
   mapBootstrapResourcesToMemoryOpsRepos,
   type LocalDevBootstrapResponse,
 } from "@/adapters/live-runtime-client";
+import { AiConnectionModal } from "@/components/ai-connection/AiConnectionModal";
 import { ClaimReviewApp } from "@/components/claim-review/ClaimReviewApp";
 import { EventInboxApp } from "@/components/event-review/EventInboxApp";
 import { ImportJourneyApp } from "@/components/ImportJourneyApp";
@@ -42,6 +47,11 @@ import {
   WorkspaceLoadingSkeleton,
   type WizardStepItem,
 } from "@/components/ui";
+import {
+  createDefaultAiConnectionStatus,
+  getAiProviderShortLabel,
+  type AiConnectionStatus,
+} from "@/domain/ai-connection-models";
 import type {
   ClaimReviewScenarioId,
   ClaimReviewWorkspaceGuard,
@@ -170,6 +180,47 @@ interface ResolvedClaimEventMeta {
   status: string;
 }
 
+function AiConnectionTopbarButton({
+  status,
+  onClick,
+}: {
+  status: AiConnectionStatus;
+  onClick: () => void;
+}) {
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      data-testid="ai-connection-button"
+      onClick={onClick}
+    >
+      {status.configured ? (
+        <>
+          <span
+            aria-hidden="true"
+            data-testid="ai-connection-status-dot"
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: "9999px",
+              background: "var(--tone-success-fill)",
+              display: "inline-block",
+              flexShrink: 0,
+            }}
+          />
+          {`AI 연결됨 · ${getAiProviderShortLabel(status.provider)}`}
+        </>
+      ) : (
+        <>
+          <KeyRound className="ui-icon-xs" aria-hidden="true" />
+          AI 연결
+        </>
+      )}
+    </Button>
+  );
+}
+
 function LivePg18Container({
   route,
   fetchImpl,
@@ -195,7 +246,32 @@ function LivePg18Container({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [loadStartedAtMs, setLoadStartedAtMs] = useState(() => Date.now());
   const [importBootstrapSettled, setImportBootstrapSettled] = useState(false);
+  const [aiStatus, setAiStatus] = useState<AiConnectionStatus>(() =>
+    createDefaultAiConnectionStatus()
+  );
+  const [aiModalOpen, setAiModalOpen] = useState(false);
   const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    return subscribeAiConnectionUpdated((nextStatus) => {
+      if (isMountedRef.current) {
+        setAiStatus(nextStatus);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!bootstrap) return;
+    let active = true;
+    void fetchAiConnectionStatus({ fetchImpl: effectiveFetch }).then((next) => {
+      if (active && isMountedRef.current) {
+        setAiStatus(next);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [bootstrap, effectiveFetch]);
 
   const handleRetryBootstrap = useCallback(() => {
     setBootstrap(null);
@@ -447,6 +523,10 @@ function LivePg18Container({
                   </Link>
                 );
               })}
+              <AiConnectionTopbarButton
+                status={aiStatus}
+                onClick={() => setAiModalOpen(true)}
+              />
             </nav>
           </div>
         </header>
@@ -483,6 +563,8 @@ function LivePg18Container({
             adapter={adapters.claimReviewAdapter}
             eventId={resolvedClaimEvent.eventId}
             workspaceGuard={claimWorkspaceGuard}
+            aiStatus={aiStatus}
+            onOpenAiModal={() => setAiModalOpen(true)}
           />
         ) : (
           <div className="saas-state-card">
@@ -508,6 +590,14 @@ function LivePg18Container({
           initialQuery={initialQuery}
         />
       )}
+
+      <AiConnectionModal
+        open={aiModalOpen}
+        onOpenChange={setAiModalOpen}
+        status={aiStatus}
+        onStatusChange={setAiStatus}
+        fetchImpl={effectiveFetch}
+      />
     </div>
   );
 }
@@ -541,7 +631,32 @@ function HostedBffContainer({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [loadStartedAtMs, setLoadStartedAtMs] = useState(() => Date.now());
   const [importBootstrapSettled, setImportBootstrapSettled] = useState(false);
+  const [aiStatus, setAiStatus] = useState<AiConnectionStatus>(() =>
+    createDefaultAiConnectionStatus()
+  );
+  const [aiModalOpen, setAiModalOpen] = useState(false);
   const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    return subscribeAiConnectionUpdated((nextStatus) => {
+      if (isMountedRef.current) {
+        setAiStatus(nextStatus);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!authenticated || !session) return;
+    let active = true;
+    void fetchAiConnectionStatus({ fetchImpl: effectiveFetch }).then((next) => {
+      if (active && isMountedRef.current) {
+        setAiStatus(next);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [authenticated, effectiveFetch, session]);
 
   const handleRetrySession = useCallback(() => {
     setImportBootstrapSettled(false);
@@ -560,6 +675,8 @@ function HostedBffContainer({
     setSelectedResourceId(null);
     setResolvedClaimEvent(null);
     setImportBootstrapSettled(false);
+    setAiStatus(createDefaultAiConnectionStatus());
+    setAiModalOpen(false);
   }, []);
 
   useEffect(() => {
@@ -893,6 +1010,10 @@ function HostedBffContainer({
                   </Link>
                 );
               })}
+              <AiConnectionTopbarButton
+                status={aiStatus}
+                onClick={() => setAiModalOpen(true)}
+              />
               <Button
                 variant="outline"
                 size="sm"
@@ -941,6 +1062,10 @@ function HostedBffContainer({
             adapter={adapters.claimReviewAdapter}
             eventId={resolvedClaimEvent.eventId}
             workspaceGuard={claimWorkspaceGuard}
+            aiStatus={aiStatus}
+            onOpenAiModal={() => setAiModalOpen(true)}
+            aiCsrfToken={csrfToken}
+            aiFetchImpl={effectiveFetch}
           />
         ) : (
           <div className="saas-state-card">
@@ -966,6 +1091,15 @@ function HostedBffContainer({
           initialQuery={initialQuery}
         />
       )}
+
+      <AiConnectionModal
+        open={aiModalOpen}
+        onOpenChange={setAiModalOpen}
+        status={aiStatus}
+        onStatusChange={setAiStatus}
+        csrfToken={csrfToken}
+        fetchImpl={effectiveFetch}
+      />
     </div>
   );
 }

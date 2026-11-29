@@ -672,6 +672,15 @@ class SafeGitHubHttpTransport:
                 )
 
             if status == 401:
+                # Hosted public-read repos forward an ephemeral browser OAuth provider_token
+                # that expires after ~8h; fall back once to anonymous public GitHub API read.
+                if (
+                    token is not None
+                    and not require_credentials
+                    and (token_secret_ref or "").strip() == "hosted:github-public-read:v1"
+                ):
+                    token = None
+                    continue
                 raise GitHubProviderError(
                     GitHubErrorCode.AUTH_REVOKED,
                     "GitHub API rejected credentials (HTTP 401).",

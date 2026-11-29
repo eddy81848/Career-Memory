@@ -287,6 +287,9 @@ export function AiConnectionModal({
       <DialogContent
         data-testid="ai-connection-modal"
         style={{ maxWidth: 600 }}
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+        }}
       >
         <DialogHeader>
           <div className="section-header__title-wrap">

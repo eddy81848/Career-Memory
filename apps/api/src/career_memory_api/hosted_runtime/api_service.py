@@ -1223,10 +1223,41 @@ def create_hosted_api_app(
             resolve_access=_guard_access_resolver,
         )
     )
+    def _ai_connection_test_access_resolver(request: Request) -> WorkspaceAccessContext:
+        requested_ws = (request.headers.get("X-Workspace-ID") or "").strip()
+        if requested_ws:
+            return _guard_access_resolver(request)
+        credentials = get_auth_credentials(authorization=request.headers.get("Authorization"))
+        claims = runtime.access_provider.verify_claims(credentials)
+        profile = runtime.access_provider.lookup_user_profile(claims)
+        if profile is None:
+            raise WorkspaceMembershipDeniedError("User is not enrolled in any active workspace.")
+        auth_user = AuthenticatedUser(
+            user_id=profile.user_id,
+            auth_subject=AuthSubject(
+                issuer=profile.auth_issuer,
+                subject=profile.auth_subject,
+            ),
+        )
+        membership_info = runtime.access_provider.resolve_active_workspace_membership(
+            auth_user,
+            requested_workspace_id=None,
+        )
+        if membership_info is None:
+            raise WorkspaceMembershipDeniedError("No active workspace membership found for this user.")
+        return WorkspaceAccessContext(
+            user=auth_user,
+            membership=WorkspaceMembership(
+                workspace_id=membership_info.workspace_id,
+                user_id=membership_info.user_id,
+                role=membership_info.role,
+            ),
+        )
+
     app.include_router(
         create_ai_connections_router(
             client=runtime.byok_client,
-            resolve_access=_guard_access_resolver,
+            resolve_access=_ai_connection_test_access_resolver,
         )
     )
     app.state.hosted_api_runtime = runtime

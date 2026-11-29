@@ -1,7 +1,10 @@
 import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { LiveFullstackShell } from "@/components/LiveFullstackShell";
+import {
+  LiveFullstackShell,
+  resetRememberedWorkspaceResourcesForTests,
+} from "@/components/LiveFullstackShell";
 import type { HostedAuthSessionResponse } from "@/adapters/hosted-bff-client";
 
 const SAMPLE_CSRF_TOKEN = "csrf-session-bound-token-abc123";
@@ -210,6 +213,8 @@ function createMockHostedFetch(
 describe("HostedBffShell (NEXT_PUBLIC_API_MODE=hosted)", () => {
   afterEach(() => {
     cleanup();
+    resetRememberedWorkspaceResourcesForTests();
+    window.history.replaceState({}, "", "/");
     vi.restoreAllMocks();
   });
 
@@ -674,5 +679,147 @@ describe("HostedBffShell (NEXT_PUBLIC_API_MODE=hosted)", () => {
       "succeeded"
     );
     expect(screen.queryByTestId("unconfirmed-fault-banner")).not.toBeInTheDocument();
+  });
+
+  it("persists selected topbar repository across route transitions and scopes /claim-review without touching browser storage", async () => {
+    const localGetSpy = vi.spyOn(Storage.prototype, "getItem");
+    const localSetSpy = vi.spyOn(Storage.prototype, "setItem");
+
+    const multiRepoSession: HostedAuthSessionResponse = {
+      ...SAMPLE_HOSTED_AUTH,
+      session: {
+        ...SAMPLE_HOSTED_AUTH.session!,
+        default_source_resource_id: "repo-a",
+        default_confirmed_event_id: "evt-repo-a",
+        resources: [
+          {
+            ...SAMPLE_HOSTED_AUTH.session!.resources[0],
+            source_resource_id: "repo-a",
+            repository_full_name: "eddy/repo-a",
+          },
+          {
+            ...SAMPLE_HOSTED_AUTH.session!.resources[0],
+            source_resource_id: "repo-b",
+            repository_full_name: "eddy/repo-b",
+          },
+        ],
+      },
+    };
+
+    const seenWorkEventUrls: string[] = [];
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/auth/session") return jsonResp(multiRepoSession);
+      if (url === "/auth/ai-config") {
+        return jsonResp({
+          configured: false,
+          provider: null,
+          model: null,
+          key_hint: null,
+          consent_acknowledged: false,
+          updated_at: null,
+          presets: [],
+        });
+      }
+      if (url.startsWith("/bff/v1/work-events?")) {
+        seenWorkEventUrls.push(url);
+        const isRepoB = url.includes("source_resource_id=repo-b");
+        return jsonResp({
+          items: [
+            {
+              event_id: isRepoB ? "evt-repo-b" : "evt-repo-a",
+              workspace_id: multiRepoSession.session!.workspace_id,
+              source_resource_id: isRepoB ? "repo-b" : "repo-a",
+              anchor_mode: "PR",
+              version: 1,
+              title: isRepoB ? "Repo B Confirmed Event" : "Repo A Confirmed Event",
+              status: "CONFIRMED",
+              created_by: "RULE",
+              review_flags: [],
+              policy_state: "ACTIVE",
+              allowed_actions: ["EDIT"],
+              evidence_count: 1,
+              context_relation_count: 0,
+              cannot_link_count: 0,
+            },
+          ],
+          counts: { active_top_level_total: 1, by_status: { CONFIRMED: 1 } },
+          page: { next_cursor: null, has_more: false },
+        });
+      }
+      if (url.startsWith("/bff/v1/work-events/evt-repo-")) {
+        return jsonResp({
+          event_id: url.includes("evt-repo-b") ? "evt-repo-b" : "evt-repo-a",
+          workspace_id: multiRepoSession.session!.workspace_id,
+          source_resource_id: url.includes("evt-repo-b") ? "repo-b" : "repo-a",
+          anchor_mode: "PR",
+          version: 1,
+          title: url.includes("evt-repo-b")
+            ? "Repo B Confirmed Event"
+            : "Repo A Confirmed Event",
+          status: "CONFIRMED",
+          created_by: "RULE",
+          review_flags: [],
+          policy_state: "ACTIVE",
+          allowed_actions: ["EDIT"],
+          evidence_memberships: [],
+          context_relations: [],
+          cannot_link_constraints: { total: 0, items: [] },
+          version_history: [],
+          review_actions: [],
+        });
+      }
+      if (url.startsWith("/bff/v1/claims?")) {
+        return jsonResp({ items: [], page: { next_cursor: null, has_more: false } });
+      }
+      if (url.startsWith("/bff/v1/facts?")) {
+        return jsonResp({ items: [], page: { next_cursor: null, has_more: false } });
+      }
+      if (url.startsWith("/bff/v1/exports")) return jsonResp({ items: [] });
+      return jsonResp({ items: [] });
+    }) as typeof fetch;
+
+    // 1. Mount /event-review, select repo-b in topbar
+    const { unmount } = render(
+      <LiveFullstackShell route="event-review" forceHosted fetchImpl={mockFetch} />
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText("Active workspace repository")).toBeInTheDocument();
+    });
+    const repoSelect = screen.getByLabelText(
+      "Active workspace repository"
+    ) as HTMLSelectElement;
+    expect(repoSelect.value).toBe("repo-a");
+
+    fireEvent.change(repoSelect, { target: { value: "repo-b" } });
+    expect(repoSelect.value).toBe("repo-b");
+    expect(window.location.search).toContain("resource=repo-b");
+
+    // Topbar nav links preserve ?resource=repo-b
+    const claimLink = screen.getByRole("link", { name: "성과 문장 검토" });
+    expect(claimLink).toHaveAttribute("href", "/claim-review?resource=repo-b");
+
+    // 2. Simulate navigating to /claim-review (unmount old shell, mount new shell)
+    unmount();
+    render(
+      <LiveFullstackShell route="claim-review" forceHosted fetchImpl={mockFetch} />
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText("Active workspace repository")).toBeInTheDocument();
+    });
+    const claimRepoSelect = screen.getByLabelText(
+      "Active workspace repository"
+    ) as HTMLSelectElement;
+    expect(claimRepoSelect.value).toBe("repo-b");
+
+    await waitFor(() => {
+      expect(
+        seenWorkEventUrls.some((u) => u.includes("source_resource_id=repo-b"))
+      ).toBe(true);
+    });
+
+    // Zero browser storage touched
+    expect(localGetSpy).not.toHaveBeenCalled();
+    expect(localSetSpy).not.toHaveBeenCalled();
   });
 });

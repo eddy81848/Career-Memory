@@ -66,6 +66,10 @@ export interface ImportJourneyAppProps {
   onShellRetry?: () => void;
   /** Notifies parent shell once initial bootstrap settles so header and body appear together. */
   onBootstrapSettled?: () => void;
+  /** Optional shell-controlled active repository ID kept in sync across routes. */
+  controlledSelectedRepoId?: string | null;
+  /** Notifies parent shell when the user picks a repository in the selector. */
+  onSelectedRepoChange?: (repoId: string) => void;
 }
 
 export function ImportJourneyApp({
@@ -80,6 +84,8 @@ export function ImportJourneyApp({
   loadingSlowThresholdMs,
   onShellRetry,
   onBootstrapSettled,
+  controlledSelectedRepoId,
+  onSelectedRepoChange,
 }: ImportJourneyAppProps) {
   const defaultAdapterRef = useRef<MockFixtureImportAdapter | null>(null);
   if (!injectedAdapter && !defaultAdapterRef.current) {
@@ -118,10 +124,12 @@ export function ImportJourneyApp({
   const pollTimerRef = useRef<number | null>(null);
   const operationTokenRef = useRef(0);
   const activeRunIdRef = useRef<string | null>(null);
-  const selectedRepoIdRef = useRef<string | null>(null);
+  const selectedRepoIdRef = useRef<string | null>(controlledSelectedRepoId ?? null);
   const isAuthScopeReadyRef = useRef(false);
   const onBootstrapSettledRef = useRef(onBootstrapSettled);
   onBootstrapSettledRef.current = onBootstrapSettled;
+  const onSelectedRepoChangeRef = useRef(onSelectedRepoChange);
+  onSelectedRepoChangeRef.current = onSelectedRepoChange;
 
   const clearPollTimer = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -411,38 +419,70 @@ export function ImportJourneyApp({
     [adapter]
   );
 
-  const handleSelectRepo = (repoId: string) => {
-    if (isImportRequestLocked(state)) {
+  const handleSelectRepo = useCallback(
+    (repoId: string, options?: { fromShell?: boolean }) => {
+      if (isImportRequestLocked(state)) {
+        dispatch({ type: "SELECT_REPO", repoId });
+        return;
+      }
+      const switchedDifferentRepo = selectedRepoIdRef.current !== repoId;
+      let token = operationTokenRef.current;
+      if (switchedDifferentRepo) {
+        token = invalidateInFlightOperations();
+        selectedRepoIdRef.current = repoId;
+        adapter.selectRepository?.(repoId);
+        setServerProgress(null);
+        if (state.activeRun && state.activeRun.repositoryId !== repoId) {
+          activeRunIdRef.current = null;
+        }
+        if (!options?.fromShell) {
+          onSelectedRepoChangeRef.current?.(repoId);
+        }
+      }
       dispatch({ type: "SELECT_REPO", repoId });
+
+      if (switchedDifferentRepo && isAuthScopeReadyRef.current) {
+        const targetRepo = state.repositories.find((r) => r.repoId === repoId);
+        const hasServerKnownRun = Boolean(
+          targetRepo?.latestImportReady ||
+            targetRepo?.latestSyncRunStatus === "SUCCESS" ||
+            targetRepo?.latestSyncRunStatus === "RUNNING" ||
+            targetRepo?.latestSyncRunStatus === "PENDING" ||
+            targetRepo?.latestSyncRunId
+        );
+        if (hasServerKnownRun && adapter.recoverRepositoryRun) {
+          void loadKnownRepositoryRun(repoId, token);
+        }
+      }
+    },
+    [
+      adapter,
+      invalidateInFlightOperations,
+      loadKnownRepositoryRun,
+      state,
+    ]
+  );
+
+  // Sync topbar repository selection -> ImportJourneyApp selection
+  useEffect(() => {
+    if (
+      state.phase !== "ready" ||
+      !controlledSelectedRepoId ||
+      controlledSelectedRepoId === state.selectedRepoId
+    ) {
       return;
     }
-    const switchedDifferentRepo = selectedRepoIdRef.current !== repoId;
-    let token = operationTokenRef.current;
-    if (switchedDifferentRepo) {
-      token = invalidateInFlightOperations();
-      selectedRepoIdRef.current = repoId;
-      adapter.selectRepository?.(repoId);
-      setServerProgress(null);
-      if (state.activeRun && state.activeRun.repositoryId !== repoId) {
-        activeRunIdRef.current = null;
-      }
+    if (!state.repositories.some((r) => r.repoId === controlledSelectedRepoId)) {
+      return;
     }
-    dispatch({ type: "SELECT_REPO", repoId });
-
-    if (switchedDifferentRepo && isAuthScopeReadyRef.current) {
-      const targetRepo = state.repositories.find((r) => r.repoId === repoId);
-      const hasServerKnownRun = Boolean(
-        targetRepo?.latestImportReady ||
-          targetRepo?.latestSyncRunStatus === "SUCCESS" ||
-          targetRepo?.latestSyncRunStatus === "RUNNING" ||
-          targetRepo?.latestSyncRunStatus === "PENDING" ||
-          targetRepo?.latestSyncRunId
-      );
-      if (hasServerKnownRun && adapter.recoverRepositoryRun) {
-        void loadKnownRepositoryRun(repoId, token);
-      }
-    }
-  };
+    handleSelectRepo(controlledSelectedRepoId, { fromShell: true });
+  }, [
+    controlledSelectedRepoId,
+    handleSelectRepo,
+    state.phase,
+    state.repositories,
+    state.selectedRepoId,
+  ]);
 
   const handleRecoverStatus = useCallback(async () => {
     if (

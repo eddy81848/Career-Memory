@@ -116,6 +116,82 @@ const AUTH_GATE_STEPS: WizardStepItem[] = [
   },
 ];
 
+// Strictly in-memory active repository selection per workspace (ZERO localStorage/sessionStorage/cookie)
+const rememberedResourceByWorkspace = new Map<string, string>();
+
+export function resetRememberedWorkspaceResourcesForTests(): void {
+  rememberedResourceByWorkspace.clear();
+}
+
+function readResourceQueryParam(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const value = new URLSearchParams(window.location.search).get("resource");
+    return value && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function syncResourceQueryParam(resourceId: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    const url = new URL(window.location.href);
+    const current = url.searchParams.get("resource");
+    if (resourceId) {
+      if (current === resourceId) return;
+      url.searchParams.set("resource", resourceId);
+    } else {
+      if (current === null) return;
+      url.searchParams.delete("resource");
+    }
+    window.history.replaceState(
+      window.history.state,
+      "",
+      `${url.pathname}${url.search}${url.hash}`
+    );
+  } catch {
+    // Ignore history API errors in restricted environments
+  }
+}
+
+function resolveInitialSelectedResourceId(
+  workspaceId: string,
+  resources: ReadonlyArray<{ source_resource_id: string }>,
+  defaultResourceId: string | null | undefined
+): string | null {
+  if (resources.length === 0) return null;
+  const validIds = new Set(resources.map((r) => r.source_resource_id));
+
+  const fromQuery = readResourceQueryParam();
+  if (fromQuery && validIds.has(fromQuery)) {
+    rememberedResourceByWorkspace.set(workspaceId, fromQuery);
+    return fromQuery;
+  }
+
+  const fromMemory = rememberedResourceByWorkspace.get(workspaceId);
+  if (fromMemory && validIds.has(fromMemory)) {
+    return fromMemory;
+  }
+
+  if (defaultResourceId && validIds.has(defaultResourceId)) {
+    rememberedResourceByWorkspace.set(workspaceId, defaultResourceId);
+    return defaultResourceId;
+  }
+
+  const fallback = resources[0]?.source_resource_id ?? null;
+  if (fallback) {
+    rememberedResourceByWorkspace.set(workspaceId, fallback);
+  }
+  return fallback;
+}
+
+function buildNavHref(baseHref: string, resourceId: string | null): string {
+  if (!resourceId) return baseHref;
+  const sep = baseHref.includes("?") ? "&" : "?";
+  return `${baseHref}${sep}resource=${encodeURIComponent(resourceId)}`;
+}
+
 export function LiveFullstackShell({
   route,
   forceLive,
@@ -243,6 +319,9 @@ function LivePg18Container({
   const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
   const [resolvedClaimEvent, setResolvedClaimEvent] =
     useState<ResolvedClaimEventMeta | null>(null);
+  const [claimEventLoading, setClaimEventLoading] = useState(
+    route === "claim-review"
+  );
   const [reloadNonce, setReloadNonce] = useState(0);
   const [loadStartedAtMs, setLoadStartedAtMs] = useState(() => Date.now());
   const [importBootstrapSettled, setImportBootstrapSettled] = useState(false);
@@ -251,6 +330,24 @@ function LivePg18Container({
   );
   const [aiModalOpen, setAiModalOpen] = useState(false);
   const isMountedRef = useRef(true);
+
+  const handleSelectResource = useCallback(
+    (nextResourceId: string | null) => {
+      setSelectedResourceId(nextResourceId);
+      if (bootstrap?.workspace_id) {
+        if (nextResourceId) {
+          rememberedResourceByWorkspace.set(
+            bootstrap.workspace_id,
+            nextResourceId
+          );
+        } else {
+          rememberedResourceByWorkspace.delete(bootstrap.workspace_id);
+        }
+      }
+      syncResourceQueryParam(nextResourceId);
+    },
+    [bootstrap?.workspace_id]
+  );
 
   useEffect(() => {
     return subscribeAiConnectionUpdated((nextStatus) => {
@@ -296,67 +393,13 @@ function LivePg18Container({
         const data = await fetchLocalDevBootstrap(effectiveFetch);
         if (!active || !isMountedRef.current) return;
         setBootstrap(data);
-        setSelectedResourceId(
-          data.default_source_resource_id ??
-            data.resources[0]?.source_resource_id ??
-            null
+        const resolvedResource = resolveInitialSelectedResourceId(
+          data.workspace_id,
+          data.resources,
+          data.default_source_resource_id
         );
-
-        if (route === "claim-review") {
-          const explicitId =
-            requestedEventId &&
-            requestedEventId.trim() &&
-            requestedEventId !== "evt_comp_301"
-              ? requestedEventId.trim()
-              : null;
-
-          let resolvedId = explicitId ?? data.default_confirmed_event_id;
-          let resolvedTitle = "확정된 경력 이벤트";
-          let resolvedStatus = "CONFIRMED";
-
-          try {
-            const evRes = await effectiveFetch("/v1/work-events?limit=50", {
-              method: "GET",
-              cache: "no-store",
-              headers: {
-                Accept: "application/json",
-                ...buildLiveAuthHeaders(data),
-              },
-            });
-            if (evRes.ok) {
-              const evJson = (await evRes.json()) as {
-                items?: Array<{
-                  event_id?: string;
-                  id?: string;
-                  title?: string;
-                  status?: string;
-                }>;
-              };
-              const items = Array.isArray(evJson.items) ? evJson.items : [];
-              const matched =
-                (resolvedId
-                  ? items.find((i) => (i.event_id || i.id) === resolvedId)
-                  : undefined) ??
-                items.find((i) => i.status === "CONFIRMED") ??
-                items[0];
-              if (matched) {
-                resolvedId = (matched.event_id || matched.id) ?? resolvedId;
-                resolvedTitle = matched.title || resolvedTitle;
-                resolvedStatus = matched.status || resolvedStatus;
-              }
-            }
-          } catch {
-            // Fall back to bootstrap default_confirmed_event_id
-          }
-
-          if (active && isMountedRef.current && resolvedId) {
-            setResolvedClaimEvent({
-              eventId: resolvedId,
-              title: resolvedTitle,
-              status: resolvedStatus,
-            });
-          }
-        }
+        setSelectedResourceId(resolvedResource);
+        syncResourceQueryParam(resolvedResource);
       } catch (err) {
         if (!active || !isMountedRef.current) return;
         setBootstrapError(
@@ -372,7 +415,92 @@ function LivePg18Container({
       active = false;
       isMountedRef.current = false;
     };
-  }, [effectiveFetch, reloadNonce, requestedEventId, route]);
+  }, [effectiveFetch, reloadNonce, route]);
+
+  useEffect(() => {
+    if (route !== "claim-review" || !bootstrap) {
+      setClaimEventLoading(false);
+      return;
+    }
+    let active = true;
+    setClaimEventLoading(true);
+
+    async function resolveClaimForResource() {
+      const explicitId =
+        requestedEventId &&
+        requestedEventId.trim() &&
+        requestedEventId !== "evt_comp_301"
+          ? requestedEventId.trim()
+          : null;
+
+      let resolvedId: string | null =
+        explicitId ??
+        (!selectedResourceId ||
+        selectedResourceId === bootstrap!.default_source_resource_id
+          ? bootstrap!.default_confirmed_event_id ?? null
+          : null);
+      let resolvedTitle = "확정된 경력 이벤트";
+      let resolvedStatus = "CONFIRMED";
+
+      try {
+        const params = new URLSearchParams({ limit: "50" });
+        if (!explicitId && selectedResourceId) {
+          params.set("source_resource_id", selectedResourceId);
+        }
+        const evRes = await effectiveFetch(`/v1/work-events?${params.toString()}`, {
+          method: "GET",
+          cache: "no-store",
+          headers: {
+            Accept: "application/json",
+            ...buildLiveAuthHeaders(bootstrap!),
+          },
+        });
+        if (evRes.ok) {
+          const evJson = (await evRes.json()) as {
+            items?: Array<{
+              event_id?: string;
+              id?: string;
+              title?: string;
+              status?: string;
+            }>;
+          };
+          const items = Array.isArray(evJson.items) ? evJson.items : [];
+          const matched =
+            (resolvedId
+              ? items.find((i) => (i.event_id || i.id) === resolvedId)
+              : undefined) ??
+            items.find((i) => i.status === "CONFIRMED") ??
+            items[0];
+          if (matched) {
+            resolvedId = (matched.event_id || matched.id) ?? resolvedId;
+            resolvedTitle = matched.title || resolvedTitle;
+            resolvedStatus = matched.status || resolvedStatus;
+          } else if (!explicitId && selectedResourceId) {
+            resolvedId = null;
+          }
+        }
+      } catch {
+        // Fall back to bootstrap default_confirmed_event_id when available
+      }
+
+      if (!active || !isMountedRef.current) return;
+      if (resolvedId) {
+        setResolvedClaimEvent({
+          eventId: resolvedId,
+          title: resolvedTitle,
+          status: resolvedStatus,
+        });
+      } else {
+        setResolvedClaimEvent(null);
+      }
+      setClaimEventLoading(false);
+    }
+
+    void resolveClaimForResource();
+    return () => {
+      active = false;
+    };
+  }, [bootstrap, effectiveFetch, requestedEventId, route, selectedResourceId]);
 
   const adapters = useMemo(() => {
     if (!bootstrap) return null;
@@ -478,7 +606,10 @@ function LivePg18Container({
         <header className="saas-topbar" data-testid="live-fullstack-status-bar">
           <div className="saas-topbar__inner">
             <div className="saas-topbar__left">
-              <Link href="/" className="saas-topbar__brand">
+              <Link
+                href={buildNavHref("/", selectedResourceId)}
+                className="saas-topbar__brand"
+              >
                 <BrandMark />
                 <span>Career Memory</span>
               </Link>
@@ -491,7 +622,7 @@ function LivePg18Container({
                   aria-label="Active workspace repository"
                   className="saas-topbar__repo-select"
                   value={selectedResourceId ?? ""}
-                  onChange={(e) => setSelectedResourceId(e.target.value || null)}
+                  onChange={(e) => handleSelectResource(e.target.value || null)}
                 >
                   {bootstrap.resources.map((res) => (
                     <option
@@ -514,7 +645,7 @@ function LivePg18Container({
                 return (
                   <Link
                     key={item.route}
-                    href={item.href}
+                    href={buildNavHref(item.href, selectedResourceId)}
                     className={`saas-topbar__link ${
                       active ? "saas-topbar__link--active" : ""
                     }`}
@@ -542,6 +673,8 @@ function LivePg18Container({
           loadingStartedAtMs={loadStartedAtMs}
           onShellRetry={handleRetryBootstrap}
           onBootstrapSettled={handleImportBootstrapSettled}
+          controlledSelectedRepoId={selectedResourceId}
+          onSelectedRepoChange={handleSelectResource}
         />
       )}
 
@@ -557,7 +690,13 @@ function LivePg18Container({
       )}
 
       {route === "claim-review" &&
-        (resolvedClaimEvent ? (
+        (claimEventLoading ? (
+          <WorkspaceLoadingSkeleton
+            testId="live-claim-review-loading"
+            startedAtMs={loadStartedAtMs}
+            onRetry={handleRetryBootstrap}
+          />
+        ) : resolvedClaimEvent ? (
           <ClaimReviewApp
             key={resolvedClaimEvent.eventId}
             adapter={adapters.claimReviewAdapter}
@@ -571,11 +710,16 @@ function LivePg18Container({
             <Card data-testid="live-claim-review-empty">
               <CardContent>
                 <p className="empty-state__title">
-                  확정된 경력 이벤트가 아직 없습니다
+                  {activeResource
+                    ? `${activeResource.repository_full_name} 저장소에 확정된 경력 이벤트가 아직 없습니다`
+                    : "확정된 경력 이벤트가 아직 없습니다"}
                 </p>
                 <p className="empty-state__body">
-                  먼저 <Link href="/event-review">이벤트 검토</Link>에서 경력
-                  이벤트를 확정한 뒤 성과 문장을 검토해 주세요.
+                  먼저{" "}
+                  <Link href={buildNavHref("/event-review", selectedResourceId)}>
+                    이벤트 검토
+                  </Link>
+                  에서 경력 이벤트를 확정한 뒤 성과 문장을 검토해 주세요.
                 </p>
               </CardContent>
             </Card>
@@ -588,6 +732,7 @@ function LivePg18Container({
           adapter={adapters.memoryOpsAdapter}
           initialRepositories={memoryOpsRepos}
           initialQuery={initialQuery}
+          preferredSourceResourceId={selectedResourceId}
         />
       )}
 
@@ -628,6 +773,9 @@ function HostedBffContainer({
   const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
   const [resolvedClaimEvent, setResolvedClaimEvent] =
     useState<ResolvedClaimEventMeta | null>(null);
+  const [claimEventLoading, setClaimEventLoading] = useState(
+    route === "claim-review"
+  );
   const [reloadNonce, setReloadNonce] = useState(0);
   const [loadStartedAtMs, setLoadStartedAtMs] = useState(() => Date.now());
   const [importBootstrapSettled, setImportBootstrapSettled] = useState(false);
@@ -636,6 +784,24 @@ function HostedBffContainer({
   );
   const [aiModalOpen, setAiModalOpen] = useState(false);
   const isMountedRef = useRef(true);
+
+  const handleSelectResource = useCallback(
+    (nextResourceId: string | null) => {
+      setSelectedResourceId(nextResourceId);
+      if (session?.workspace_id) {
+        if (nextResourceId) {
+          rememberedResourceByWorkspace.set(
+            session.workspace_id,
+            nextResourceId
+          );
+        } else {
+          rememberedResourceByWorkspace.delete(session.workspace_id);
+        }
+      }
+      syncResourceQueryParam(nextResourceId);
+    },
+    [session?.workspace_id]
+  );
 
   useEffect(() => {
     return subscribeAiConnectionUpdated((nextStatus) => {
@@ -669,11 +835,13 @@ function HostedBffContainer({
   }, []);
 
   const handleSignedOutState = useCallback(() => {
+    rememberedResourceByWorkspace.clear();
     setAuthenticated(false);
     setCsrfToken(null);
     setSession(null);
     setSelectedResourceId(null);
     setResolvedClaimEvent(null);
+    setClaimEventLoading(false);
     setImportBootstrapSettled(false);
     setAiStatus(createDefaultAiConnectionStatus());
     setAiModalOpen(false);
@@ -702,70 +870,13 @@ function HostedBffContainer({
         setAuthenticated(true);
         setCsrfToken(activeCsrf);
         setSession(activeSession);
-        setSelectedResourceId(
-          activeSession.default_source_resource_id ??
-            activeSession.resources[0]?.source_resource_id ??
-            null
+        const resolvedResource = resolveInitialSelectedResourceId(
+          activeSession.workspace_id,
+          activeSession.resources,
+          activeSession.default_source_resource_id
         );
-
-        if (route === "claim-review") {
-          const explicitId =
-            requestedEventId &&
-            requestedEventId.trim() &&
-            requestedEventId !== "evt_comp_301"
-              ? requestedEventId.trim()
-              : null;
-
-          let resolvedId = explicitId ?? activeSession.default_confirmed_event_id;
-          let resolvedTitle = "확정된 경력 이벤트";
-          let resolvedStatus = "CONFIRMED";
-
-          try {
-            const bffFetch = createHostedBffFetch({
-              workspaceId: activeSession.workspace_id,
-              csrfToken: activeCsrf,
-              fetchImpl: effectiveFetch,
-            });
-            const evRes = await bffFetch("/bff/v1/work-events?limit=50", {
-              method: "GET",
-              headers: {
-                Accept: "application/json",
-              },
-            });
-            if (evRes.ok) {
-              const evJson = (await evRes.json()) as {
-                items?: Array<{
-                  event_id?: string;
-                  id?: string;
-                  title?: string;
-                  status?: string;
-                }>;
-              };
-              const items = Array.isArray(evJson.items) ? evJson.items : [];
-              const matched =
-                (resolvedId
-                  ? items.find((i) => (i.event_id || i.id) === resolvedId)
-                  : undefined) ??
-                items.find((i) => i.status === "CONFIRMED") ??
-                items[0];
-              if (matched) {
-                resolvedId = (matched.event_id || matched.id) ?? resolvedId;
-                resolvedTitle = matched.title || resolvedTitle;
-                resolvedStatus = matched.status || resolvedStatus;
-              }
-            }
-          } catch {
-            // Fall back to session default_confirmed_event_id
-          }
-
-          if (active && isMountedRef.current && resolvedId) {
-            setResolvedClaimEvent({
-              eventId: resolvedId,
-              title: resolvedTitle,
-              status: resolvedStatus,
-            });
-          }
-        }
+        setSelectedResourceId(resolvedResource);
+        syncResourceQueryParam(resolvedResource);
         setLoading(false);
       } catch (err) {
         if (!active || !isMountedRef.current) return;
@@ -783,7 +894,103 @@ function HostedBffContainer({
       active = false;
       isMountedRef.current = false;
     };
-  }, [effectiveFetch, handleSignedOutState, reloadNonce, requestedEventId, route]);
+  }, [effectiveFetch, handleSignedOutState, reloadNonce, route]);
+
+  useEffect(() => {
+    if (route !== "claim-review" || !authenticated || !session || !csrfToken) {
+      setClaimEventLoading(false);
+      return;
+    }
+    let active = true;
+    setClaimEventLoading(true);
+
+    async function resolveHostedClaimForResource() {
+      const explicitId =
+        requestedEventId &&
+        requestedEventId.trim() &&
+        requestedEventId !== "evt_comp_301"
+          ? requestedEventId.trim()
+          : null;
+
+      let resolvedId: string | null =
+        explicitId ??
+        (!selectedResourceId ||
+        selectedResourceId === session!.default_source_resource_id
+          ? session!.default_confirmed_event_id ?? null
+          : null);
+      let resolvedTitle = "확정된 경력 이벤트";
+      let resolvedStatus = "CONFIRMED";
+
+      try {
+        const bffFetch = createHostedBffFetch({
+          workspaceId: session!.workspace_id,
+          csrfToken: csrfToken!,
+          fetchImpl: effectiveFetch,
+        });
+        const params = new URLSearchParams({ limit: "50" });
+        if (!explicitId && selectedResourceId) {
+          params.set("source_resource_id", selectedResourceId);
+        }
+        const evRes = await bffFetch(`/bff/v1/work-events?${params.toString()}`, {
+          method: "GET",
+          headers: {
+            Accept: "application/json",
+          },
+        });
+        if (evRes.ok) {
+          const evJson = (await evRes.json()) as {
+            items?: Array<{
+              event_id?: string;
+              id?: string;
+              title?: string;
+              status?: string;
+            }>;
+          };
+          const items = Array.isArray(evJson.items) ? evJson.items : [];
+          const matched =
+            (resolvedId
+              ? items.find((i) => (i.event_id || i.id) === resolvedId)
+              : undefined) ??
+            items.find((i) => i.status === "CONFIRMED") ??
+            items[0];
+          if (matched) {
+            resolvedId = (matched.event_id || matched.id) ?? resolvedId;
+            resolvedTitle = matched.title || resolvedTitle;
+            resolvedStatus = matched.status || resolvedStatus;
+          } else if (!explicitId && selectedResourceId) {
+            resolvedId = null;
+          }
+        }
+      } catch {
+        // Fall back to session default_confirmed_event_id when available
+      }
+
+      if (!active || !isMountedRef.current) return;
+      if (resolvedId) {
+        setResolvedClaimEvent({
+          eventId: resolvedId,
+          title: resolvedTitle,
+          status: resolvedStatus,
+        });
+      } else {
+        setResolvedClaimEvent(null);
+      }
+      setClaimEventLoading(false);
+    }
+
+    void resolveHostedClaimForResource();
+    return () => {
+      active = false;
+    };
+  }, [
+    authenticated,
+    csrfToken,
+    effectiveFetch,
+    requestedEventId,
+    route,
+    selectedResourceId,
+    session,
+  ]);
 
   const adapters = useMemo(() => {
     if (!authenticated || !session || !csrfToken) return null;
@@ -965,7 +1172,10 @@ function HostedBffContainer({
         <header className="saas-topbar" data-testid="hosted-bff-status-bar">
           <div className="saas-topbar__inner">
             <div className="saas-topbar__left">
-              <Link href="/" className="saas-topbar__brand">
+              <Link
+                href={buildNavHref("/", selectedResourceId)}
+                className="saas-topbar__brand"
+              >
                 <BrandMark />
                 <span>Career Memory</span>
               </Link>
@@ -978,7 +1188,7 @@ function HostedBffContainer({
                   aria-label="Active workspace repository"
                   className="saas-topbar__repo-select"
                   value={selectedResourceId ?? ""}
-                  onChange={(e) => setSelectedResourceId(e.target.value || null)}
+                  onChange={(e) => handleSelectResource(e.target.value || null)}
                 >
                   {session.resources.map((res) => (
                     <option
@@ -1001,7 +1211,7 @@ function HostedBffContainer({
                 return (
                   <Link
                     key={item.route}
-                    href={item.href}
+                    href={buildNavHref(item.href, selectedResourceId)}
                     className={`saas-topbar__link ${
                       active ? "saas-topbar__link--active" : ""
                     }`}
@@ -1041,6 +1251,8 @@ function HostedBffContainer({
           loadingStartedAtMs={loadStartedAtMs}
           onShellRetry={handleRetrySession}
           onBootstrapSettled={handleImportBootstrapSettled}
+          controlledSelectedRepoId={selectedResourceId}
+          onSelectedRepoChange={handleSelectResource}
         />
       )}
 
@@ -1056,7 +1268,13 @@ function HostedBffContainer({
       )}
 
       {route === "claim-review" &&
-        (resolvedClaimEvent ? (
+        (claimEventLoading ? (
+          <WorkspaceLoadingSkeleton
+            testId="hosted-claim-review-loading"
+            startedAtMs={loadStartedAtMs}
+            onRetry={handleRetrySession}
+          />
+        ) : resolvedClaimEvent ? (
           <ClaimReviewApp
             key={resolvedClaimEvent.eventId}
             adapter={adapters.claimReviewAdapter}
@@ -1072,11 +1290,16 @@ function HostedBffContainer({
             <Card data-testid="hosted-claim-review-empty">
               <CardContent>
                 <p className="empty-state__title">
-                  확정된 경력 이벤트가 아직 없습니다
+                  {activeResource
+                    ? `${activeResource.repository_full_name} 저장소에 확정된 경력 이벤트가 아직 없습니다`
+                    : "확정된 경력 이벤트가 아직 없습니다"}
                 </p>
                 <p className="empty-state__body">
-                  먼저 <Link href="/event-review">이벤트 검토</Link>에서 경력
-                  이벤트를 확정한 뒤 성과 문장을 검토해 주세요.
+                  먼저{" "}
+                  <Link href={buildNavHref("/event-review", selectedResourceId)}>
+                    이벤트 검토
+                  </Link>
+                  에서 경력 이벤트를 확정한 뒤 성과 문장을 검토해 주세요.
                 </p>
               </CardContent>
             </Card>
@@ -1089,6 +1312,7 @@ function HostedBffContainer({
           adapter={adapters.memoryOpsAdapter}
           initialRepositories={memoryOpsRepos}
           initialQuery={initialQuery}
+          preferredSourceResourceId={selectedResourceId}
         />
       )}
 

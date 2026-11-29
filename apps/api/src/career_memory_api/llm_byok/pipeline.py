@@ -444,7 +444,7 @@ class ByokLlmPipelineService:
                     config,
                     system_prompt=system_prompt_2a,
                     user_prompt=user_prompt_2a,
-                    max_tokens=1024,
+                    max_tokens=2048,
                     temperature=0.1,
                 )
             except ByokLlmError as exc:
@@ -559,7 +559,7 @@ class ByokLlmPipelineService:
                     config,
                     system_prompt=system_prompt_2b,
                     user_prompt=user_prompt_2b,
-                    max_tokens=512,
+                    max_tokens=1536,
                     temperature=0.0,
                 )
             except ByokLlmError as exc:
@@ -916,7 +916,7 @@ class ByokLlmPipelineService:
                 config,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
-                max_tokens=800,
+                max_tokens=2048,
                 temperature=0.1,
             )
         except ByokLlmError as exc:
@@ -1326,7 +1326,7 @@ class ByokLlmPipelineService:
                 config,
                 system_prompt=system_prompt_3a,
                 user_prompt=user_prompt_3a,
-                max_tokens=512,
+                max_tokens=1536,
                 temperature=0.2,
             )
         except ByokLlmError as exc:
@@ -1526,7 +1526,7 @@ class ByokLlmPipelineService:
                 config,
                 system_prompt=system_prompt_3b,
                 user_prompt=user_prompt_3b,
-                max_tokens=512,
+                max_tokens=1536,
                 temperature=0.0,
             )
         except ByokLlmError as exc:
@@ -1782,7 +1782,7 @@ class ByokLlmPipelineService:
                 config,
                 system_prompt=system_prompt_3c,
                 user_prompt=user_prompt_3c,
-                max_tokens=768,
+                max_tokens=1536,
                 temperature=0.0,
             )
         except ByokLlmError as exc:

@@ -18,6 +18,7 @@ Core safety invariants:
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import uuid
@@ -28,6 +29,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
+
+logger = logging.getLogger(__name__)
 
 from career_memory_api.event_candidates.flags import ReviewFlagInputs, evaluate_review_flags
 from career_memory_api.event_candidates.models import ReviewFlagCode
@@ -158,19 +161,107 @@ class EventSummaryBackfillEnricher:
         requests_used = 0
         rate_limited = False
         deadline_reached = False
+        last_error_code: str | None = None
 
-        # Phase 2 + 3: Per-event HTTP fetch (outside DB) + short transactional DB update
+        # Reserve time for batched DB commit so HTTP enrichment never starves persistence.
+        http_deadline: float | None = None
+        if deadline_monotonic is not None:
+            remaining_total = deadline_monotonic - time.monotonic()
+            reserve = min(5.0, max(1.0, remaining_total * 0.2))
+            http_deadline = deadline_monotonic - reserve
+
+        # Track stale ephemeral OAuth tokens per (provider_resource_id, token_secret_ref):
+        # if a public-repo request gets HTTP 401 AUTH_REVOKED, fall back to anonymous public GET.
+        fallback_anonymous_refs: set[tuple[str, str]] = set()
+
+        def _effective_token_ref(provider_resource_id: str, raw_ref: str) -> str | None:
+            if not raw_ref or (provider_resource_id, raw_ref) in fallback_anonymous_refs:
+                return None
+            return raw_ref
+
+        def _call_github_with_public_fallback(
+            provider_resource_id: str,
+            raw_ref: str,
+            fn: Callable[[str | None], Any],
+        ) -> Any:
+            nonlocal requests_used, rate_limited, last_error_code
+            tok_ref = _effective_token_ref(provider_resource_id, raw_ref)
+            requests_used += 1
+            try:
+                return fn(tok_ref)
+            except GitHubProviderError as exc:
+                last_error_code = exc.code.value
+                if tok_ref is not None and exc.code is GitHubErrorCode.AUTH_REVOKED:
+                    fallback_anonymous_refs.add((provider_resource_id, raw_ref))
+                    if requests_used < req_cap:
+                        requests_used += 1
+                        try:
+                            return fn(None)
+                        except GitHubProviderError as retry_exc:
+                            last_error_code = retry_exc.code.value
+                            if retry_exc.code is GitHubErrorCode.RATE_LIMITED:
+                                rate_limited = True
+                            raise
+                if exc.code is GitHubErrorCode.RATE_LIMITED:
+                    rate_limited = True
+                raise
+
+        # Phase 2A: Batch pre-fetch up to 100 PRs per repository in 1 HTTP request so real
+        # PR titles, authors, labels, dates, and HTML URLs are populated even under tight
+        # rate limits or time budgets (before optional per-PR diff-stat/files calls).
+        batch_pr_meta_by_repo: dict[str, dict[int, dict[str, Any]]] = {}
+        seen_pr_repos: set[str] = set()
+        if hasattr(self._github_client, "fetch_pull_requests_metadata_batch_by_resource"):
+            for cand in candidates:
+                if cand.anchor_mode is not WorkEventAnchorMode.PR:
+                    continue
+                if cand.provider_resource_id in seen_pr_repos:
+                    continue
+                seen_pr_repos.add(cand.provider_resource_id)
+                if shutdown_event is not None and shutdown_event.is_set():
+                    break
+                if http_deadline is not None and time.monotonic() >= http_deadline:
+                    deadline_reached = True
+                    break
+                if rate_limited or requests_used >= req_cap:
+                    break
+                try:
+                    batch_map = _call_github_with_public_fallback(
+                        cand.provider_resource_id,
+                        cand.token_secret_ref,
+                        lambda ref, rid=cand.provider_resource_id: (
+                            self._github_client.fetch_pull_requests_metadata_batch_by_resource(
+                                provider_resource_id=rid,
+                                page=1,
+                                per_page=100,
+                                token_secret_ref=ref,
+                            )
+                        ),
+                    )
+                    if isinstance(batch_map, dict):
+                        batch_pr_meta_by_repo[cand.provider_resource_id] = batch_map
+                except Exception:  # noqa: BLE001
+                    pass
+
+        pending_updates_by_resource: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+
+        # Phase 2B: Per-event metadata assembly + bounded optional per-PR stats/files fetches
         for cand in candidates:
             if shutdown_event is not None and shutdown_event.is_set():
-                break
-            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                deadline_reached = True
                 break
 
             events_scanned += 1
             merged_source_meta = dict(cand.rev_metadata)
             remote_fetch_needed = False
             remote_primary_failed = False
+            http_allowed = (
+                not rate_limited
+                and requests_used < req_cap
+                and (http_deadline is None or time.monotonic() < http_deadline)
+                and (shutdown_event is None or not shutdown_event.is_set())
+            )
+            if http_deadline is not None and time.monotonic() >= http_deadline:
+                deadline_reached = True
 
             if cand.anchor_mode is WorkEventAnchorMode.PR:
                 pr_num = (
@@ -178,6 +269,12 @@ class EventSummaryBackfillEnricher:
                     or _optional_int(cand.current_summary_meta.get("pr_number"))
                     or _optional_int(cand.provider_object_id)
                 )
+                batch_hit: dict[str, Any] | None = None
+                if pr_num is not None:
+                    batch_hit = batch_pr_meta_by_repo.get(cand.provider_resource_id, {}).get(pr_num)
+                    if batch_hit:
+                        merged_source_meta.update(batch_hit)
+
                 has_real_title = (
                     sanitize_single_line_title(merged_source_meta.get("title")) is not None
                     or not _is_placeholder_title(cand.current_title)
@@ -188,19 +285,20 @@ class EventSummaryBackfillEnricher:
                 )
                 if pr_num is not None and pr_num >= 1 and (not has_real_title or needs_stats):
                     remote_fetch_needed = True
-                    if not rate_limited and requests_used < req_cap:
-                        requests_used += 1
+                    if http_allowed:
                         try:
-                            remote_meta = self._github_client.fetch_pull_request_metadata_by_resource(
-                                provider_resource_id=cand.provider_resource_id,
-                                pr_number=pr_num,
-                                token_secret_ref=cand.token_secret_ref,
+                            remote_meta = _call_github_with_public_fallback(
+                                cand.provider_resource_id,
+                                cand.token_secret_ref,
+                                lambda ref, rid=cand.provider_resource_id, num=pr_num: (
+                                    self._github_client.fetch_pull_request_metadata_by_resource(
+                                        provider_resource_id=rid,
+                                        pr_number=num,
+                                        token_secret_ref=ref,
+                                    )
+                                ),
                             )
                             merged_source_meta.update(remote_meta)
-                        except GitHubProviderError as exc:
-                            remote_primary_failed = True
-                            if exc.code is GitHubErrorCode.RATE_LIMITED:
-                                rate_limited = True
                         except Exception:  # noqa: BLE001
                             remote_primary_failed = True
                     else:
@@ -214,25 +312,25 @@ class EventSummaryBackfillEnricher:
                     and not cand.unit_file_paths
                     and not rate_limited
                     and requests_used < req_cap
-                    and (deadline_monotonic is None or time.monotonic() < deadline_monotonic)
+                    and (http_deadline is None or time.monotonic() < http_deadline)
                     and (shutdown_event is None or not shutdown_event.is_set())
                 ):
-                    requests_used += 1
                     try:
-                        top_paths, file_extensions = (
-                            self._github_client.fetch_pull_request_files_summary_by_resource(
-                                provider_resource_id=cand.provider_resource_id,
-                                pr_number=pr_num,
-                                token_secret_ref=cand.token_secret_ref,
-                            )
+                        top_paths, file_extensions = _call_github_with_public_fallback(
+                            cand.provider_resource_id,
+                            cand.token_secret_ref,
+                            lambda ref, rid=cand.provider_resource_id, num=pr_num: (
+                                self._github_client.fetch_pull_request_files_summary_by_resource(
+                                    provider_resource_id=rid,
+                                    pr_number=num,
+                                    token_secret_ref=ref,
+                                )
+                            ),
                         )
                         if top_paths:
                             merged_source_meta["top_paths"] = top_paths
                         if file_extensions:
                             merged_source_meta["file_extensions"] = file_extensions
-                    except GitHubProviderError as exc:
-                        if exc.code is GitHubErrorCode.RATE_LIMITED:
-                            rate_limited = True
                     except Exception:  # noqa: BLE001
                         pass
 
@@ -278,9 +376,8 @@ class EventSummaryBackfillEnricher:
                     )
                 )
 
-                # Mark summary_version=1 when primary metadata was fetched or no fetch was needed.
-                # If rate-limited (429) or still missing a real title after a failed fetch, leave
-                # summary_version unset so a subsequent recover pass can complete enrichment.
+                # Mark summary_version=1 when primary metadata (or batch title + non-rate-limited
+                # detail) was resolved without leaving a placeholder title behind.
                 mark_version = not (
                     remote_fetch_needed
                     and remote_primary_failed
@@ -325,19 +422,20 @@ class EventSummaryBackfillEnricher:
                 )
                 if len(commit_sha) == 40 and (not has_real_title or needs_stats):
                     remote_fetch_needed = True
-                    if not rate_limited and requests_used < req_cap:
-                        requests_used += 1
+                    if http_allowed:
                         try:
-                            remote_meta = self._github_client.fetch_commit_metadata_by_resource(
-                                provider_resource_id=cand.provider_resource_id,
-                                commit_sha=commit_sha,
-                                token_secret_ref=cand.token_secret_ref,
+                            remote_meta = _call_github_with_public_fallback(
+                                cand.provider_resource_id,
+                                cand.token_secret_ref,
+                                lambda ref, rid=cand.provider_resource_id, sha=commit_sha: (
+                                    self._github_client.fetch_commit_metadata_by_resource(
+                                        provider_resource_id=rid,
+                                        commit_sha=sha,
+                                        token_secret_ref=ref,
+                                    )
+                                ),
                             )
                             merged_source_meta.update(remote_meta)
-                        except GitHubProviderError as exc:
-                            remote_primary_failed = True
-                            if exc.code is GitHubErrorCode.RATE_LIMITED:
-                                rate_limited = True
                         except Exception:  # noqa: BLE001
                             remote_primary_failed = True
                     else:
@@ -404,18 +502,42 @@ class EventSummaryBackfillEnricher:
                 events_skipped += 1
                 continue
 
-            # Persist update in a short isolated DB transaction with pre-write policy/user checks
-            updated = self._apply_event_enrichment(
-                ws_uuid=ws_uuid,
-                event_id=cand.event_id,
-                source_resource_id=cand.source_resource_id,
-                desired_title=effective_title,
-                new_summary_meta=new_summary_meta,
-            )
-            if updated:
-                events_updated += 1
-            else:
+            # Skip no-op writes locally before opening DB transaction
+            preview_meta = dict(cand.current_summary_meta)
+            preview_meta.update(new_summary_meta)
+            if effective_title == cand.current_title and preview_meta == cand.current_summary_meta:
                 events_skipped += 1
+                continue
+
+            pending_updates_by_resource.setdefault(cand.source_resource_id, []).append(
+                (cand.event_id, effective_title, new_summary_meta)
+            )
+
+        # Phase 3: Batched DB persistence (1 short transaction per source_resource_id)
+        for source_resource_id, updates in pending_updates_by_resource.items():
+            if shutdown_event is not None and shutdown_event.is_set():
+                break
+            applied = self._apply_batch_enrichment(
+                ws_uuid=ws_uuid,
+                source_resource_id=source_resource_id,
+                updates=updates,
+            )
+            events_updated += applied
+            events_skipped += max(0, len(updates) - applied)
+
+        logger.info(
+            "summary_backfill_pass workspace_id=%s scanned=%d updated=%d skipped=%d "
+            "github_requests=%d rate_limited=%s deadline_reached=%s anon_fallback=%s last_error=%s",
+            ws_uuid,
+            events_scanned,
+            events_updated,
+            events_skipped,
+            requests_used,
+            rate_limited,
+            deadline_reached,
+            bool(fallback_anonymous_refs),
+            last_error_code or "none",
+        )
 
         return SummaryBackfillResult(
             workspace_id=ws_uuid,
@@ -648,6 +770,129 @@ class EventSummaryBackfillEnricher:
                             )
                         )
                     return out
+
+    def _apply_batch_enrichment(
+        self,
+        *,
+        ws_uuid: str,
+        source_resource_id: str,
+        updates: list[tuple[str, str, dict[str, Any]]],
+    ) -> int:
+        if not updates:
+            return 0
+        ts = self._clock()
+        by_event_id = {ev_id: (desired_title, new_meta) for ev_id, desired_title, new_meta in updates}
+        ordered_ids = sorted(by_event_id.keys())
+
+        with self._worker_connection_factory() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    bind_worker_workspace_context(cur, ws_uuid)
+
+                    # Re-check policy & deletion fence once for the repository right before commit
+                    if is_deletion_fence_active(cur, ws_uuid, source_resource_id):
+                        return 0
+                    cur.execute(
+                        """
+                        SELECT res.status, res.visibility, res.raw_storage_mode, sa.status
+                        FROM public.source_resources res
+                        JOIN public.source_accounts sa
+                          ON sa.workspace_id = res.workspace_id
+                         AND sa.id = res.source_account_id
+                        WHERE res.workspace_id = %s::uuid
+                          AND res.id = %s::uuid
+                        FOR KEY SHARE OF res
+                        """,
+                        (ws_uuid, source_resource_id),
+                    )
+                    res_row = cur.fetchone()
+                    if (
+                        res_row is None
+                        or str(res_row[0]) != "ACTIVE"
+                        or str(res_row[1]) != ResourceVisibility.PUBLIC.value
+                        or str(res_row[2]) != "NONE"
+                        or str(res_row[3]) != "ACTIVE"
+                    ):
+                        return 0
+
+                    cur.execute(
+                        """
+                        SELECT id::text, version, status, created_by, title, summary_metadata
+                        FROM public.work_events
+                        WHERE workspace_id = %s::uuid
+                          AND id = ANY(%s::uuid[])
+                        ORDER BY id ASC
+                        FOR UPDATE
+                        """,
+                        (ws_uuid, ordered_ids),
+                    )
+                    locked_rows = cur.fetchall()
+                    if not locked_rows:
+                        return 0
+
+                    upd_ids: list[str] = []
+                    upd_titles: list[str] = []
+                    upd_metas: list[str] = []
+                    for ev_row in locked_rows:
+                        ev_id = str(ev_row[0])
+                        ev_version = int(ev_row[1])
+                        ev_status = str(ev_row[2])
+                        ev_created_by = str(ev_row[3])
+                        ev_title = str(ev_row[4])
+                        ev_meta = dict(ev_row[5] or {})
+
+                        # Absolute user protection: never mutate reviewed / user-owned events
+                        if (
+                            ev_version != 1
+                            or ev_status != WorkEventStatus.CANDIDATE.value
+                            or ev_created_by != RecordOrigin.RULE.value
+                        ):
+                            continue
+
+                        desired_title, new_summary_meta = by_event_id[ev_id]
+                        if _is_placeholder_title(ev_title) and desired_title.strip():
+                            final_title = desired_title.strip()
+                        else:
+                            final_title = ev_title
+
+                        merged_meta = dict(ev_meta)
+                        merged_meta.update(new_summary_meta)
+                        assert_no_forbidden_raw_keys(
+                            merged_meta, field_name="work_events.summary_metadata"
+                        )
+                        assert_no_forbidden_secret_keys(
+                            merged_meta, field_name="work_events.summary_metadata"
+                        )
+
+                        if final_title == ev_title and merged_meta == ev_meta:
+                            continue
+
+                        upd_ids.append(ev_id)
+                        upd_titles.append(final_title)
+                        upd_metas.append(json.dumps(merged_meta, sort_keys=True))
+
+                    if not upd_ids:
+                        return 0
+
+                    cur.execute(
+                        """
+                        UPDATE public.work_events AS we
+                        SET title = v.title,
+                            summary_metadata = v.summary_metadata,
+                            updated_at = %s
+                        FROM (
+                            SELECT *
+                            FROM unnest(%s::uuid[], %s::text[], %s::jsonb[])
+                        ) AS v(id, title, summary_metadata)
+                        WHERE we.workspace_id = %s::uuid
+                          AND we.id = v.id
+                          AND we.version = 1
+                          AND we.status = 'CANDIDATE'
+                          AND we.created_by = 'RULE'
+                        """,
+                        (ts, upd_ids, upd_titles, upd_metas, ws_uuid),
+                    )
+                    return int(cur.rowcount or 0)
 
     def _apply_event_enrichment(
         self,

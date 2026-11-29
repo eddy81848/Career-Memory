@@ -236,19 +236,29 @@ describe("HostedBffShell (NEXT_PUBLIC_API_MODE=hosted)", () => {
     });
 
     const loginLink = screen.getByTestId("hosted-login-link");
-    expect(loginLink).toHaveTextContent(
-      "Supabase Auth로 로그인 (PKCE · HttpOnly Cookie)"
-    );
+    expect(loginLink).toHaveTextContent("GitHub 계정으로 시작하기");
     expect(loginLink).toHaveAttribute(
       "href",
       "/auth/login?next=%2Fevent-review"
+    );
+
+    // Default unauthenticated gate must hide internal jargon until accordion is opened
+    const gateText = screen.getByTestId("hosted-auth-gate").textContent ?? "";
+    expect(gateText).not.toContain("OD-010");
+    expect(gateText).not.toContain("HOSTED BFF MODE");
+    expect(gateText).not.toContain("PKCE");
+
+    // Progressive disclosure: opening accordion reveals PKCE/HttpOnly details
+    fireEvent.click(screen.getByTestId("auth-gate-details-trigger"));
+    expect(screen.getByTestId("auth-gate-details-accordion")).toHaveTextContent(
+      "HttpOnly; Secure; SameSite=Lax"
     );
 
     expect(localGetSpy).not.toHaveBeenCalled();
     expect(localSetSpy).not.toHaveBeenCalled();
   });
 
-  it("drives /bff/v1/* across all 4 routes with zero Authorization header, zero storage access, and CSRF-protected logout", async () => {
+  it("drives /bff/v1/* across all 4 routes with zero Authorization header, zero storage access, clean SaaS header, and CSRF-protected logout", async () => {
     const localGetSpy = vi.spyOn(Storage.prototype, "getItem");
     const localSetSpy = vi.spyOn(Storage.prototype, "setItem");
 
@@ -272,9 +282,15 @@ describe("HostedBffShell (NEXT_PUBLIC_API_MODE=hosted)", () => {
       await waitFor(() => {
         expect(screen.getByTestId("hosted-bff-status-bar")).toBeInTheDocument();
       });
-      expect(screen.getByTestId("hosted-provider-mode-badge")).toHaveTextContent(
-        "hosted_supabase"
-      );
+
+      // Clean SaaS header must NOT expose internal mode badges or /dev/logs link
+      const header = screen.getByTestId("hosted-bff-status-bar");
+      expect(header).toHaveTextContent("Career Memory");
+      expect(header).toHaveTextContent("프로젝트 불러오기");
+      expect(header).not.toHaveTextContent("HOSTED BFF MODE");
+      expect(header).not.toHaveTextContent("hosted_supabase");
+      expect(header.querySelector('a[href="/dev/logs"]')).toBeNull();
+
       expect(seenRequests.some((r) => r.url === "/auth/session")).toBe(true);
       expect(seenRequests.some((r) => r.url === "/local-dev/bootstrap")).toBe(
         false

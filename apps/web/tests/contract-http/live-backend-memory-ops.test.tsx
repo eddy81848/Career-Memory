@@ -323,8 +323,9 @@ describe("Live PG18 M5 FastAPI + EdgeGuard <-> MemoryOpsApp & FetchMemoryOpsHttp
       ctx.repo_b.source_resource_id
     );
     await waitFor(() => {
-      expect(screen.getByTestId("search-response-meta")).toHaveTextContent(
-        `scope.source_resource_id=${ctx.repo_b.source_resource_id}`
+      expect(screen.getByTestId("memory-search-panel")).toHaveAttribute(
+        "data-scope-source-resource-id",
+        ctx.repo_b.source_resource_id
       );
     });
     const repoBItems = Array.from(
@@ -361,11 +362,10 @@ describe("Live PG18 M5 FastAPI + EdgeGuard <-> MemoryOpsApp & FetchMemoryOpsHttp
     );
     expect(receipt).toHaveAttribute("data-fence-active", "true");
 
-    // Extract live deletion_job_id from the rendered receipt panel subtitle
-    const subtitleText = receipt.textContent ?? "";
-    const jobIdMatch = subtitleText.match(/deletion_job_id=([0-9a-f-]{36})/);
-    expect(jobIdMatch).not.toBeNull();
-    const deletionJobId = jobIdMatch![1]!;
+    // Extract live deletion_job_id from the rendered receipt panel attribute
+    const deletionJobId = receipt.getAttribute("data-deletion-job-id");
+    expect(deletionJobId).toMatch(/^[0-9a-f-]{36}$/);
+    if (!deletionJobId) return;
 
     // Immediately after 202 confirm (before worker finishes), live /v1/search for Repo A returns 0 hits!
     const searchRepoAImmediate = await transport.searchMemory({

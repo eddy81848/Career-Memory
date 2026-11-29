@@ -9,6 +9,8 @@ import {
   extractMetricSixElementPills,
   formatClaimStatusBadge,
   formatComputedVerificationBadge,
+  formatFreeAlternativeLabel,
+  MANUAL_MODE_NOTICE,
 } from "./claim-review-presenter";
 
 function makeClaim(
@@ -51,12 +53,34 @@ function makeClaim(
 }
 
 describe("claim-review-presenter", () => {
-  it("keeps workflow status distinct from read-only computed_verification badges", () => {
+  it("formats workflow status and read-only computed_verification badges in natural Korean without internal codes", () => {
     const statusBadge = formatClaimStatusBadge("APPROVED");
-    const verBadge = formatComputedVerificationBadge("USER_CONFIRMED");
-    expect(statusBadge.label).toContain("APPROVED");
-    expect(verBadge.label).toContain("USER_CONFIRMED");
-    expect(verBadge.label).toContain("읽기 전용");
+    const verifiedBadge = formatComputedVerificationBadge("SOURCE_VERIFIED");
+    const userBadge = formatComputedVerificationBadge("USER_CONFIRMED");
+    const unverifiedBadge = formatComputedVerificationBadge("UNVERIFIED");
+
+    expect(statusBadge.label).toBe("승인됨");
+    expect(statusBadge.tone).toBe("success");
+    expect(verifiedBadge.label).toBe("원문 근거 확인됨");
+    expect(verifiedBadge.tone).toBe("success");
+    expect(userBadge.label).toBe("직접 작성 문장");
+    expect(userBadge.tone).toBe("warning");
+    expect(unverifiedBadge.label).toBe("근거 재확인 필요");
+    expect(unverifiedBadge.tone).toBe("danger");
+
+    for (const label of [
+      statusBadge.label,
+      verifiedBadge.label,
+      userBadge.label,
+      unverifiedBadge.label,
+      MANUAL_MODE_NOTICE,
+    ]) {
+      expect(label).not.toMatch(
+        /OD-001|OD-002|OD-014|OFF_MANUAL_ONLY|raw_storage_mode|VERIFIED_SOURCE_BACKED|SOURCE_VERIFIED|USER_CONFIRMED|UNVERIFIED/
+      );
+    }
+
+    expect(formatFreeAlternativeLabel("Reduce scope")).toBe("분석 범위 줄이기");
   });
 
   it("enforces workspace entry guard (SUCCESS + import_ready) and policy/deletion locks", () => {
@@ -76,21 +100,22 @@ describe("claim-review-presenter", () => {
       lockCode: "IMPORT_NOT_READY",
     });
 
-    expect(
-      evaluateWorkspaceGuard({
-        import_ready: true,
-        import_status: "SUCCESS",
-        policy_status: "DELETION_PENDING",
-        event_id: "evt_1",
-        event_title: "Test",
-        event_status: "CONFIRMED",
-        repository_label: "org/repo",
-      })
-    ).toMatchObject({
+    const deletionGate = evaluateWorkspaceGuard({
+      import_ready: true,
+      import_status: "SUCCESS",
+      policy_status: "DELETION_PENDING",
+      event_id: "evt_1",
+      event_title: "Test",
+      event_status: "CONFIRMED",
+      repository_label: "org/repo",
+    });
+    expect(deletionGate).toMatchObject({
       canEnter: true,
       mutationsLocked: true,
       lockCode: "DELETION_PENDING",
     });
+    expect(deletionGate.lockReason).not.toContain("OD-003");
+    expect(deletionGate.lockReason).not.toContain("DELETION_PENDING");
   });
 
   it("blocks approval when UNSUPPORTED/STALE atoms exist or claim needs revalidation, and requires ack for MIXED/USER_CONFIRMED", () => {
@@ -125,7 +150,7 @@ describe("claim-review-presenter", () => {
     ).toBe(true);
   });
 
-  it("extracts CLAIM-06 6-element metric pills accurately", () => {
+  it("extracts 6-element metric pills accurately with clean Korean labels", () => {
     const complete = extractMetricSixElementPills({
       value: "42",
       unit: "%",
@@ -136,6 +161,9 @@ describe("claim-review-presenter", () => {
     });
     expect(complete.completeCount).toBe(6);
     expect(complete.isComplete).toBe(true);
+    expect(
+      complete.pills.find((p) => p.key === "environment_scope")?.displayValue
+    ).toBe("운영 환경");
 
     const incomplete = extractMetricSixElementPills({
       value: "100",
@@ -146,7 +174,7 @@ describe("claim-review-presenter", () => {
     expect(incomplete.isComplete).toBe(false);
   });
 
-  it("classifies all Plan C ephemeral source viewer states distinctly without claiming deletion/falsity on 404 or drift", () => {
+  it("classifies all Ephemeral Source Viewer states distinctly without claiming deletion/falsity on 404 or drift", () => {
     const matched = buildEphemeralViewerStateFromSuccess({
       content_unit_id: "cu_1",
       unit_type: "DIFF_HUNK",
@@ -162,6 +190,7 @@ describe("claim-review-presenter", () => {
       },
     });
     expect(matched.uiState).toBe("MATCHED");
+    expect(matched.badgeLabel).toBe("원문 일치 확인");
 
     const drifted = buildEphemeralViewerStateFromError({
       kind: "source_revision_mismatch",

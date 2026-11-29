@@ -1,12 +1,23 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Download, FileCheck2, Trash2 } from "lucide-react";
 import type {
   MemoryOpsAdapter,
   MemoryOpsHarnessControls,
 } from "@/adapters/memory-ops-adapter";
 import { MockMemoryOpsAdapter } from "@/adapters/mock-memory-ops-adapter";
 import { generateUuidV4 } from "@/adapters/synthetic-http-transport";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  InfoTooltip,
+} from "@/components/ui";
 import type {
   DeletionJobStatusResponse,
   DeletionPreviewResponse,
@@ -20,6 +31,7 @@ import type {
 } from "@/domain/memory-ops-models";
 import {
   evaluateOperationPermissions,
+  formatScenarioNotice,
   resolveDefaultSearchScope,
 } from "@/domain/memory-ops-presenter";
 import { DeletionJobReceiptPanel } from "./DeletionJobReceiptPanel";
@@ -260,7 +272,10 @@ export function MemoryOpsApp({
 
   // --- Bootstrap on mount / scenario / repoCountMode change ---
   const bootstrapWorkspace = useCallback(
-    async (nextRepos: WorkspaceSourceResourceSummary[], initialJobId: string | null) => {
+    async (
+      nextRepos: WorkspaceSourceResourceSummary[],
+      initialJobId: string | null
+    ) => {
       const scopeRes = resolveDefaultSearchScope(nextRepos);
       const nextScopeId = scopeRes.defaultSourceResourceId;
       setSelectedSourceResourceId(nextScopeId);
@@ -423,6 +438,10 @@ export function MemoryOpsApp({
 
     // Immediate zero-window UI fence activation on 202!
     const { deletion_job_id, source_resource_id } = res.data;
+    const confirmedRepoName =
+      repositories.find((repo) => repo.source_resource_id === source_resource_id)
+        ?.repository_full_name ?? "선택한 저장소";
+
     setRepositories((prev) =>
       prev.map((repo) =>
         repo.source_resource_id === source_resource_id
@@ -440,7 +459,7 @@ export function MemoryOpsApp({
     setDeletionAcknowledged(false);
     confirmIdempotencyKeyRef.current = null;
     setActionNotice(
-      `저장소(${source_resource_id}) 영구 삭제가 202 Accepted(${deletion_job_id})로 접수되어 삭제 펜스(fence_active=true)가 즉시 활성화되었습니다. 검색·Export·고비용 작업이 즉시 차단되었습니다.`
+      `${confirmedRepoName} 저장소의 영구 삭제가 접수되어 검색 및 내보내기 접근이 즉시 차단되었습니다.`
     );
 
     // Immediately remove fenced repo hits from displayed search results
@@ -490,7 +509,10 @@ export function MemoryOpsApp({
     void loadDeletionJobReceipt(activeDeletionJob.deletion_job_id);
   };
 
-  const scenarioNotice = harness?.getScenarioNotice() ?? null;
+  const scenarioNotice = formatScenarioNotice(
+    scenarioId,
+    harness?.getScenarioNotice() ?? null
+  );
 
   return (
     <div className="page-shell" data-testid="memory-ops-root">
@@ -506,43 +528,32 @@ export function MemoryOpsApp({
                 CM
               </span>
               <div>
-                <p className="brand-kicker">
-                  Career Memory · M5 Memory Search · Source Deletion · Quota Guard
-                </p>
-                <h1 className="page-title">
-                  메모리 검색 · 저장소 삭제 · 한도 관리 (/search)
-                </h1>
+                <p className="brand-kicker">Career Memory</p>
+                <h1 className="page-title">통합 검색 및 저장소 관리</h1>
               </div>
             </div>
 
             <nav className="action-row" aria-label="Career Memory 화면 이동">
-              <a
-                href="/"
-                className="btn btn--ghost btn--sm"
-                data-testid="nav-to-import-link"
-              >
-                가져오기 화면 (/)
-              </a>
-              <a
-                href="/event-review"
-                className="btn btn--secondary btn--sm"
-                data-testid="nav-to-event-review-link"
-              >
-                Event Inbox (/event-review)
-              </a>
-              <a
-                href="/claim-review"
-                className="btn btn--secondary btn--sm"
-                data-testid="nav-to-claim-review-link"
-              >
-                Claim Review (/claim-review)
-              </a>
+              <Button variant="ghost" size="sm" asChild>
+                <a href="/" data-testid="nav-to-import-link">
+                  프로젝트 불러오기
+                </a>
+              </Button>
+              <Button variant="outline" size="sm" asChild>
+                <a href="/event-review" data-testid="nav-to-event-review-link">
+                  이벤트 검토
+                </a>
+              </Button>
+              <Button variant="outline" size="sm" asChild>
+                <a href="/claim-review" data-testid="nav-to-claim-review-link">
+                  성과 문장 검토
+                </a>
+              </Button>
             </nav>
           </div>
           <p className="page-lead">
-            워크스페이스 비원문 메모리 검색(OD-008), 저장소별 영향 범위 미리보기
-            및 영구 삭제 영수증(OD-003), 무료 한도·일시정지 보호 상태(T-503 /
-            INF-06)를 한 곳에서 관리합니다.
+            저장소별 경력 기록을 검색하고, 서비스 이용 한도와 저장소 데이터를
+            안전하게 관리합니다.
           </p>
         </div>
       </header>
@@ -552,18 +563,7 @@ export function MemoryOpsApp({
         className="main-content main-content--wide"
         tabIndex={-1}
       >
-        {harness && (
-          <MemoryOpsScenarioBar
-            scenarioId={scenarioId}
-            repoCountMode={repoCountMode}
-            disabled={isConfirmingDeletion || isLoadingPreview}
-            onScenarioChange={handleScenarioChange}
-            onRepoCountModeChange={handleRepoCountModeChange}
-            onReset={handleReset}
-          />
-        )}
-
-        {/* Quota / Budget / Pause Status Banner (T-503 / INF-06) */}
+        {/* Quota / Budget / Pause Status Banner */}
         <QuotaBudgetBanner
           quotaStatus={quotaStatus}
           isLoading={isLoadingQuota}
@@ -571,7 +571,7 @@ export function MemoryOpsApp({
           disconnectNotice={disconnectNotice}
           onTriggerDisconnectNotice={() =>
             setDisconnectNotice(
-              "안전 작업 확인: GitHub 계정 연결 해제(POST /v1/source-accounts/{id}/disconnect)는 95% 한도 차단·일시정지 상태에서도 항상 허용됩니다. 연결 해제 시 기존 저장소 데이터는 자동 삭제되지 않으며 별도 OD-003 삭제로 제어합니다."
+              "GitHub 계정 연결 해제는 이용 한도가 제한된 상태에서도 언제든 실행할 수 있습니다. 연결을 해제해도 기존 저장소 데이터는 자동으로 삭제되지 않으며, 아래 저장소 데이터 삭제 기능으로 별도 관리합니다."
             )
           }
         />
@@ -587,7 +587,7 @@ export function MemoryOpsApp({
           </div>
         )}
 
-        {/* Workspace Memory Search Panel (OD-008 / T-501) */}
+        {/* Workspace Memory Search Panel */}
         <MemorySearchPanel
           repositories={repositories}
           selectedSourceResourceId={selectedSourceResourceId}
@@ -608,134 +608,144 @@ export function MemoryOpsApp({
           onRestartSearchAfterCursorError={handleRestartSearchAfterCursorError}
         />
 
-        {/* Source Deletion Management Section (OD-003 / T-502) */}
+        {/* Source Deletion Management Section */}
         <section
-          className="card"
           aria-labelledby="source-deletion-section-heading"
           data-testid="source-deletion-management-section"
         >
-          <div className="section-header">
-            <span className="step-kicker">
-              OD-003 · T-502 · 저장소 단위 영구 삭제 관리 (안전 작업 항상 허용)
-            </span>
-            <h2 id="source-deletion-section-heading" className="section-title">
-              저장소 데이터 삭제 관리 (Source Deletion)
-            </h2>
-            <p className="section-subtitle">
-              저장소 삭제는 95% 한도 차단·일시정지 상태에서도 항상 허용됩니다.
-              확인 시 삭제 펜스가 즉시 활성화되어 해당 저장소의
-              검색·Export·고비용 작업이 차단되며, 다른 독립 저장소와 공유 GitHub
-              계정 연결은 유지됩니다.
-            </p>
-          </div>
+          <Card>
+            <CardHeader>
+              <div className="onboarding-row__title-line">
+                <CardTitle id="source-deletion-section-heading">
+                  저장소 데이터 삭제
+                </CardTitle>
+                <InfoTooltip
+                  label="저장소 데이터 삭제 정책 안내"
+                  testId="source-deletion-info-tooltip"
+                  content="저장소 삭제는 이용 한도가 제한된 상태에서도 항상 실행할 수 있습니다. 삭제를 확정하면 해당 저장소의 검색과 내보내기가 즉시 차단되며, 다른 독립 저장소와 공유 GitHub 계정 연결은 그대로 유지됩니다."
+                />
+              </div>
+              <CardDescription>
+                더 이상 보관하지 않을 저장소의 경력 기록을 영향 범위 확인 후
+                영구 삭제할 수 있습니다.
+              </CardDescription>
+            </CardHeader>
 
-          <div className="repo-ops-grid" data-testid="repo-ops-list">
-            {repositories.map((repo) => {
-              const perms = evaluateOperationPermissions({
-                quotaStatus,
-                selectedRepoFenced: repo.fence_active,
-                selectedRepoDeleted: repo.deleted,
-              });
+            <CardContent>
+              <div className="repo-ops-grid" data-testid="repo-ops-list">
+                {repositories.map((repo) => {
+                  const perms = evaluateOperationPermissions({
+                    quotaStatus,
+                    selectedRepoFenced: repo.fence_active,
+                    selectedRepoDeleted: repo.deleted,
+                  });
 
-              return (
-                <div
-                  key={repo.source_resource_id}
-                  className="subcard repo-ops-card"
-                  data-testid={`repo-ops-card-${repo.source_resource_id}`}
-                  data-fence-active={String(repo.fence_active)}
-                  data-deleted={String(repo.deleted)}
-                >
-                  <div className="subcard__header">
-                    <div>
-                      <h3 className="subcard__title">
-                        {repo.repository_full_name}
-                      </h3>
-                      <p className="field-help mono">
-                        {repo.source_resource_id} · {repo.provider} ·{" "}
-                        {repo.visibility}
-                      </p>
+                  const statusTone = repo.deleted
+                    ? "success"
+                    : repo.fence_active
+                      ? "warning"
+                      : "info";
+
+                  return (
+                    <div
+                      key={repo.source_resource_id}
+                      className="subcard repo-ops-card"
+                      data-testid={`repo-ops-card-${repo.source_resource_id}`}
+                      data-fence-active={String(repo.fence_active)}
+                      data-deleted={String(repo.deleted)}
+                    >
+                      <div className="subcard__header">
+                        <div>
+                          <h3 className="subcard__title">
+                            {repo.repository_full_name}
+                          </h3>
+                          <p className="field-help">GitHub · 공개 저장소</p>
+                        </div>
+                        <Badge
+                          tone={statusTone}
+                          data-testid={`repo-status-badge-${repo.source_resource_id}`}
+                        >
+                          {repo.deleted
+                            ? "삭제 완료"
+                            : repo.fence_active
+                              ? "삭제 진행 중"
+                              : "활성 저장소"}
+                        </Badge>
+                      </div>
+
+                      {perms.blockReason && (
+                        <p
+                          className="field-help"
+                          data-testid={`repo-block-reason-${repo.source_resource_id}`}
+                        >
+                          {perms.blockReason}
+                        </p>
+                      )}
+
+                      <div className="action-row">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          data-testid={`repo-high-cost-action-${repo.source_resource_id}`}
+                          disabled={!perms.canRunHighCostOnSelectedRepo}
+                          onClick={() =>
+                            setActionNotice(
+                              `${repo.repository_full_name} 저장소의 내보내기 및 재동기화 화면으로 이동할 수 있습니다.`
+                            )
+                          }
+                        >
+                          <Download className="ui-icon-xs" aria-hidden="true" />
+                          내보내기 · 재동기화
+                          {!perms.canRunHighCostOnSelectedRepo
+                            ? " (제한됨)"
+                            : ""}
+                        </Button>
+
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          data-testid={`open-source-deletion-${repo.source_resource_id}`}
+                          disabled={!perms.canDeleteSelectedRepo}
+                          onClick={() =>
+                            handleOpenDeletionModal(repo.source_resource_id)
+                          }
+                        >
+                          <Trash2 className="ui-icon-xs" aria-hidden="true" />
+                          {repo.deleted
+                            ? "삭제 완료됨"
+                            : repo.fence_active
+                              ? "삭제 진행 중"
+                              : "저장소 데이터 삭제"}
+                        </Button>
+
+                        {repo.active_deletion_job_id && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            data-testid={`view-deletion-receipt-${repo.source_resource_id}`}
+                            onClick={() =>
+                              void loadDeletionJobReceipt(
+                                repo.active_deletion_job_id!
+                              )
+                            }
+                          >
+                            <FileCheck2
+                              className="ui-icon-xs"
+                              aria-hidden="true"
+                            />
+                            삭제 진행 현황 보기
+                          </Button>
+                        )}
+                      </div>
                     </div>
-                    <span
-                      className={`badge ${
-                        repo.deleted
-                          ? "badge--success"
-                          : repo.fence_active
-                            ? "badge--warning"
-                            : "badge--info"
-                      }`}
-                      data-testid={`repo-status-badge-${repo.source_resource_id}`}
-                    >
-                      {repo.deleted
-                        ? "영구 삭제 완료 (DELETED)"
-                        : repo.fence_active
-                          ? "삭제 진행 중 (DELETION_PENDING)"
-                          : "활성 (ACTIVE)"}
-                    </span>
-                  </div>
-
-                  {perms.blockReason && (
-                    <p
-                      className="field-help"
-                      data-testid={`repo-block-reason-${repo.source_resource_id}`}
-                    >
-                      {perms.blockReason}
-                    </p>
-                  )}
-
-                  <div className="action-row">
-                    <button
-                      type="button"
-                      className="btn btn--secondary btn--sm"
-                      data-testid={`repo-high-cost-action-${repo.source_resource_id}`}
-                      disabled={!perms.canRunHighCostOnSelectedRepo}
-                      onClick={() =>
-                        setActionNotice(
-                          `${repo.repository_full_name} 저장소의 Export/재동기화 화면으로 이동 가능합니다.`
-                        )
-                      }
-                    >
-                      Export / 고비용 작업
-                      {!perms.canRunHighCostOnSelectedRepo ? " (차단됨)" : ""}
-                    </button>
-
-                    <button
-                      type="button"
-                      className="btn btn--danger btn--sm"
-                      data-testid={`open-source-deletion-${repo.source_resource_id}`}
-                      disabled={!perms.canDeleteSelectedRepo}
-                      onClick={() =>
-                        handleOpenDeletionModal(repo.source_resource_id)
-                      }
-                    >
-                      {repo.deleted
-                        ? "삭제 완료됨 (DELETED)"
-                        : repo.fence_active
-                          ? "삭제 진행 중 (펜스 활성)"
-                          : "저장소 데이터 삭제 관리 (Source Deletion)"}
-                    </button>
-
-                    {repo.active_deletion_job_id && (
-                      <button
-                        type="button"
-                        className="btn btn--ghost btn--sm"
-                        data-testid={`view-deletion-receipt-${repo.source_resource_id}`}
-                        onClick={() =>
-                          void loadDeletionJobReceipt(
-                            repo.active_deletion_job_id!
-                          )
-                        }
-                      >
-                        삭제 영수증 보기 ({repo.active_deletion_job_id})
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                  );
+                })}
+              </div>
+            </CardContent>
+          </Card>
         </section>
 
-        {/* Live Deletion Job Receipt Panel (T-502 / DELETE-05..06) */}
+        {/* Live Deletion Job Receipt Panel */}
         {activeDeletionJob && (
           <DeletionJobReceiptPanel
             job={activeDeletionJob}
@@ -754,7 +764,19 @@ export function MemoryOpsApp({
           />
         )}
 
-        {/* OD-003 Source Deletion Preview & Confirm Modal */}
+        {/* Bottom-anchored Collapsible Prototype Simulator */}
+        {harness && (
+          <MemoryOpsScenarioBar
+            scenarioId={scenarioId}
+            repoCountMode={repoCountMode}
+            disabled={isConfirmingDeletion || isLoadingPreview}
+            onScenarioChange={handleScenarioChange}
+            onRepoCountModeChange={handleRepoCountModeChange}
+            onReset={handleReset}
+          />
+        )}
+
+        {/* Source Deletion Preview & Confirm Modal */}
         {deletionTargetRepo && (
           <SourceDeletionModal
             repository={deletionTargetRepo}

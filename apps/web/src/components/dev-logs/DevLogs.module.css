@@ -1,0 +1,1326 @@
+.devRoot {
+  min-height: 100vh;
+  background-color: #fafafa;
+  color: #18181b;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard",
+    "Noto Sans KR", "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.consoleShell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background-color: #fafafa;
+  color: #18181b;
+}
+
+.topHeader {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  height: 56px;
+  padding: 0 24px;
+  background-color: #ffffff;
+  border-bottom: 1px solid #e4e4e7;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.headerBrand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.brandMark {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  background-color: #18181b;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.brandTitleGroup {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.brandTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: #18181b;
+}
+
+.routeTag {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 11px;
+  font-weight: 500;
+  color: #52525b;
+  background-color: #f4f4f5;
+  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+  padding: 2px 8px;
+}
+
+.modeTag {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 11px;
+  font-weight: 500;
+  color: #3f3f46;
+  background-color: #ffffff;
+  border: 1px solid #d4d4d8;
+  border-radius: 6px;
+  padding: 2px 8px;
+}
+
+.headerActions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.authBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 6px;
+  background-color: #f4f4f5;
+  border: 1px solid #e4e4e7;
+  color: #27272a;
+  font-size: 12px;
+  font-weight: 500;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+}
+
+.primaryButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid #18181b;
+  background-color: #18181b;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.primaryButton:hover:not(:disabled) {
+  background-color: #27272a;
+}
+
+.primaryButton:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.secondaryButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid #e4e4e7;
+  background-color: #ffffff;
+  color: #18181b;
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.secondaryButton:hover:not(:disabled) {
+  background-color: #f4f4f5;
+  border-color: #d4d4d8;
+}
+
+.secondaryButton:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.mainContainer {
+  width: 100%;
+  max-width: 1520px;
+  margin: 0 auto;
+  padding: 16px 24px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  flex: 1;
+}
+
+.filterCard {
+  background-color: #ffffff;
+  border: 1px solid #e4e4e7;
+  border-radius: 8px;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.filterRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.filterGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.filterGroupGrow {
+  flex: 1 1 260px;
+  min-width: 220px;
+}
+
+.filterLabel {
+  font-size: 11px;
+  font-weight: 600;
+  color: #52525b;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.inputWrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.inputIcon {
+  position: absolute;
+  left: 10px;
+  color: #71717a;
+  pointer-events: none;
+  display: inline-flex;
+}
+
+.textInput,
+.selectInput,
+.dateInput {
+  height: 34px;
+  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+  background-color: #ffffff;
+  color: #18181b;
+  font-size: 13px;
+  padding: 0 10px;
+  outline: none;
+  transition: border-color 0.12s ease;
+}
+
+.textInput {
+  width: 100%;
+  padding-left: 32px;
+}
+
+.selectInput {
+  min-width: 168px;
+}
+
+.dateInput {
+  font-variant-numeric: tabular-nums;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 12px;
+}
+
+.textInput:focus,
+.selectInput:focus,
+.dateInput:focus {
+  border-color: #18181b;
+}
+
+.presetRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #f4f4f5;
+}
+
+.presetButtons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.presetLabel {
+  font-size: 12px;
+  color: #71717a;
+  margin-right: 4px;
+}
+
+.presetButton {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid #e4e4e7;
+  background-color: #ffffff;
+  color: #3f3f46;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.presetButton:hover {
+  background-color: #f4f4f5;
+}
+
+.presetButtonActive {
+  background-color: #18181b;
+  border-color: #18181b;
+  color: #ffffff;
+}
+
+.presetButtonActive:hover {
+  background-color: #27272a;
+}
+
+.kpiStrip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.kpiCard {
+  background-color: #ffffff;
+  border: 1px solid #e4e4e7;
+  border-radius: 8px;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.kpiLabel {
+  font-size: 11px;
+  font-weight: 600;
+  color: #71717a;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.kpiValue {
+  font-size: 20px;
+  font-weight: 600;
+  color: #18181b;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+
+.kpiValueDanger {
+  color: #991b1b;
+}
+
+.kpiSub {
+  font-size: 12px;
+  color: #71717a;
+  font-variant-numeric: tabular-nums;
+}
+
+.workspaceGrid {
+  display: grid;
+  grid-template-columns: minmax(340px, 420px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.panelCard {
+  background-color: #ffffff;
+  border: 1px solid #e4e4e7;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.panelHeader {
+  padding: 12px 16px;
+  border-bottom: 1px solid #e4e4e7;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background-color: #ffffff;
+}
+
+.panelTitle {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #18181b;
+}
+
+.panelMeta {
+  font-size: 12px;
+  color: #71717a;
+  font-variant-numeric: tabular-nums;
+}
+
+.jobList {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 280px);
+  min-height: 360px;
+  overflow-y: auto;
+}
+
+.jobRow {
+  width: 100%;
+  text-align: left;
+  background-color: #ffffff;
+  border: 0;
+  border-bottom: 1px solid #f4f4f5;
+  border-left: 3px solid transparent;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color 0.1s ease;
+}
+
+.jobRow:hover {
+  background-color: #fafafa;
+}
+
+.jobRowSelected {
+  background-color: #f4f4f5;
+  border-left-color: #18181b;
+}
+
+.jobRowFail {
+  border-left-color: #dc2626;
+}
+
+.jobRowTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.jobIdText {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: #18181b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jobRepoRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #52525b;
+}
+
+.jobLatencyText {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 12px;
+  font-weight: 500;
+  color: #18181b;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.jobTimestampRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #71717a;
+  font-variant-numeric: tabular-nums;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+}
+
+.jobRowErrorSnippet {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background-color: #fee2e2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.statusBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+}
+
+.statusSuccess {
+  background-color: #dcfce7;
+  color: #166534;
+  border-color: #bbf7d0;
+}
+
+.statusFail {
+  background-color: #fee2e2;
+  color: #991b1b;
+  border-color: #fecaca;
+}
+
+.statusRunning {
+  background-color: #fef3c7;
+  color: #92400e;
+  border-color: #fde68a;
+}
+
+.statusPending {
+  background-color: #f4f4f5;
+  color: #3f3f46;
+  border-color: #e4e4e7;
+}
+
+.detailColumn {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.haltedBanner {
+  background-color: #fef2f2;
+  border: 1px solid #fecaca;
+  border-left: 4px solid #991b1b;
+  border-radius: 8px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.haltedBannerTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.haltedTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #991b1b;
+}
+
+.haltedTitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #991b1b;
+}
+
+.haltedGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.haltedField {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.haltedFieldLabel {
+  font-size: 11px;
+  font-weight: 600;
+  color: #991b1b;
+  opacity: 0.85;
+  text-transform: uppercase;
+}
+
+.haltedFieldValue {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: #7f1d1d;
+  word-break: break-word;
+}
+
+.haltedDetailBox {
+  background-color: #ffffff;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 12px;
+  color: #7f1d1d;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.detailMetaGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  padding: 16px;
+}
+
+.metaItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.metaLabel {
+  font-size: 11px;
+  font-weight: 600;
+  color: #71717a;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.metaValue {
+  font-size: 12px;
+  font-weight: 500;
+  color: #18181b;
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+
+.mono {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Waterfall & Telemetry Section */
+.waterfallBody {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.bottleneckCallout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 6px;
+  background-color: #fafafa;
+  border: 1px solid #e4e4e7;
+}
+
+.bottleneckLeft {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bottleneckBadge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background-color: #18181b;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+}
+
+.bottleneckSpanName {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: #18181b;
+}
+
+.bottleneckMetrics {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #18181b;
+}
+
+.sortToggleGroup {
+  display: inline-flex;
+  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+  overflow: hidden;
+  background-color: #ffffff;
+}
+
+.sortToggleBtn {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  background-color: transparent;
+  color: #52525b;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sortToggleBtn + .sortToggleBtn {
+  border-left: 1px solid #e4e4e7;
+}
+
+.sortToggleBtnActive {
+  background-color: #18181b;
+  color: #ffffff;
+}
+
+.waterfallChart {
+  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.waterfallAxis {
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr) 128px;
+  background-color: #f4f4f5;
+  border-bottom: 1px solid #e4e4e7;
+  padding: 8px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #52525b;
+  font-variant-numeric: tabular-nums;
+}
+
+.axisTrackTicks {
+  display: flex;
+  justify-content: space-between;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 10px;
+  color: #71717a;
+}
+
+.axisRightHeader {
+  text-align: right;
+}
+
+.waterfallRow {
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr) 128px;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-bottom: 1px solid #f4f4f5;
+  background-color: #ffffff;
+}
+
+.waterfallRow:last-child {
+  border-bottom: 0;
+}
+
+.waterfallRowBottleneck {
+  background-color: #fffbeb;
+}
+
+.waterfallRowFail {
+  background-color: #fef2f2;
+}
+
+.waterfallSpanInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.waterfallSpanHeader {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.waterfallSpanLabel {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 12px;
+  font-weight: 500;
+  color: #18181b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.categoryChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #3f3f46;
+  background-color: #f4f4f5;
+  border: 1px solid #e4e4e7;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+}
+
+.categoryDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.waterfallTrack {
+  position: relative;
+  height: 22px;
+  background-color: #f4f4f5;
+  border-radius: 4px;
+  border: 1px solid #e4e4e7;
+  overflow: hidden;
+}
+
+.waterfallBar {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 3px;
+  min-width: 3px;
+}
+
+.waterfallBarBottleneck {
+  outline: 1px solid #18181b;
+}
+
+.waterfallRightStats {
+  text-align: right;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.waterfallLatencyVal {
+  font-size: 12px;
+  font-weight: 600;
+  color: #18181b;
+}
+
+.waterfallShareVal {
+  font-size: 11px;
+  color: #71717a;
+}
+
+.categoryBreakdownGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px;
+}
+
+.categorySummaryCard {
+  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+  padding: 10px 12px;
+  background-color: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.categorySummaryCardTop {
+  border-color: #18181b;
+  background-color: #fafafa;
+}
+
+.categorySummaryHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.categorySummaryName {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 11px;
+  font-weight: 600;
+  color: #18181b;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.categorySummaryMetrics {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-variant-numeric: tabular-nums;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+}
+
+.categorySummaryLatency {
+  font-size: 14px;
+  font-weight: 600;
+  color: #18181b;
+}
+
+.categorySummaryShare {
+  font-size: 11px;
+  color: #52525b;
+}
+
+.tableWrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+}
+
+.latencyTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.latencyTable th {
+  text-align: left;
+  padding: 8px 12px;
+  background-color: #f4f4f5;
+  border-bottom: 1px solid #e4e4e7;
+  font-size: 11px;
+  font-weight: 600;
+  color: #52525b;
+  white-space: nowrap;
+}
+
+.latencyTable td {
+  padding: 9px 12px;
+  border-bottom: 1px solid #f4f4f5;
+  color: #18181b;
+  vertical-align: middle;
+}
+
+.latencyTable tr:last-child td {
+  border-bottom: 0;
+}
+
+.latencyTableRowBottleneck {
+  background-color: #fffbeb;
+}
+
+.latencyTableRowFail {
+  background-color: #fef2f2;
+}
+
+.numCell {
+  text-align: right;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Step Logs & Structured JSON */
+.stepList {
+  display: flex;
+  flex-direction: column;
+}
+
+.stepItem {
+  border-bottom: 1px solid #f4f4f5;
+  border-left: 3px solid transparent;
+  background-color: #ffffff;
+}
+
+.stepItem:last-child {
+  border-bottom: 0;
+}
+
+.stepItemHalted {
+  border-left-color: #dc2626;
+  background-color: #fef2f2;
+}
+
+.stepRowHeader {
+  width: 100%;
+  background: transparent;
+  border: 0;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.stepRowHeader:hover {
+  background-color: rgba(24, 24, 27, 0.02);
+}
+
+.stepRowLeft {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.stepOrderPill {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background-color: #f4f4f5;
+  border: 1px solid #e4e4e7;
+  color: #52525b;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.stepName {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: #18181b;
+}
+
+.stepRowRight {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.stepTimestamp {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 11px;
+  color: #71717a;
+  font-variant-numeric: tabular-nums;
+}
+
+.stepExpandedBody {
+  padding: 0 16px 14px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.stepErrorInline {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background-color: #ffffff;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 12px;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+}
+
+.jsonToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.jsonLabel {
+  font-size: 11px;
+  font-weight: 600;
+  color: #52525b;
+  text-transform: uppercase;
+}
+
+.copyButton {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid #e4e4e7;
+  background-color: #ffffff;
+  color: #27272a;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.copyButton:hover {
+  background-color: #f4f4f5;
+}
+
+.jsonPre {
+  margin: 0;
+  padding: 12px;
+  border-radius: 6px;
+  background-color: #18181b;
+  color: #f4f4f5;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+}
+
+/* Access Denied, Workspace Session CTA & Empty States */
+.workspaceAuthCard {
+  max-width: 560px;
+  margin: 48px auto;
+  background-color: #ffffff;
+  border: 1px solid #e4e4e7;
+  border-top: 3px solid #18181b;
+  border-radius: 8px;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.workspaceAuthHeader {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #18181b;
+}
+
+.workspaceAuthActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.accessDeniedCard {
+  max-width: 560px;
+  margin: 48px auto;
+  background-color: #ffffff;
+  border: 1px solid #fecaca;
+  border-top: 3px solid #991b1b;
+  border-radius: 8px;
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.accessDeniedHeader {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #991b1b;
+}
+
+.accessDeniedTitle {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: #18181b;
+}
+
+.accessDeniedMessage {
+  margin: 0;
+  font-size: 13px;
+  color: #3f3f46;
+  line-height: 1.6;
+}
+
+.accessDeniedMeta {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background-color: #fafafa;
+  border: 1px solid #e4e4e7;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 12px;
+  color: #52525b;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.emptyState {
+  padding: 32px 16px;
+  text-align: center;
+  color: #71717a;
+  font-size: 13px;
+}
+
+.errorAlertBar {
+  padding: 12px 16px;
+  border-radius: 8px;
+  background-color: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+@media (max-width: 1120px) {
+  .workspaceGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .jobList {
+    max-height: 360px;
+    min-height: 0;
+  }
+
+  .kpiStrip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .detailMetaGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .haltedGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .topHeader {
+    padding: 0 16px;
+    height: auto;
+    min-height: 56px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    flex-wrap: wrap;
+  }
+
+  .mainContainer {
+    padding: 12px 16px 24px;
+  }
+
+  .waterfallAxis,
+  .waterfallRow {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+
+  .waterfallRightStats {
+    flex-direction: row;
+    justify-content: space-between;
+    text-align: left;
+  }
+
+  .stepExpandedBody {
+    padding-left: 16px;
+  }
+}

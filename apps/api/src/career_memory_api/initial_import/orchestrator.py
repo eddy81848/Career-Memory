@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import uuid
-from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -101,9 +102,81 @@ from career_memory_api.schema_contracts.enums import (
 )
 from career_memory_api.schema_contracts.metadata_guard import assert_no_forbidden_raw_keys
 from career_memory_api.sync_runs.models import ProcessingStatus, SyncRunMode, SyncRunStatus
+from career_memory_api.telemetry.models import StageCategory
+from career_memory_api.telemetry.recorder import get_current_telemetry_recorder
 from career_memory_api.workspace_resources import WorkspaceResourceNotFoundError
 
 ConnectionFactory = Callable[[], AbstractContextManager[psycopg.Connection]]
+
+
+@contextmanager
+def _noop_ctx() -> Iterator[None]:
+    yield
+
+
+def _stream_step_name(stream_name: BackfillStreamName) -> str:
+    if stream_name is BackfillStreamName.PRS:
+        return "STREAM_PULLS_PAGE"
+    if stream_name is BackfillStreamName.PR_REVIEWS:
+        return "STREAM_PR_REVIEWS_PAGE"
+    if stream_name is BackfillStreamName.DEFAULT_BRANCH_COMMITS:
+        return "STREAM_COMMITS_PAGE"
+    if stream_name is BackfillStreamName.COMMIT_PR_ASSOCIATIONS:
+        return "STREAM_COMMIT_PR_ASSOCIATIONS_PAGE"
+    return f"STREAM_{stream_name.value}_PAGE"
+
+
+def _github_call_with_telemetry(
+    *,
+    span_name: str,
+    stream_name: str,
+    page_number: int | None,
+    clock: Callable[[], datetime],
+    fn: Callable[[], Any],
+) -> Any:
+    """Invoke a GitHub client call with span hints and fallback span if transport is mocked."""
+    recorder = get_current_telemetry_recorder()
+    if recorder is None:
+        return fn()
+
+    before_count = recorder.span_count_for(StageCategory.GITHUB_API)
+    started_at = clock()
+    t0 = time.perf_counter()
+    status = "SUCCESS"
+    error_code: str | None = None
+    try:
+        with recorder.span_context(
+            span_name=span_name,
+            stream_name=stream_name,
+            page_number=page_number,
+        ):
+            return fn()
+    except GitHubProviderError as exc:
+        status = "FAIL"
+        error_code = exc.code.value
+        raise
+    except Exception as exc:
+        status = "FAIL"
+        error_code = type(exc).__name__
+        raise
+    finally:
+        if recorder.span_count_for(StageCategory.GITHUB_API) == before_count:
+            elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+            ended_at = clock()
+            wall_ms = int(round((ended_at - started_at).total_seconds() * 1000.0))
+            attrs: dict[str, Any] = {"stream_name": stream_name}
+            if page_number is not None:
+                attrs["page_number"] = page_number
+            recorder.record_span(
+                stage_category=StageCategory.GITHUB_API,
+                span_name=span_name,
+                started_at=started_at,
+                ended_at=ended_at,
+                latency_ms=max(elapsed_ms, wall_ms, 0),
+                status=status,
+                error_code=error_code,
+                attributes=attrs,
+            )
 
 _PR_REVIEW_SUBSTREAMS: tuple[str, ...] = ("reviews", "review_comments", "issue_comments")
 _POLICY_AUTH_ERROR_CODES: frozenset[GitHubErrorCode] = frozenset(
@@ -427,8 +500,19 @@ class InitialBackfillOrchestrator:
                 diagnostic_message=f"SyncRun is not executable in status {run_ctx.status.value}.",
             )
 
+        recorder = get_current_telemetry_recorder()
+
         # 1. Pre-flight deletion fence check
         if run_ctx.deletion_fence_active or run_ctx.resource_status == "DELETED":
+            if recorder is not None:
+                recorder.record_step_log(
+                    step_name="PREFLIGHT_VISIBILITY_CHECK",
+                    status="FAIL",
+                    progress_percent=5,
+                    stage_progress_percent=0,
+                    error_code="DELETION_FENCE_ACTIVE",
+                    error_detail="Repository deletion fence active before backfill start.",
+                )
             self._cancel_run_for_deletion_fence(ws_uuid, run_uuid, ts)
             return self._build_result_from_db(
                 ws_uuid=ws_uuid,
@@ -439,6 +523,10 @@ class InitialBackfillOrchestrator:
             )
 
         # 2. Pre-flight policy & credential gate (github_connect + DB defense-in-depth)
+        auth_started_at = self._clock()
+        auth_t0 = time.perf_counter()
+        auth_status = "SUCCESS"
+        auth_err_code: str | None = None
         if self._github_connect_service is not None and access is not None:
             try:
                 self._github_connect_service.assert_resource_processing_allowed(
@@ -452,6 +540,26 @@ class InitialBackfillOrchestrator:
                     operation=PolicyGuardedOperation.INGESTION,
                 )
             except WorkspaceResourceNotFoundError:
+                auth_status = "FAIL"
+                auth_err_code = "DELETION_FENCE_ACTIVE"
+                if recorder is not None:
+                    recorder.record_span(
+                        stage_category=StageCategory.AUTH,
+                        span_name="auth.preflight_policy_and_credential_check",
+                        started_at=auth_started_at,
+                        ended_at=self._clock(),
+                        latency_ms=max(0, int(round((time.perf_counter() - auth_t0) * 1000.0))),
+                        status=auth_status,
+                        error_code=auth_err_code,
+                    )
+                    recorder.record_step_log(
+                        step_name="PREFLIGHT_VISIBILITY_CHECK",
+                        status="FAIL",
+                        progress_percent=5,
+                        stage_progress_percent=0,
+                        error_code=auth_err_code,
+                        error_detail="Source resource unavailable or fenced during pre-flight.",
+                    )
                 self._cancel_run_for_deletion_fence(ws_uuid, run_uuid, ts)
                 return self._build_result_from_db(
                     ws_uuid=ws_uuid,
@@ -461,6 +569,26 @@ class InitialBackfillOrchestrator:
                     diagnostic_message="Source resource unavailable or fenced during pre-flight.",
                 )
             except GitHubConnectError as exc:
+                auth_status = "FAIL"
+                auth_err_code = exc.code
+                if recorder is not None:
+                    recorder.record_span(
+                        stage_category=StageCategory.AUTH,
+                        span_name="auth.preflight_policy_and_credential_check",
+                        started_at=auth_started_at,
+                        ended_at=self._clock(),
+                        latency_ms=max(0, int(round((time.perf_counter() - auth_t0) * 1000.0))),
+                        status=auth_status,
+                        error_code=auth_err_code,
+                    )
+                    recorder.record_step_log(
+                        step_name="PREFLIGHT_VISIBILITY_CHECK",
+                        status="FAIL",
+                        progress_percent=5,
+                        stage_progress_percent=0,
+                        error_code=exc.code,
+                        error_detail=exc.message,
+                    )
                 self._transition_run_non_retryable_failure(
                     ws_uuid=ws_uuid,
                     run_uuid=run_uuid,
@@ -488,6 +616,24 @@ class InitialBackfillOrchestrator:
                 if run_ctx.account_status != "ACTIVE" or not run_ctx.token_secret_ref
                 else "POLICY_BLOCKED"
             )
+            if recorder is not None:
+                recorder.record_span(
+                    stage_category=StageCategory.AUTH,
+                    span_name="auth.preflight_policy_and_credential_check",
+                    started_at=auth_started_at,
+                    ended_at=self._clock(),
+                    latency_ms=max(0, int(round((time.perf_counter() - auth_t0) * 1000.0))),
+                    status="FAIL",
+                    error_code=reason,
+                )
+                recorder.record_step_log(
+                    step_name="PREFLIGHT_VISIBILITY_CHECK",
+                    status="FAIL",
+                    progress_percent=5,
+                    stage_progress_percent=0,
+                    error_code=reason,
+                    error_detail=f"Pre-flight policy check failed ({reason}).",
+                )
             self._transition_run_non_retryable_failure(
                 ws_uuid=ws_uuid,
                 run_uuid=run_uuid,
@@ -502,17 +648,35 @@ class InitialBackfillOrchestrator:
                 diagnostic_message=f"Pre-flight policy check failed ({reason}).",
             )
 
+        if recorder is not None:
+            recorder.record_span(
+                stage_category=StageCategory.AUTH,
+                span_name="auth.preflight_policy_and_credential_check",
+                started_at=auth_started_at,
+                ended_at=self._clock(),
+                latency_ms=max(0, int(round((time.perf_counter() - auth_t0) * 1000.0))),
+                status=auth_status,
+                error_code=auth_err_code,
+                attributes={"account_status": run_ctx.account_status, "visibility": run_ctx.resource_visibility},
+            )
+
         owner, repo_name = parse_repository_full_name(run_ctx.resource_name)
         token_secret_ref = run_ctx.token_secret_ref
         resumed = "start_head_sha" in run_ctx.plan_spec or run_ctx.has_safe_checkpoint
 
         # 3. Live repository snapshot check (visibility PUBLIC + identity + start anchor)
         try:
-            live_start_snapshot = self._github_client.fetch_repository_snapshot(
-                owner=owner,
-                repo=repo_name,
-                token_secret_ref=token_secret_ref,
-                provider_resource_id=run_ctx.provider_resource_id,
+            live_start_snapshot = _github_call_with_telemetry(
+                span_name="github.fetch_repository_snapshot",
+                stream_name="PREFLIGHT",
+                page_number=None,
+                clock=self._clock,
+                fn=lambda: self._github_client.fetch_repository_snapshot(
+                    owner=owner,
+                    repo=repo_name,
+                    token_secret_ref=token_secret_ref,
+                    provider_resource_id=run_ctx.provider_resource_id,
+                ),
             )
         except GitHubProviderError as exc:
             return self._handle_provider_error(
@@ -527,9 +691,19 @@ class InitialBackfillOrchestrator:
                 current_page=1,
                 current_cursor=None,
                 ts=ts,
+                step_name_override="PREFLIGHT_VISIBILITY_CHECK",
             )
 
         if live_start_snapshot.provider_resource_id != run_ctx.provider_resource_id:
+            if recorder is not None:
+                recorder.record_step_log(
+                    step_name="PREFLIGHT_VISIBILITY_CHECK",
+                    status="FAIL",
+                    progress_percent=8,
+                    stage_progress_percent=0,
+                    error_code="REPOSITORY_IDENTITY_MISMATCH",
+                    error_detail="Provider repository ID mismatch at backfill start.",
+                )
             self._transition_run_non_retryable_failure(
                 ws_uuid=ws_uuid,
                 run_uuid=run_uuid,
@@ -554,6 +728,7 @@ class InitialBackfillOrchestrator:
                 resumed=resumed,
                 pages_committed=0,
                 ts=ts,
+                step_name="PREFLIGHT_VISIBILITY_CHECK",
             )
 
         # 4. Freeze plan on first run OR load verbatim frozen plan on resume (T-206 invariant!)
@@ -571,6 +746,15 @@ class InitialBackfillOrchestrator:
                     plan_id=run_ctx.plan_id,
                 )
             except (RepositoryPolicyViolationError, ValueError) as exc:
+                if recorder is not None:
+                    recorder.record_step_log(
+                        step_name="PREFLIGHT_VISIBILITY_CHECK",
+                        status="FAIL",
+                        progress_percent=8,
+                        stage_progress_percent=0,
+                        error_code="INVALID_IMPORT_PLAN",
+                        error_detail=str(exc),
+                    )
                 self._transition_run_non_retryable_failure(
                     ws_uuid=ws_uuid,
                     run_uuid=run_uuid,
@@ -585,6 +769,20 @@ class InitialBackfillOrchestrator:
                     diagnostic_message=str(exc),
                 )
             self._mark_run_running(ws_uuid, run_uuid, plan_spec=plan.to_plan_spec_dict(), ts=ts)
+
+        if recorder is not None:
+            recorder.record_step_log(
+                step_name="PREFLIGHT_VISIBILITY_CHECK",
+                status="SUCCESS",
+                progress_percent=10,
+                stage_progress_percent=100,
+                metrics={
+                    "http_status": 200,
+                    "visibility": live_start_snapshot.visibility.value,
+                    "default_branch": plan.default_branch,
+                    "resumed": resumed,
+                },
+            )
 
         plan_fp = plan.plan_fingerprint()
 
@@ -651,6 +849,20 @@ class InitialBackfillOrchestrator:
             )
             if commit_res.status is PageCommitStatus.COMMITTED:
                 pages_committed += 1
+                if recorder is not None:
+                    recorder.record_step_log(
+                        step_name=_stream_step_name(stream_name),
+                        status="SUCCESS",
+                        stage_progress_percent=100 if stream_completed else 50,
+                        metrics={
+                            "stream_name": stream_name.value,
+                            "page_number": page_number,
+                            "items_processed": len(items) if items else len(commit_associations),
+                            "objects_upserted": commit_res.objects_upserted,
+                            "revisions_inserted": commit_res.revisions_inserted,
+                            "stream_completed": stream_completed,
+                        },
+                    )
 
             after_ctx = PageHookContext(
                 workspace_id=ws_uuid,
@@ -710,10 +922,16 @@ class InitialBackfillOrchestrator:
 
             while True:
                 try:
-                    pr_page = self._github_client.fetch_merged_pull_requests_page(
-                        plan,
-                        page=page,
-                        token_secret_ref=token_secret_ref,
+                    pr_page = _github_call_with_telemetry(
+                        span_name="github.fetch_pulls_page",
+                        stream_name=BackfillStreamName.PRS.value,
+                        page_number=page,
+                        clock=self._clock,
+                        fn=lambda p=page: self._github_client.fetch_merged_pull_requests_page(
+                            plan,
+                            page=p,
+                            token_secret_ref=token_secret_ref,
+                        ),
                     )
                 except GitHubProviderError as exc:
                     return self._handle_provider_error(
@@ -731,6 +949,8 @@ class InitialBackfillOrchestrator:
                         plan_fp=plan_fp,
                     )
 
+                parse_started = self._clock()
+                parse_t0 = time.perf_counter()
                 next_cursor = (
                     (pr_page.next_url or f"page:{pr_page.next_page}")
                     if pr_page.has_next
@@ -750,6 +970,29 @@ class InitialBackfillOrchestrator:
                     ),
                 )
                 decision = safeguard.evaluate_page(envelope)
+                if recorder is not None:
+                    recorder.record_span(
+                        stage_category=StageCategory.CANONICALIZE_PARSE,
+                        span_name="parse.prs_page",
+                        started_at=parse_started,
+                        ended_at=self._clock(),
+                        latency_ms=max(0, int(round((time.perf_counter() - parse_t0) * 1000.0))),
+                        status="SUCCESS" if decision.accepted else "FAIL",
+                        error_code=(
+                            None
+                            if decision.accepted
+                            else (
+                                decision.failure_reason_code.value
+                                if decision.failure_reason_code
+                                else "SAFEGUARD_REJECTED"
+                            )
+                        ),
+                        attributes={
+                            "stream_name": BackfillStreamName.PRS.value,
+                            "page_number": page,
+                            "item_count": len(pr_page.items),
+                        },
+                    )
                 if not decision.accepted:
                     return self._handle_safeguard_rejection(
                         ws_uuid=ws_uuid,
@@ -870,25 +1113,43 @@ class InitialBackfillOrchestrator:
                     kind = _PR_REVIEW_SUBSTREAMS[kind_idx]
                     try:
                         if kind == "reviews":
-                            rev_page = self._github_client.fetch_pull_request_reviews_page(
-                                plan,
-                                pr_number=pr_num,
-                                page=sub_page,
-                                token_secret_ref=token_secret_ref,
+                            rev_page = _github_call_with_telemetry(
+                                span_name="github.fetch_pr_reviews_page",
+                                stream_name=BackfillStreamName.PR_REVIEWS.value,
+                                page_number=page_num,
+                                clock=self._clock,
+                                fn=lambda pn=pr_num, sp=sub_page: self._github_client.fetch_pull_request_reviews_page(
+                                    plan,
+                                    pr_number=pn,
+                                    page=sp,
+                                    token_secret_ref=token_secret_ref,
+                                ),
                             )
                         elif kind == "review_comments":
-                            rev_page = self._github_client.fetch_pull_request_review_comments_page(
-                                plan,
-                                pr_number=pr_num,
-                                page=sub_page,
-                                token_secret_ref=token_secret_ref,
+                            rev_page = _github_call_with_telemetry(
+                                span_name="github.fetch_pr_review_comments_page",
+                                stream_name=BackfillStreamName.PR_REVIEWS.value,
+                                page_number=page_num,
+                                clock=self._clock,
+                                fn=lambda pn=pr_num, sp=sub_page: self._github_client.fetch_pull_request_review_comments_page(
+                                    plan,
+                                    pr_number=pn,
+                                    page=sp,
+                                    token_secret_ref=token_secret_ref,
+                                ),
                             )
                         else:
-                            rev_page = self._github_client.fetch_pull_request_issue_comments_page(
-                                plan,
-                                pr_number=pr_num,
-                                page=sub_page,
-                                token_secret_ref=token_secret_ref,
+                            rev_page = _github_call_with_telemetry(
+                                span_name="github.fetch_pr_issue_comments_page",
+                                stream_name=BackfillStreamName.PR_REVIEWS.value,
+                                page_number=page_num,
+                                clock=self._clock,
+                                fn=lambda pn=pr_num, sp=sub_page: self._github_client.fetch_pull_request_issue_comments_page(
+                                    plan,
+                                    pr_number=pn,
+                                    page=sp,
+                                    token_secret_ref=token_secret_ref,
+                                ),
                             )
                     except GitHubProviderError as exc:
                         return self._handle_provider_error(
@@ -906,6 +1167,8 @@ class InitialBackfillOrchestrator:
                             plan_fp=plan_fp,
                         )
 
+                    parse_started = self._clock()
+                    parse_t0 = time.perf_counter()
                     if rev_page.has_next:
                         next_pr_idx, next_kind_idx = pr_idx, kind_idx
                         next_sub_page = (
@@ -949,6 +1212,29 @@ class InitialBackfillOrchestrator:
                         ),
                     )
                     decision = safeguard.evaluate_page(envelope)
+                    if recorder is not None:
+                        recorder.record_span(
+                            stage_category=StageCategory.CANONICALIZE_PARSE,
+                            span_name="parse.pr_reviews_page",
+                            started_at=parse_started,
+                            ended_at=self._clock(),
+                            latency_ms=max(0, int(round((time.perf_counter() - parse_t0) * 1000.0))),
+                            status="SUCCESS" if decision.accepted else "FAIL",
+                            error_code=(
+                                None
+                                if decision.accepted
+                                else (
+                                    decision.failure_reason_code.value
+                                    if decision.failure_reason_code
+                                    else "SAFEGUARD_REJECTED"
+                                )
+                            ),
+                            attributes={
+                                "stream_name": BackfillStreamName.PR_REVIEWS.value,
+                                "page_number": page_num,
+                                "item_count": len(rev_page.items),
+                            },
+                        )
                     if not decision.accepted:
                         return self._handle_safeguard_rejection(
                             ws_uuid=ws_uuid,
@@ -1030,10 +1316,16 @@ class InitialBackfillOrchestrator:
 
             while True:
                 try:
-                    commit_page = self._github_client.fetch_default_branch_commits_page(
-                        plan,
-                        page=page,
-                        token_secret_ref=token_secret_ref,
+                    commit_page = _github_call_with_telemetry(
+                        span_name="github.fetch_commits_page",
+                        stream_name=BackfillStreamName.DEFAULT_BRANCH_COMMITS.value,
+                        page_number=page,
+                        clock=self._clock,
+                        fn=lambda p=page: self._github_client.fetch_default_branch_commits_page(
+                            plan,
+                            page=p,
+                            token_secret_ref=token_secret_ref,
+                        ),
                     )
                 except GitHubProviderError as exc:
                     return self._handle_provider_error(
@@ -1051,6 +1343,8 @@ class InitialBackfillOrchestrator:
                         plan_fp=plan_fp,
                     )
 
+                parse_started = self._clock()
+                parse_t0 = time.perf_counter()
                 next_cursor = (
                     (commit_page.next_url or f"page:{commit_page.next_page}")
                     if commit_page.has_next
@@ -1070,6 +1364,29 @@ class InitialBackfillOrchestrator:
                     ),
                 )
                 decision = safeguard.evaluate_page(envelope)
+                if recorder is not None:
+                    recorder.record_span(
+                        stage_category=StageCategory.CANONICALIZE_PARSE,
+                        span_name="parse.commits_page",
+                        started_at=parse_started,
+                        ended_at=self._clock(),
+                        latency_ms=max(0, int(round((time.perf_counter() - parse_t0) * 1000.0))),
+                        status="SUCCESS" if decision.accepted else "FAIL",
+                        error_code=(
+                            None
+                            if decision.accepted
+                            else (
+                                decision.failure_reason_code.value
+                                if decision.failure_reason_code
+                                else "SAFEGUARD_REJECTED"
+                            )
+                        ),
+                        attributes={
+                            "stream_name": BackfillStreamName.DEFAULT_BRANCH_COMMITS.value,
+                            "page_number": page,
+                            "item_count": len(commit_page.items),
+                        },
+                    )
                 if not decision.accepted:
                     return self._handle_safeguard_rejection(
                         ws_uuid=ws_uuid,
@@ -1237,10 +1554,16 @@ class InitialBackfillOrchestrator:
                                 plan_fp=plan_fp,
                             )
                         try:
-                            assoc_res = self._github_client.fetch_commit_pull_request_associations(
-                                plan,
-                                commit_sha=sha,
-                                token_secret_ref=token_secret_ref,
+                            assoc_res = _github_call_with_telemetry(
+                                span_name="github.fetch_commit_pr_associations",
+                                stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS.value,
+                                page_number=page_num,
+                                clock=self._clock,
+                                fn=lambda s=sha: self._github_client.fetch_commit_pull_request_associations(
+                                    plan,
+                                    commit_sha=s,
+                                    token_secret_ref=token_secret_ref,
+                                ),
                             )
                             batch_requests += assoc_res.requests_used
                             batch_bytes += assoc_res.bytes_read
@@ -1331,6 +1654,8 @@ class InitialBackfillOrchestrator:
                                 )
                             )
 
+                    parse_started = self._clock()
+                    parse_t0 = time.perf_counter()
                     batch_result = self._association_classifier.classify_batch(
                         start_snapshot=start_head_snap,
                         end_snapshot=start_head_snap,
@@ -1338,6 +1663,20 @@ class InitialBackfillOrchestrator:
                         default_branch_commits=commit_records,
                         lookup_observations=lookups,
                     )
+                    if recorder is not None:
+                        recorder.record_span(
+                            stage_category=StageCategory.CANONICALIZE_PARSE,
+                            span_name="parse.commit_pr_associations",
+                            started_at=parse_started,
+                            ended_at=self._clock(),
+                            latency_ms=max(0, int(round((time.perf_counter() - parse_t0) * 1000.0))),
+                            status="SUCCESS",
+                            attributes={
+                                "stream_name": BackfillStreamName.COMMIT_PR_ASSOCIATIONS.value,
+                                "page_number": page_num,
+                                "item_count": len(batch_result.decisions),
+                            },
+                        )
 
                     has_more = (batch_idx + 1) < total_batches
                     next_cursor = f"assoc_batch:{batch_idx + 2}" if has_more else None
@@ -1442,10 +1781,16 @@ class InitialBackfillOrchestrator:
 
                     for issue_num in batch_issues:
                         try:
-                            rev = self._github_client.fetch_referenced_issue(
-                                plan,
-                                issue_number=issue_num,
-                                token_secret_ref=token_secret_ref,
+                            rev = _github_call_with_telemetry(
+                                span_name="github.fetch_context_issue",
+                                stream_name=BackfillStreamName.CONTEXT_ISSUES.value,
+                                page_number=page_num,
+                                clock=self._clock,
+                                fn=lambda inum=issue_num: self._github_client.fetch_referenced_issue(
+                                    plan,
+                                    issue_number=inum,
+                                    token_secret_ref=token_secret_ref,
+                                ),
                             )
                             fetched_revs.append(rev)
                         except GitHubProviderError as exc:
@@ -1577,11 +1922,17 @@ class InitialBackfillOrchestrator:
         # COMPLETION GATE: End Snapshot + 2nd-Pass PR Re-Enumeration + Atomic Finalize
         # =====================================================================
         try:
-            end_repo_snapshot = self._github_client.fetch_repository_snapshot(
-                owner=owner,
-                repo=repo_name,
-                token_secret_ref=token_secret_ref,
-                provider_resource_id=plan.provider_resource_id,
+            end_repo_snapshot = _github_call_with_telemetry(
+                span_name="github.fetch_end_repository_snapshot",
+                stream_name="COMPLETION_GATE",
+                page_number=None,
+                clock=self._clock,
+                fn=lambda: self._github_client.fetch_repository_snapshot(
+                    owner=owner,
+                    repo=repo_name,
+                    token_secret_ref=token_secret_ref,
+                    provider_resource_id=plan.provider_resource_id,
+                ),
             )
         except GitHubProviderError as exc:
             return self._handle_provider_error(
@@ -1597,9 +1948,17 @@ class InitialBackfillOrchestrator:
                 current_cursor=None,
                 ts=self._clock(),
                 plan_fp=plan_fp,
+                step_name_override="IMPORT_READY_SEAL",
             )
 
         if end_repo_snapshot.provider_resource_id != plan.provider_resource_id:
+            if recorder is not None:
+                recorder.record_step_log(
+                    step_name="IMPORT_READY_SEAL",
+                    status="FAIL",
+                    error_code="REPOSITORY_IDENTITY_MISMATCH",
+                    error_detail="Provider repository ID mismatch at completion gate.",
+                )
             self._transition_run_non_retryable_failure(
                 ws_uuid=ws_uuid,
                 run_uuid=run_uuid,
@@ -1626,12 +1985,19 @@ class InitialBackfillOrchestrator:
                 pages_committed=pages_committed,
                 ts=self._clock(),
                 plan_fp=plan_fp,
+                step_name="IMPORT_READY_SEAL",
             )
 
         try:
-            second_pass_cues = self._github_client.enumerate_merged_pr_cues(
-                plan,
-                token_secret_ref=token_secret_ref,
+            second_pass_cues = _github_call_with_telemetry(
+                span_name="github.enumerate_merged_pr_cues",
+                stream_name="COMPLETION_GATE",
+                page_number=None,
+                clock=self._clock,
+                fn=lambda: self._github_client.enumerate_merged_pr_cues(
+                    plan,
+                    token_secret_ref=token_secret_ref,
+                ),
             )
         except GitHubProviderError as exc:
             return self._handle_provider_error(
@@ -1647,6 +2013,7 @@ class InitialBackfillOrchestrator:
                 current_cursor=None,
                 ts=self._clock(),
                 plan_fp=plan_fp,
+                step_name_override="IMPORT_READY_SEAL",
             )
 
         gate_result = self._completion_gate.verify_completion_snapshot(
@@ -1731,6 +2098,22 @@ class InitialBackfillOrchestrator:
             finalize_result=finalize_res,
         )
         self._lifecycle_hook.after_finalize(after_fin_ctx)
+
+        if recorder is not None:
+            recorder.record_step_log(
+                step_name="IMPORT_READY_SEAL",
+                status="SUCCESS" if finalize_res.import_ready else "FAIL",
+                progress_percent=75 if finalize_res.import_ready else None,
+                stage_progress_percent=100 if finalize_res.import_ready else 0,
+                error_code=None if finalize_res.import_ready else (finalize_res.failure_reason_code or finalize_res.outcome.value),
+                error_detail=None if finalize_res.import_ready else finalize_res.diagnostic_message,
+                metrics={
+                    "outcome": finalize_res.outcome.value,
+                    "import_ready": finalize_res.import_ready,
+                    "promoted_pr_events": len(finalize_res.promoted_pr_event_ids),
+                    "promoted_direct_commit_events": len(finalize_res.promoted_direct_commit_event_ids),
+                },
+            )
 
         refreshed = self._load_run_context(ws_uuid, run_uuid)
         assert refreshed is not None
@@ -1989,6 +2372,7 @@ class InitialBackfillOrchestrator:
         pages_committed: int,
         ts: datetime,
         plan_fp: str | None = None,
+        step_name: str = "PREFLIGHT_VISIBILITY_CHECK",
     ) -> InitialBackfillExecutionResult:
         # 1. Delegate to github_connect policy verifier when available (updates source_accounts / revokes secret on 401)
         if self._github_connect_service is not None and access is not None:
@@ -2108,6 +2492,19 @@ class InitialBackfillOrchestrator:
                         ),
                     )
 
+        recorder = get_current_telemetry_recorder()
+        if recorder is not None:
+            recorder.record_step_log(
+                step_name=step_name,
+                status="FAIL",
+                error_code=failure_reason_code,
+                error_detail=f"Import halted due to policy/auth transition ({failure_reason_code}).",
+                metrics={
+                    "observed_visibility": observed_visibility,
+                    "pages_committed": pages_committed,
+                },
+            )
+
         return self._build_result_from_db(
             ws_uuid=ws_uuid,
             run_uuid=run_ctx.sync_run_id,
@@ -2132,7 +2529,9 @@ class InitialBackfillOrchestrator:
         current_cursor: str | None,
         ts: datetime,
         plan_fp: str | None = None,
+        step_name_override: str | None = None,
     ) -> InitialBackfillExecutionResult:
+        eff_step_name = step_name_override or _stream_step_name(stream_name)
         if exc.code in _POLICY_AUTH_ERROR_CODES:
             return self._handle_policy_or_auth_block(
                 ws_uuid=ws_uuid,
@@ -2144,6 +2543,7 @@ class InitialBackfillOrchestrator:
                 pages_committed=pages_committed,
                 ts=ts,
                 plan_fp=plan_fp,
+                step_name=eff_step_name,
             )
 
         if exc.code is GitHubErrorCode.BYTE_LIMIT_EXCEEDED:
@@ -2184,6 +2584,20 @@ class InitialBackfillOrchestrator:
                 unresolved_failures=1,
                 now=ts,
             )
+            recorder = get_current_telemetry_recorder()
+            if recorder is not None:
+                recorder.record_step_log(
+                    step_name=eff_step_name,
+                    status="FAIL",
+                    error_code=exc.code.value,
+                    error_detail=str(exc),
+                    metrics={
+                        "stream_name": stream_name.value,
+                        "page_number": current_page,
+                        "http_status": exc.http_status,
+                        "retryable": True,
+                    },
+                )
             return self._build_result_from_db(
                 ws_uuid=ws_uuid,
                 run_uuid=run_ctx.sync_run_id,
@@ -2206,6 +2620,20 @@ class InitialBackfillOrchestrator:
             unresolved_failures=1,
             now=ts,
         )
+        recorder = get_current_telemetry_recorder()
+        if recorder is not None:
+            recorder.record_step_log(
+                step_name=eff_step_name,
+                status="FAIL",
+                error_code=exc.code.value,
+                error_detail=str(exc),
+                metrics={
+                    "stream_name": stream_name.value,
+                    "page_number": current_page,
+                    "http_status": exc.http_status,
+                    "retryable": False,
+                },
+            )
         return self._build_result_from_db(
             ws_uuid=ws_uuid,
             run_uuid=run_ctx.sync_run_id,
@@ -2240,6 +2668,19 @@ class InitialBackfillOrchestrator:
             unresolved_failures=1,
             now=self._clock(),
         )
+        recorder = get_current_telemetry_recorder()
+        if recorder is not None:
+            recorder.record_step_log(
+                step_name=_stream_step_name(stream_name),
+                status="FAIL",
+                error_code=(
+                    decision.failure_reason_code.value
+                    if decision.failure_reason_code
+                    else target_status.value
+                ),
+                error_detail=decision.diagnostic_message,
+                metrics={"stream_name": stream_name.value, "target_status": target_status.value},
+            )
         return self._build_result_from_db(
             ws_uuid=ws_uuid,
             run_uuid=run_ctx.sync_run_id,
@@ -2273,6 +2714,15 @@ class InitialBackfillOrchestrator:
             unresolved_failures=1,
             now=self._clock(),
         )
+        recorder = get_current_telemetry_recorder()
+        if recorder is not None:
+            recorder.record_step_log(
+                step_name=_stream_step_name(stream_name),
+                status="FAIL",
+                error_code=BackfillFailureReasonCode.LIMIT_EXCEEDED.value,
+                error_detail=f"Import budget exceeded: {remaining_range}",
+                metrics={"stream_name": stream_name.value},
+            )
         return self._build_result_from_db(
             ws_uuid=ws_uuid,
             run_uuid=run_ctx.sync_run_id,
@@ -2295,6 +2745,15 @@ class InitialBackfillOrchestrator:
     ) -> InitialBackfillExecutionResult:
         if status is PageCommitStatus.BLOCKED_BY_DELETION_FENCE:
             self._cancel_run_for_deletion_fence(ws_uuid, run_uuid, self._clock())
+        recorder = get_current_telemetry_recorder()
+        if recorder is not None:
+            recorder.record_step_log(
+                step_name="DB_PAGE_COMMIT",
+                status="FAIL",
+                error_code=status.value,
+                error_detail=reason or f"Page commit blocked: {status.value}",
+                metrics={"pages_committed": pages_committed},
+            )
         return self._build_result_from_db(
             ws_uuid=ws_uuid,
             run_uuid=run_uuid,

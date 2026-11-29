@@ -211,9 +211,12 @@ describe("LiveFullstackShell live PG18 wiring & zero-storage invariants", () => 
       await waitFor(() => {
         expect(screen.getByTestId("live-fullstack-status-bar")).toBeInTheDocument();
       });
-      expect(screen.getByTestId("live-provider-mode-badge")).toHaveTextContent(
-        "local_sample"
-      );
+      const header = screen.getByTestId("live-fullstack-status-bar");
+      expect(header).toHaveTextContent("Career Memory");
+      expect(header).toHaveTextContent(SAMPLE_BOOTSTRAP.workspace_name);
+      expect(header).not.toHaveTextContent("LIVE PG18 FULLSTACK MODE");
+      expect(header).not.toHaveTextContent("local_sample");
+      expect(header.querySelector('a[href="/dev/logs"]')).toBeNull();
       expect(seenUrls).toContain("/local-dev/bootstrap");
 
       if (route === "import") {

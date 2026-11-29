@@ -6,9 +6,13 @@ import {
   SYNTHETIC_REVOKED_GITHUB,
 } from "@/adapters/fixtures";
 import {
+  computeImportProgress,
   describeFailureReason,
+  formatElapsedTime,
   isPolicyOrSourceBlockedRun,
   resolveContractStatus,
+  sanitizeRepoDescription,
+  sanitizeUserDisplayName,
 } from "./import-status-presenter";
 import {
   canExposeRetryAction,
@@ -874,5 +878,94 @@ describe("importJourneyReducer & domain guards (UI view-model fixtures)", () => 
     expect(isPolicyOrSourceBlockedRun(makeRun({ status: "succeeded" }))).toBe(
       false
     );
+  });
+
+  it("computes deterministic 5-stage granular progress, prioritizes server /progress snapshots, formats elapsed time, and sanitizes fixture labels", () => {
+    const runningRun = makeRun({
+      status: "running",
+      contractStatus: "RUNNING",
+      startedAt: "2026-11-29T05:00:00.000Z",
+      updatedAt: "2026-11-29T05:00:14.000Z",
+      streams: [
+        { type: "COMMIT", status: "RUNNING", lastCommittedPage: 4 },
+        { type: "PR", status: "RUNNING", lastCommittedPage: 2 },
+      ],
+      readiness: {
+        importReady: false,
+        importReadyState: "in_progress",
+        importReadySummary: "수집 중",
+        derivedAllReady: false,
+        derivedStages: [
+          {
+            key: "event_normalization",
+            label: "경력 이벤트 구성",
+            status: "pending",
+            detail: "대기 중",
+          },
+          {
+            key: "timeline_indexing",
+            label: "검색 색인 준비",
+            status: "pending",
+            detail: "대기 중",
+          },
+        ],
+      },
+    });
+
+    const deterministic = computeImportProgress(runningRun);
+    expect(deterministic.source).toBe("deterministic");
+    expect(deterministic.stages).toHaveLength(5);
+    expect(deterministic.overallPercent).toBeGreaterThan(0);
+    expect(deterministic.overallPercent).toBeLessThan(100);
+    expect(deterministic.stages[0].percent).toBe(100);
+    expect(deterministic.stages[1].percent).toBe(60); // page 4 * 15
+    expect(deterministic.stages[2].percent).toBe(36); // page 2 * 18
+
+    // Server /v1/sync-runs/{id}/progress takes priority when provided
+    const fromServer = computeImportProgress(runningRun, {
+      overallPercent: 78,
+      currentStage: "event_normalization",
+      stages: [
+        { key: "repository_check", status: "completed", percent: 100 },
+        { key: "commits_collection", status: "completed", percent: 100 },
+        { key: "pull_requests_analysis", status: "completed", percent: 100 },
+        {
+          key: "event_normalization",
+          status: "active",
+          percent: 65,
+          detail: "18개 PR 중 12개 정리 중",
+        },
+        { key: "search_indexing", status: "pending", percent: 0 },
+      ],
+    });
+    expect(fromServer.source).toBe("server");
+    expect(fromServer.overallPercent).toBe(78);
+    expect(fromServer.stages[3].percent).toBe(65);
+    expect(fromServer.stages[3].detail).toBe("18개 PR 중 12개 정리 중");
+
+    // Elapsed time: live running vs terminal completed
+    const liveElapsed = formatElapsedTime(
+      "2026-11-29T05:00:00.000Z",
+      null,
+      Date.parse("2026-11-29T05:00:14.000Z"),
+      true
+    );
+    expect(liveElapsed.clock).toBe("00:14");
+    expect(liveElapsed.label).toBe("00:14 (14초 경과)");
+
+    const completedElapsed = formatElapsedTime(
+      "2026-11-29T05:00:00.000Z",
+      "2026-11-29T05:01:05.000Z",
+      Date.parse("2026-11-29T05:05:00.000Z"),
+      false
+    );
+    expect(completedElapsed.clock).toBe("01:05");
+    expect(completedElapsed.label).toBe("01:05 (총 1분 5초 소요)");
+
+    // Sanitizers strip local fixture labels
+    expect(sanitizeUserDisplayName("김서연 (합성 예시)")).toBe("김서연");
+    expect(
+      sanitizeRepoDescription("합성 예제 공개 저장소: 정산 원장 엔진")
+    ).toBe("정산 원장 엔진");
   });
 });

@@ -1,7 +1,14 @@
 "use client";
 
 import React, { useState } from "react";
+import { Check, ChevronDown, ChevronUp, Pencil, XCircle } from "lucide-react";
 import type { ClaimReviewAdapter } from "@/adapters/claim-review-adapter";
+import {
+  Badge,
+  Button,
+  DisclosureAccordion,
+  InfoTooltip,
+} from "@/components/ui";
 import type {
   FactSummaryItem,
   FactSupportItem,
@@ -9,6 +16,8 @@ import type {
 import {
   extractMetricSixElementPills,
   formatFactStatusBadge,
+  formatFactTypeLabel,
+  formatQualifierLabel,
   formatSupportTypeBadge,
 } from "@/domain/claim-review-presenter";
 import { EphemeralSourceViewer } from "./EphemeralSourceViewer";
@@ -63,9 +72,9 @@ export function FactReviewPanel({
   if (facts.length === 0) {
     return (
       <section className="empty-state" data-testid="fact-review-empty">
-        <p className="empty-state__title">검토할 Canonical Fact가 없습니다</p>
+        <p className="empty-state__title">검토할 핵심 사실이 없습니다</p>
         <p className="empty-state__body">
-          확정된 Work Event에서 추출된 Fact가 여기에 표시됩니다.
+          확정한 경력 활동에서 추출된 핵심 사실이 여기에 표시됩니다.
         </p>
       </section>
     );
@@ -78,17 +87,18 @@ export function FactReviewPanel({
       data-testid="fact-review-panel"
     >
       <div className="section-header">
-        <span className="step-kicker">STAGE 2 · CANONICAL FACTS</span>
-        <h2 id="fact-review-heading" className="section-title">
-          Canonical Fact 검토 및 비덮어쓰기 편집 ({facts.length}건)
-        </h2>
+        <div className="section-header__title-wrap">
+          <h2 id="fact-review-heading" className="section-title">
+            핵심 사실 검토 ({facts.length}건)
+          </h2>
+          <InfoTooltip
+            label="핵심 사실 검토 안내"
+            content="확인 대기 중인 핵심 사실을 직접 승인하면 '직접 확인됨'으로 표시되며, 원문 자동 확인 등급으로 자동 승격되지 않습니다. 편집 시 기존 기록은 보존되고 새 버전이 생성됩니다."
+          />
+        </div>
         <p className="section-subtitle">
-          Fact 승인(<code className="mono">/actions/approve</code>)은{" "}
-          <code className="mono">CANDIDATE → USER_CONFIRMED</code>로만 전환되며
-          자동으로 <code className="mono">SUPPORTED</code>가 되지 않습니다. 편집(
-          <code className="mono">PATCH</code>)은 기존 버전을{" "}
-          <code className="mono">SUPERSEDED</code>로 보존하고 새{" "}
-          <code className="mono">CANDIDATE (v+1)</code>를 생성합니다(ER-012).
+          성과 문장의 근거가 되는 핵심 사실과 연결된 원문 위치를 확인하고
+          필요한 항목을 보완할 수 있습니다.
         </p>
       </div>
 
@@ -112,6 +122,14 @@ export function FactReviewPanel({
             fact.status !== "SUPERSEDED" &&
             fact.status !== "REJECTED";
 
+          const supportSummaryParts: string[] = [
+            `직접 근거 ${fact.direct_support_count}건`,
+            `참고 ${fact.context_support_count}건`,
+          ];
+          if (fact.contradicts_support_count > 0) {
+            supportSummaryParts.push(`상충 ${fact.contradicts_support_count}건`);
+          }
+
           return (
             <li
               key={fact.fact_id}
@@ -122,103 +140,109 @@ export function FactReviewPanel({
             >
               <div className="status-banner__top">
                 <div className="status-banner__badges">
-                  <span className="badge badge--neutral mono">
-                    {fact.fact_type}
-                  </span>
-                  <span
-                    className={`badge ${statusBadge.badgeClass}`}
+                  <Badge tone="neutral">
+                    {formatFactTypeLabel(fact.fact_type)}
+                  </Badge>
+                  <Badge
+                    tone={statusBadge.tone}
                     data-testid={`fact-status-badge-${fact.fact_id}`}
                   >
                     {statusBadge.label}
-                  </span>
-                  <span className="badge badge--neutral mono">
-                    v{fact.version} · {fact.fact_id}
-                  </span>
+                  </Badge>
+                  <Badge tone="neutral">v{fact.version}</Badge>
                   {fact.supersedes_fact_id && (
-                    <span className="badge badge--info mono">
-                      supersedes: {fact.supersedes_fact_id}
-                    </span>
+                    <Badge tone="info">수정 버전</Badge>
                   )}
                 </div>
-                <span className="mono field-help">
-                  DIRECT {fact.direct_support_count} · CONTEXT{" "}
-                  {fact.context_support_count} · CONTRADICTS{" "}
-                  {fact.contradicts_support_count}
+                <span className="field-help">
+                  {supportSummaryParts.join(" · ")}
                 </span>
               </div>
 
-              <p className="fact-card__statement">
-                <strong className="mono">{fact.predicate}</strong>:{" "}
-                {fact.object_text}
-              </p>
+              <p className="fact-card__statement">{fact.object_text}</p>
 
-              {/* Semantic qualifiers */}
+              {/* Semantic qualifiers in plain Korean */}
               {fact.normalized_value && (
                 <div className="status-banner__badges">
                   {fact.normalized_value.completion_state && (
-                    <span className="badge badge--neutral mono">
-                      completion: {fact.normalized_value.completion_state}
-                    </span>
+                    <Badge tone="neutral">
+                      {formatQualifierLabel(
+                        "completion",
+                        fact.normalized_value.completion_state
+                      )}
+                    </Badge>
                   )}
                   {fact.normalized_value.scope && (
-                    <span className="badge badge--neutral mono">
-                      scope: {fact.normalized_value.scope}
-                    </span>
+                    <Badge tone="neutral">
+                      {formatQualifierLabel("scope", fact.normalized_value.scope)}
+                    </Badge>
                   )}
                   {fact.normalized_value.environment_scope && (
-                    <span className="badge badge--neutral mono">
-                      env: {fact.normalized_value.environment_scope}
-                    </span>
+                    <Badge tone="neutral">
+                      {formatQualifierLabel(
+                        "environment",
+                        fact.normalized_value.environment_scope
+                      )}
+                    </Badge>
                   )}
                 </div>
               )}
 
-              {/* CLAIM-06 6-Element Metric Pills */}
+              {/* 6-Element Metric Pills */}
               {metricInfo && (
                 <div
                   className="metric-pills-box"
                   data-testid={`fact-metric-pills-${fact.fact_id}`}
                 >
-                  <p className="field-label">
-                    CLAIM-06 6요소 지표 구성 ({metricInfo.completeCount}/6)
+                  <p className="field-label" style={{ margin: 0 }}>
+                    성과 지표 근거 요소 ({metricInfo.completeCount}/6)
                   </p>
                   <div className="metric-pills-row">
                     {metricInfo.pills.map((pill) => (
-                      <span
+                      <Badge
                         key={pill.key}
-                        className={`badge ${
-                          pill.present ? "badge--success" : "badge--danger"
-                        } mono`}
+                        tone={pill.present ? "success" : "danger"}
                       >
-                        {pill.key}: {pill.value ?? "누락"}
-                      </span>
+                        {pill.label}: {pill.displayValue ?? "미기재"}
+                      </Badge>
                     ))}
                   </div>
                 </div>
               )}
 
-              {/* Fact actions */}
+              {/* Fact actions with clear hierarchy */}
               <div className="action-row">
-                <button
-                  type="button"
-                  className="btn btn--secondary btn--sm"
-                  data-testid={`fact-toggle-supports-${fact.fact_id}`}
-                  onClick={() => handleToggleSupports(fact.fact_id)}
-                >
-                  {isExpanded ? "근거 메타데이터 접기" : "근거 위치 보기 (Supports)"}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn--primary btn--sm"
+                <Button
+                  variant={canApproveFact ? "primary" : "secondary"}
+                  size="sm"
                   data-testid={`fact-approve-button-${fact.fact_id}`}
                   disabled={!canApproveFact}
                   onClick={() => onApproveFact(fact)}
                 >
-                  사용자 확인 승인 (USER_CONFIRMED)
-                </button>
-                <button
-                  type="button"
-                  className="btn btn--secondary btn--sm"
+                  <Check className="ui-icon-xs" aria-hidden="true" />
+                  직접 확인 승인
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  data-testid={`fact-toggle-supports-${fact.fact_id}`}
+                  onClick={() => handleToggleSupports(fact.fact_id)}
+                >
+                  {isExpanded ? (
+                    <>
+                      <ChevronUp className="ui-icon-xs" aria-hidden="true" />
+                      근거 위치 접기
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="ui-icon-xs" aria-hidden="true" />
+                      근거 위치 보기
+                    </>
+                  )}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
                   data-testid={`fact-edit-button-${fact.fact_id}`}
                   disabled={!canEditOrReject}
                   onClick={() => {
@@ -228,11 +252,12 @@ export function FactReviewPanel({
                     setEditObjectText(fact.object_text);
                   }}
                 >
-                  새 버전 편집 (PATCH v+1)
-                </button>
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--sm"
+                  <Pencil className="ui-icon-xs" aria-hidden="true" />
+                  새 버전 편집
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
                   data-testid={`fact-reject-button-${fact.fact_id}`}
                   disabled={!canEditOrReject}
                   onClick={() => {
@@ -240,9 +265,21 @@ export function FactReviewPanel({
                     setRejectingFactId(isRejecting ? null : fact.fact_id);
                   }}
                 >
-                  제외 (Reject)
-                </button>
+                  <XCircle className="ui-icon-xs" aria-hidden="true" />
+                  제외
+                </Button>
               </div>
+
+              {/* Technical metadata hidden in progressive disclosure */}
+              <DisclosureAccordion title="사실 식별자 및 기술 정보 자세히 보기">
+                <p className="field-help mono" style={{ margin: 0 }}>
+                  id={fact.fact_id} · v{fact.version} · status={fact.status} ·
+                  predicate={fact.predicate}
+                  {fact.supersedes_fact_id
+                    ? ` · supersedes=${fact.supersedes_fact_id}`
+                    : ""}
+                </p>
+              </DisclosureAccordion>
 
               {/* Inline Non-Overwrite Fact Edit Form */}
               {isEditing && !mutationsLocked && (
@@ -261,14 +298,18 @@ export function FactReviewPanel({
                   }}
                 >
                   <p className="detail-box__title">
-                    ER-012 비덮어쓰기 편집 (새 CANDIDATE v{fact.version + 1} 생성)
+                    핵심 사실 새 버전 편집 (v{fact.version + 1} 생성)
+                  </p>
+                  <p className="field-help">
+                    기존 기록은 덮어쓰지 않고 보존되며, 수정된 내용으로 확인 대기
+                    상태의 새 버전이 생성됩니다.
                   </p>
                   <div className="form-field">
                     <label
                       htmlFor={`fact-predicate-${fact.fact_id}`}
                       className="field-label"
                     >
-                      술어 (predicate)
+                      항목 구분
                     </label>
                     <input
                       id={`fact-predicate-${fact.fact_id}`}
@@ -285,7 +326,7 @@ export function FactReviewPanel({
                       htmlFor={`fact-object-${fact.fact_id}`}
                       className="field-label"
                     >
-                      내용 (object_text)
+                      핵심 사실 내용
                     </label>
                     <textarea
                       id={`fact-object-${fact.fact_id}`}
@@ -298,21 +339,22 @@ export function FactReviewPanel({
                     />
                   </div>
                   <div className="action-row">
-                    <button
+                    <Button
                       type="submit"
-                      className="btn btn--primary btn--sm"
+                      variant="primary"
+                      size="sm"
                       data-testid={`fact-edit-submit-${fact.fact_id}`}
                       disabled={isMutating}
                     >
-                      새 CANDIDATE 버전 저장
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--sm"
+                      새 버전으로 저장
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       onClick={() => setEditingFactId(null)}
                     >
                       취소
-                    </button>
+                    </Button>
                   </div>
                 </form>
               )}
@@ -323,7 +365,7 @@ export function FactReviewPanel({
                   className="detail-box detail-box--warning"
                   data-testid={`fact-reject-form-${fact.fact_id}`}
                 >
-                  <p className="detail-box__title">Fact 제외 (REJECTED)</p>
+                  <p className="detail-box__title">핵심 사실 제외 확인</p>
                   <div className="form-field">
                     <label
                       htmlFor={`fact-reject-reason-${fact.fact_id}`}
@@ -341,9 +383,9 @@ export function FactReviewPanel({
                     />
                   </div>
                   <div className="action-row">
-                    <button
-                      type="button"
-                      className="btn btn--danger btn--sm"
+                    <Button
+                      variant="danger"
+                      size="sm"
                       data-testid={`fact-reject-confirm-${fact.fact_id}`}
                       disabled={isMutating || !rejectReason.trim()}
                       onClick={() => {
@@ -351,31 +393,29 @@ export function FactReviewPanel({
                         setRejectingFactId(null);
                       }}
                     >
-                      Fact 제외 확정
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--sm"
+                      제외 확정
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
                       onClick={() => setRejectingFactId(null)}
                     >
                       취소
-                    </button>
+                    </Button>
                   </div>
                 </div>
               )}
 
-              {/* Fact Supports (Zero extracted_span, cm-locator-v1 + Plan C Ephemeral Viewer) */}
+              {/* Fact Supports (Zero extracted_span + Ephemeral Source Viewer) */}
               {isExpanded && (
                 <div
                   className="provenance-subpanel"
                   data-testid={`fact-supports-panel-${fact.fact_id}`}
                 >
                   {loadingSupportsForId === fact.fact_id ? (
-                    <p className="field-help">근거 메타데이터를 불러오는 중...</p>
+                    <p className="field-help">근거 위치를 불러오는 중입니다...</p>
                   ) : !supports || supports.length === 0 ? (
-                    <p className="field-help">
-                      연결된 Fact Support 메타데이터가 없습니다.
-                    </p>
+                    <p className="field-help">연결된 원문 근거가 없습니다.</p>
                   ) : (
                     <ul className="stage-list">
                       {supports.map((sup) => {
@@ -386,16 +426,13 @@ export function FactReviewPanel({
                             className="stage-list__item"
                             data-testid={`fact-support-item-${sup.support_id}`}
                           >
-                            <div className="status-banner__badges">
-                              <span className={`badge ${supBadge.badgeClass}`}>
+                            <div
+                              className="status-banner__badges"
+                              style={{ marginBottom: 8 }}
+                            >
+                              <Badge tone={supBadge.tone}>
                                 {supBadge.label}
-                              </span>
-                              <span className="badge badge--neutral mono">
-                                {sup.status} · {sup.validator} ({sup.validator_version})
-                              </span>
-                              <span className="badge badge--neutral mono">
-                                {sup.locator?.schema ?? "cm-locator-v1"}
-                              </span>
+                              </Badge>
                             </div>
                             <EphemeralSourceViewer
                               adapter={adapter}
@@ -403,9 +440,18 @@ export function FactReviewPanel({
                               contentUnitId={sup.content_unit_id}
                               unitType={sup.unit_type}
                               locator={sup.locator ?? null}
-                              revisionContentHash={sup.revision_content_hash ?? null}
+                              revisionContentHash={
+                                sup.revision_content_hash ?? null
+                              }
                               revisionObservedAt={sup.revision_observed_at ?? null}
                               lastCheckedAt={sup.last_checked_at ?? null}
+                              sourceObjectRevisionId={
+                                sup.source_object_revision_id ?? null
+                              }
+                              lastResolutionStatus={
+                                sup.last_resolution_status ?? null
+                              }
+                              revisionIsTombstone={sup.revision_is_tombstone}
                               disabledByPolicyOrFence={mutationsLocked}
                             />
                           </li>

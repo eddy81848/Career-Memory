@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import FastAPI, Request, Response
@@ -54,6 +56,7 @@ from career_memory_api.dependencies import (
 )
 from career_memory_api.edge_guard.middleware import HmacWorkerTokenVerifier
 from career_memory_api.edge_guard.models import (
+    DEFAULT_ALLOWED_API_PREFIXES,
     CorsCsrfConfig,
     EdgeGuardConfig,
     ManualEdgePauseController,
@@ -120,6 +123,10 @@ from career_memory_api.sync_runs.models import (
     SyncRunApiError,
     SyncRunStatus,
 )
+from career_memory_api.telemetry import (
+    PostgresDevTelemetryQueryService,
+    create_dev_telemetry_router,
+)
 from career_memory_api.work_events import (
     PostgresWorkEventMutationService,
     PostgresWorkEventsReadService,
@@ -159,6 +166,8 @@ EPHEMERAL_GITHUB_PUBLIC_TOKEN_HEADER = "X-CM-GitHub-Public-Token"
 
 
 def _guard_access_resolver(request: Request) -> WorkspaceAccessContext:
+    auth_started_at = datetime.now(UTC)
+    t0 = time.perf_counter()
     guard = get_workspace_access_guard(request)
     credentials = get_auth_credentials(authorization=request.headers.get("Authorization"))
     target_ws = (request.headers.get("X-Workspace-ID") or "").strip()
@@ -166,6 +175,16 @@ def _guard_access_resolver(request: Request) -> WorkspaceAccessContext:
         credentials=credentials,
         target_workspace_id=target_ws,
     )
+    auth_latency_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+    request.state.auth_telemetry = {
+        "started_at": auth_started_at,
+        "ended_at": datetime.now(UTC),
+        "latency_ms": auth_latency_ms,
+        "workspace_id": access.workspace_id,
+        "user_id": access.user_id,
+        "path": request.url.path,
+    }
+    request.state.resolved_access = access
     runtime = getattr(request.app.state, "hosted_api_runtime", None)
     if runtime is not None:
         raw_gh_token = (request.headers.get(EPHEMERAL_GITHUB_PUBLIC_TOKEN_HEADER) or "").strip()
@@ -388,6 +407,9 @@ class HostedApiRuntime:
             search_service=self.search_service,
             deletion_service=self.deletion_service,
         )
+        self.dev_telemetry_service = PostgresDevTelemetryQueryService(
+            api_connection_factory=api_factory
+        )
 
         # Public API edge guard:
         # - Direct unauthenticated *.run.app requests fail closed (403 ORIGIN_AUTH_REQUIRED).
@@ -403,6 +425,7 @@ class HostedApiRuntime:
             worker_auth=WorkerAuthConfig(token_verifier=None),
             cors_csrf=CorsCsrfConfig(allowed_web_origins=config.allowed_web_origins),
             caps=config.edge_caps,
+            allowed_api_prefixes=DEFAULT_ALLOWED_API_PREFIXES | frozenset({"/v1/dev"}),
         )
 
     def build_session_payload(
@@ -793,6 +816,12 @@ def create_hosted_api_app(
         edge_pause_controller=runtime.pause_controller,
     )
     install_sync_runs_error_handlers(app)
+    app.include_router(
+        create_dev_telemetry_router(
+            service=runtime.dev_telemetry_service,
+            resolve_access=_guard_access_resolver,
+        )
+    )
     app.state.hosted_api_runtime = runtime
 
     @asynccontextmanager

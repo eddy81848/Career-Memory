@@ -366,4 +366,45 @@ test.describe("Hosted Cloud Run cm-web Live Browser & BFF Security E2E", () => {
     });
     expect(csrfRes.status()).toBe(403);
   });
+
+  test("enforces fail-closed Cloudflare Access protection on /dev/logs and /bff/v1/dev/jobs without 200/500 or data leakage", async ({
+    request: rawRequest,
+    baseURL,
+  }) => {
+    const request = wrapRequestForCandidate(rawRequest, baseURL);
+
+    // 1. Unauthenticated GET /dev/logs -> 302/303 (Cloudflare Access redirect) or 401/403/503 (Fail-Closed origin guard)
+    const devPageRes = await request.get("/dev/logs", {
+      maxRedirects: 0,
+      headers: {
+        Accept: "text/html",
+      },
+    });
+    expect([302, 303, 401, 403, 503]).toContain(devPageRes.status());
+    if ([401, 403, 503].includes(devPageRes.status())) {
+      expect(devPageRes.headers()["cache-control"] ?? "").toContain("no-store");
+    }
+    const devPageBody = await devPageRes.text();
+    expect(devPageBody).not.toContain("dev-logs-waterfall");
+    expect(devPageBody).not.toContain("INITIAL_BACKFILL_SYNC");
+    expect(devPageBody).not.toContain("PIPELINE_TELEMETRY_SPAN");
+
+    // 2. Unauthenticated GET /bff/v1/dev/jobs -> 302/303 (Cloudflare Access redirect) or 401/403/503 (Fail-Closed JSON)
+    const devApiRes = await request.get("/bff/v1/dev/jobs", {
+      maxRedirects: 0,
+      headers: {
+        Accept: "application/json",
+      },
+    });
+    expect([302, 303, 401, 403, 503]).toContain(devApiRes.status());
+    if ([401, 403, 503].includes(devApiRes.status())) {
+      expect(devApiRes.headers()["cache-control"] ?? "").toContain("no-store");
+      const devApiBody = (await devApiRes.json()) as {
+        error?: { code?: string };
+        items?: unknown;
+      };
+      expect(devApiBody.items).toBeUndefined();
+      expect(devApiBody.error?.code).toBeTruthy();
+    }
+  });
 });

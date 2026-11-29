@@ -36,6 +36,12 @@ import {
   validateReturnTo,
 } from "@/server/bff/pkce";
 import { SingleFlightRefreshCoordinator } from "@/server/bff/refresh-coordinator";
+import {
+  buildDevAccessDeniedResponse,
+  loadDevAccessConfig,
+  verifyDeveloperRequest,
+  type JwksCache,
+} from "@/server/dev-access";
 
 /**
  * Framework-agnostic server-side Request/Response handlers for the OD-010 / OD-013
@@ -47,6 +53,8 @@ export interface BffDependencies {
   config?: BffConfig;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
+  devAccessFetchImpl?: typeof fetch;
+  devAccessJwksCache?: JwksCache;
   nowSeconds?: () => number;
   refreshCoordinator?: SingleFlightRefreshCoordinator;
   consumedPkceStates?: ConsumedPkceStateStore;
@@ -833,6 +841,24 @@ export async function handleBffProxy(
       "Proxy path contains unsafe or disallowed segments.",
       false
     );
+  }
+
+  // 0. Defense-in-depth Cloudflare Zero Trust Access verification for /bff/v1/dev/*
+  if (apiPathname === "/v1/dev" || apiPathname.startsWith("/v1/dev/")) {
+    const devEnv = deps?.env ?? process.env;
+    const devConfig = loadDevAccessConfig(devEnv);
+    const devDecision = await verifyDeveloperRequest(request, {
+      env: devEnv,
+      config: devConfig,
+      fetchImpl: deps?.devAccessFetchImpl ?? deps?.fetchImpl,
+      nowSeconds: deps?.nowSeconds ? deps.nowSeconds() : undefined,
+      jwksCache: deps?.devAccessJwksCache,
+    });
+    if (!devDecision.ok) {
+      return buildDevAccessDeniedResponse(devDecision, request, {
+        teamDomain: devConfig.teamDomain,
+      });
+    }
   }
 
   const method = request.method.trim().toUpperCase();

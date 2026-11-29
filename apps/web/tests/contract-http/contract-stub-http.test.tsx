@@ -375,11 +375,12 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
         "running"
       );
     });
-    expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-id",
       "synthetic-run-1"
     );
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: false"
+      "불러오는 중"
     );
 
     // Observe SUCCESS + COMPLETE in CONTRACT FixtureStore -> next real GET 200 completes UI
@@ -402,10 +403,10 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
       );
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: true (준비 완료)"
+      "활동 내역 불러오기 완료"
     );
     expect(screen.getByTestId("derived-ready-badge")).toHaveTextContent(
-      "파생 단계 전체 준비 완료"
+      "경력 이벤트 정리 완료"
     );
 
     const stubState = await getStubState();
@@ -445,7 +446,8 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     await user.click(screen.getByTestId("start-import-button"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -460,7 +462,7 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
       );
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: false"
+      "일부만 불러옴 (미완료)"
     );
 
     // Intentional bodyless retry rejection check against real 0.5.0-draft stub -> 422, 0 new work
@@ -540,7 +542,8 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     await screen.findByRole("radio", { name: /ledger-engine/i });
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -554,7 +557,7 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
       );
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: false"
+      "일부만 불러옴 (미완료)"
     );
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
 
@@ -593,7 +596,8 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     await screen.findByRole("radio", { name: /ledger-engine/i });
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -608,9 +612,10 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
       expect(screen.getByTestId("processing-blocked-notice")).toBeInTheDocument();
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: true (준비 완료)"
+      "활동 내역 불러오기 완료"
     );
-    expect(screen.getByTestId("processing-status-badge")).toHaveTextContent(
+    expect(screen.getByTestId("processing-status-badge")).toHaveAttribute(
+      "data-processing-status",
       "BLOCKED_POLICY"
     );
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
@@ -619,7 +624,8 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     await user.click(screen.getByRole("radio", { name: /design-tokens-kit/i }));
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-2"
       );
     });
@@ -636,13 +642,14 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("processing-status-badge")).toHaveTextContent(
+      expect(screen.getByTestId("processing-status-badge")).toHaveAttribute(
+        "data-processing-status",
         "BLOCKED_SOURCE"
       );
     });
     expect(screen.getByTestId("processing-blocked-notice")).toBeInTheDocument();
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: true (준비 완료)"
+      "활동 내역 불러오기 완료"
     );
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
   });
@@ -678,7 +685,8 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
         "synthetic-run-1"
       );
     });
-    expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-id",
       "synthetic-run-1"
     );
     firstRender.unmount();
@@ -857,7 +865,8 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     await user.click(screen.getByTestId("start-import-button"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -893,7 +902,8 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     await screen.findByRole("radio", { name: /ledger-engine/i });
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -1001,13 +1011,13 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     });
 
     // While Session 1's 202 is in flight, logout and sign in as Session 2!
-    await user.click(screen.getByRole("button", { name: "모의 로그아웃" }));
+    await user.click(screen.getByRole("button", { name: "로그아웃" }));
     expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
       "로그아웃"
     );
-    await user.click(screen.getByRole("button", { name: "모의 서비스 로그인" }));
+    await user.click(screen.getByRole("button", { name: "서비스 로그인" }));
     expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
-      "로그인 활성"
+      "로그인됨"
     );
 
     // Session 2 selects REPO_2 and submits; test drops Session 2's response after stub accepts
@@ -1037,7 +1047,7 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
 
     // Session 2's UI and sessionStorage MUST NOT contain Session 1's late synthetic-run-1!
     expect(screen.queryByTestId("import-run-details")).not.toBeInTheDocument();
-    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인 활성");
+    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인됨");
     const persistedAfterLate202 = window.sessionStorage.getItem(
       "career_memory_spike_web_import_v1"
     );
@@ -1046,7 +1056,8 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     // Session 2 explicitly resends -> MUST STILL reuse Session 2's exact pending key and replay synthetic-run-2!
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-2"
       );
     });
@@ -1100,7 +1111,7 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     });
 
     // While Session 1's 401 is in flight, logout, configure authenticated stub actor for Session 2, and re-login
-    await user.click(screen.getByRole("button", { name: "모의 로그아웃" }));
+    await user.click(screen.getByRole("button", { name: "로그아웃" }));
     expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
       "로그아웃"
     );
@@ -1108,9 +1119,9 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
       workspace_id: WORKSPACE_ID,
       allowed_resources: [REPO_1.repoId, REPO_2.repoId],
     });
-    await user.click(screen.getByRole("button", { name: "모의 서비스 로그인" }));
+    await user.click(screen.getByRole("button", { name: "서비스 로그인" }));
     expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
-      "로그인 활성"
+      "로그인됨"
     );
 
     // Session 2 submits and drops response after stub accepts -> holds Session 2's pending key
@@ -1134,7 +1145,7 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
 
     // Session 2 MUST stay authenticated in UI and sessionStorage, and keep its pending key!
-    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인 활성");
+    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인됨");
     expect(screen.getByTestId("unconfirmed-fault-banner")).toHaveAttribute(
       "data-fault-kind",
       "network_error"
@@ -1147,7 +1158,8 @@ describe("WEB-05 real 127.0.0.1 FastAPI contract stub integration", () => {
     // Session 2 explicitly resends -> reuses Session 2's exact pending key and replays synthetic-run-1
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -1240,7 +1252,8 @@ describe("WEB-06 real 127.0.0.1 FastAPI contract stub recovery & edge cases (Ope
         "running"
       );
     });
-    expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+    expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+      "data-run-id",
       "synthetic-run-1"
     );
     // Must NOT claim the lost request succeeded — explicitly notes run may be historical
@@ -1436,7 +1449,7 @@ describe("WEB-06 real 127.0.0.1 FastAPI contract stub recovery & edge cases (Ope
       );
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: false"
+      "일부만 불러옴 (미완료)"
     );
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
     expect(screen.getByTestId("reload-recovery-notice")).toHaveTextContent(
@@ -1469,7 +1482,8 @@ describe("WEB-06 real 127.0.0.1 FastAPI contract stub recovery & edge cases (Ope
     await screen.findByRole("radio", { name: /ledger-engine/i });
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -1505,12 +1519,13 @@ describe("WEB-06 real 127.0.0.1 FastAPI contract stub recovery & edge cases (Ope
     const requestsBeforeManual = transport1.sentRequests.length;
     await user.click(screen.getByTestId("manual-refresh-status-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("processing-blocked-notice")).toHaveTextContent(
+      expect(screen.getByTestId("processing-blocked-notice")).toHaveAttribute(
+        "data-processing-status",
         "BLOCKED_POLICY"
       );
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: true (준비 완료)"
+      "활동 내역 불러오기 완료"
     );
     const manualRequests = transport1.sentRequests.slice(requestsBeforeManual);
     expect(manualRequests).toHaveLength(1);
@@ -1540,12 +1555,13 @@ describe("WEB-06 real 127.0.0.1 FastAPI contract stub recovery & edge cases (Ope
     );
 
     await waitFor(() => {
-      expect(screen.getByTestId("processing-blocked-notice")).toHaveTextContent(
+      expect(screen.getByTestId("processing-blocked-notice")).toHaveAttribute(
+        "data-processing-status",
         "BLOCKED_POLICY"
       );
     });
     expect(screen.getByTestId("import-ready-badge")).toHaveTextContent(
-      "import_ready: true (준비 완료)"
+      "활동 내역 불러오기 완료"
     );
 
     // Must have called detail GET /v1/sync-runs/synthetic-run-1 and NOT list GET /v1/sync-runs?...
@@ -1716,7 +1732,8 @@ describe("WEB-06 real 127.0.0.1 FastAPI contract stub recovery & edge cases (Ope
       screen.getByRole("button", { name: "서버 상태 다시 확인" })
     );
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -1940,13 +1957,13 @@ describe("WEB-06 real 127.0.0.1 FastAPI contract stub recovery & edge cases (Ope
     });
 
     // Logout and sign in as Session 2 while Session 1's lookup is in flight
-    await user.click(screen.getByRole("button", { name: "모의 로그아웃" }));
+    await user.click(screen.getByRole("button", { name: "로그아웃" }));
     expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
       "로그아웃"
     );
-    await user.click(screen.getByRole("button", { name: "모의 서비스 로그인" }));
+    await user.click(screen.getByRole("button", { name: "서비스 로그인" }));
     expect(await screen.findByTestId("service-auth-badge")).toHaveTextContent(
-      "로그인 활성"
+      "로그인됨"
     );
 
     // Release Session 1's late real 200 recovery response -> MUST be discarded!
@@ -2109,7 +2126,8 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
     await screen.findByRole("radio", { name: /ledger-engine/i });
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -2132,7 +2150,10 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
       },
     });
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent("v2");
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-version",
+        "2"
+      );
       expect(screen.getByTestId("retry-import-button")).toBeEnabled();
     });
 
@@ -2190,7 +2211,10 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
     // 4. User clicks GET refresh ("서버 상태 다시 확인") -> GET ONLY (0 auto-POST), shows v4 AND preserves pending resend for v2!
     await user.click(screen.getByRole("button", { name: "서버 상태 다시 확인" }));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent("v4");
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-version",
+        "4"
+      );
     });
     await new Promise((resolve) => setTimeout(resolve, 80));
 
@@ -2217,7 +2241,10 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
         "data-run-status",
         "partial"
       );
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent("v4");
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-version",
+        "4"
+      );
     });
 
     const stateAfterResendA = await getStubState();
@@ -2323,7 +2350,8 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
     await screen.findByRole("radio", { name: /ledger-engine/i });
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -2355,7 +2383,8 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
     await screen.findByRole("radio", { name: /ledger-engine/i });
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -2371,7 +2400,7 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
         "workspace_scope_violation"
       );
     });
-    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인 활성");
+    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인됨");
     expect(screen.getByTestId("repo-selector-blocked")).toHaveTextContent("Workspace");
     expect(screen.queryByTestId("import-run-details")).not.toBeInTheDocument();
     const s2BeforeWait = await getStubState();
@@ -2400,7 +2429,8 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
     await screen.findByRole("radio", { name: /ledger-engine/i });
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -2420,7 +2450,7 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
       "구별하지 않으며"
     );
     expect(screen.queryByTestId("import-run-details")).not.toBeInTheDocument();
-    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인 활성");
+    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인됨");
     const s3 = await getStubState();
     expect(s3.request_log.filter((r) => r.method === "POST")).toHaveLength(1);
     m3.unmount();
@@ -2439,7 +2469,8 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
     await screen.findByRole("radio", { name: /ledger-engine/i });
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -2451,7 +2482,7 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
         "auth_verification_unavailable"
       );
     });
-    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인 활성");
+    expect(screen.getByTestId("service-auth-badge")).toHaveTextContent("로그인됨");
     await new Promise((resolve) => setTimeout(resolve, 100));
     const s4 = await getStubState();
     expect(s4.request_log.filter((r) => r.method === "POST")).toHaveLength(1);
@@ -2483,8 +2514,10 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
         "PENDING"
       );
     });
-    expect(screen.getByTestId("contract-status-badge")).toHaveTextContent("PENDING");
     expect(screen.getByTestId("run-status-badge")).toHaveTextContent("대기 중");
+    // Open progressive-disclosure technical details accordion to verify contract metadata
+    await user.click(screen.getByTestId("technical-details-trigger"));
+    expect(screen.getByTestId("contract-status-badge")).toHaveTextContent("PENDING");
 
     // Observe RUNNING with stream last_committed_page
     await observeRun({
@@ -2507,7 +2540,7 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
         "RUNNING"
       );
     });
-    expect(screen.getByTestId("run-status-badge")).toHaveTextContent("실행 중");
+    expect(screen.getByTestId("run-status-badge")).toHaveTextContent("분석 중");
     expect(screen.getByTestId("stream-progress-list")).toHaveTextContent(
       "last_committed_page=3"
     );
@@ -2554,7 +2587,8 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
     await user.click(screen.getByRole("radio", { name: /design-tokens-kit/i }));
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-2"
       );
     });
@@ -2578,6 +2612,7 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
         "SUCCESS"
       );
     });
+    await user.click(screen.getByTestId("technical-details-trigger"));
     expect(screen.getByTestId("repo-visibility-policy")).toHaveTextContent(
       "raw_storage_mode: NONE"
     );
@@ -2588,7 +2623,7 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
       "2026-10-05T09:00:00Z"
     );
     expect(screen.getByTestId("snapshot-no-auto-sync-notice")).toHaveTextContent(
-      "자동으로 동기화되지 않습니다"
+      "자동으로 동기화되지 않으며"
     );
   });
 
@@ -2611,7 +2646,8 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
     // 1. REPO_1: Observe transientPartial -> last_committed_page=7, unresolved_failures=1, safe checkpoint resume CTA
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-1"
       );
     });
@@ -2622,6 +2658,7 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
         "PARTIAL"
       );
     });
+    await user.click(screen.getByTestId("technical-details-trigger"));
     expect(screen.getByTestId("stream-progress-list")).toHaveTextContent(
       "last_committed_page=7"
     );
@@ -2629,7 +2666,7 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
       "unresolved_failures=1"
     );
     expect(screen.getByTestId("retry-import-button")).toHaveTextContent(
-      "같은 계획·마지막 안전 체크포인트에서 재개"
+      "중단된 지점에서 다시 시도"
     );
 
     // Transition REPO_1 to OpenAPI planDrift example -> source_drift=true, retry disabled, non-resumable guidance
@@ -2641,19 +2678,20 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
         "PLAN_DRIFT"
       );
     });
-    expect(screen.getByTestId("failure-reason-summary")).toHaveTextContent(
+    expect(screen.getByTestId("technical-error-code")).toHaveTextContent(
       "source_drift: true"
     );
     expect(screen.queryByTestId("retry-import-button")).not.toBeInTheDocument();
     expect(screen.getByTestId("non-resumable-plan-notice")).toHaveTextContent(
-      "Event/Claim으로 승격되지 않습니다"
+      "반영되지 않습니다"
     );
 
-    // 2. REPO_2: OpenAPI importPolicyBlocked example -> immediate block of 원문 열람 · 외부 AI 전송 · Export
+    // 2. REPO_2: OpenAPI importPolicyBlocked example -> immediate block of 원문 열람 · 외부 AI 전송 · 내보내기
     await user.click(screen.getByRole("radio", { name: /design-tokens-kit/i }));
     await user.click(screen.getByTestId("start-import-button"));
     await waitFor(() => {
-      expect(screen.getByTestId("run-status-banner")).toHaveTextContent(
+      expect(screen.getByTestId("run-status-banner")).toHaveAttribute(
+        "data-run-id",
         "synthetic-run-2"
       );
     });
@@ -2665,7 +2703,7 @@ describe("OpenAPI 0.5.0-draft (87f1515) real 127.0.0.1 loopback cross-verificati
       expect(screen.getByTestId("policy-export-block-notice")).toBeInTheDocument();
     });
     expect(screen.getByTestId("policy-export-block-notice")).toHaveTextContent(
-      "원문 열람 · 외부 AI 전송 · Export가 즉시 차단되었습니다"
+      "원문 열람 · 외부 AI 전송 · 내보내기가 즉시 차단되었습니다"
     );
     expect(screen.getByTestId("policy-export-block-notice")).toHaveTextContent(
       "GitHub 원본이 삭제된 것으로 처리하지 않으며"

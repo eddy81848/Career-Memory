@@ -1,6 +1,16 @@
 "use client";
 
 import React, { useState } from "react";
+import {
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui";
 import type {
   SplitPartitionInput,
   WorkEventDetailResponse,
@@ -34,7 +44,9 @@ export function SplitEventModal({
   const [part2Ids, setPart2Ids] = useState<string[]>(
     evidenceItems.slice(midpoint).map((m) => m.source_object_id)
   );
-  const [reason, setReason] = useState("서로 다른 목적의 변경 범위를 독립 Event로 분할");
+  const [reason, setReason] = useState(
+    "서로 다른 목적의 변경 범위를 개별 경력 이벤트로 분리"
+  );
 
   const toggleAssignment = (
     partitionIndex: 1 | 2,
@@ -90,41 +102,41 @@ export function SplitEventModal({
   );
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="split-modal-title"
-      data-testid="split-event-modal"
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !isSubmitting) {
+          onCancel();
+        }
+      }}
     >
-      <div className="modal-card">
-        <div className="modal-card__header">
-          <div>
-            <span className="badge badge--info">Split (범위 분할 · PR_SEGMENT)</span>
-            <h3 id="split-modal-title" className="section-title">
-              소속 근거(MUST_LINK)를 서로 겹치지 않는 2개 이상의 범위로 분할
-            </h3>
+      <DialogContent
+        data-testid="split-event-modal"
+        style={{ maxWidth: 720 }}
+        onEscapeKeyDown={(e) => {
+          if (isSubmitting) e.preventDefault();
+        }}
+        onPointerDownOutside={(e) => {
+          if (isSubmitting) e.preventDefault();
+        }}
+      >
+        <DialogHeader>
+          <div className="status-banner__badges">
+            <Badge tone="info">범위 나누기</Badge>
           </div>
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
-            onClick={onCancel}
-            disabled={isSubmitting}
-          >
-            닫기
-          </button>
-        </div>
-
-        <p className="subcard__body">
-          원래 Event(<code className="mono">{event.event_id} · v{event.version}</code>)는{" "}
-          <code className="mono">SUPERSEDED</code> 이력으로 보존되고, 각 분할은 독립된{" "}
-          <code className="mono">PR_SEGMENT</code> 후보로 생성됩니다.
-        </p>
+          <DialogTitle id="split-modal-title">
+            핵심 근거를 겹치지 않는 2개의 활동으로 나누기
+          </DialogTitle>
+          <DialogDescription>
+            원래 활동은 삭제되지 않고 통합·대체됨 이력에 보관되며, 나눈 각
+            그룹은 독립된 검토 대기 이벤트로 생성됩니다.
+          </DialogDescription>
+        </DialogHeader>
 
         <div className="split-grid">
           <div className="subcard" data-testid="split-partition-1">
             <label htmlFor="split-part1-title" className="field-label">
-              분할 #1 제목
+              첫 번째 활동 제목
             </label>
             <input
               id="split-part1-title"
@@ -135,7 +147,7 @@ export function SplitEventModal({
               disabled={isSubmitting}
               onChange={(e) => setPart1Title(e.target.value)}
             />
-            <span className="field-label">분할 #1 소속 근거 선택</span>
+            <span className="field-label">포함할 핵심 근거 선택</span>
             <ul className="checkbox-list">
               {evidenceItems.map((item) => (
                 <li key={`p1-${item.source_object_id}`}>
@@ -158,7 +170,7 @@ export function SplitEventModal({
 
           <div className="subcard" data-testid="split-partition-2">
             <label htmlFor="split-part2-title" className="field-label">
-              분할 #2 제목
+              두 번째 활동 제목
             </label>
             <input
               id="split-part2-title"
@@ -169,7 +181,7 @@ export function SplitEventModal({
               disabled={isSubmitting}
               onChange={(e) => setPart2Title(e.target.value)}
             />
-            <span className="field-label">분할 #2 소속 근거 선택</span>
+            <span className="field-label">포함할 핵심 근거 선택</span>
             <ul className="checkbox-list">
               {evidenceItems.map((item) => (
                 <li key={`p2-${item.source_object_id}`}>
@@ -216,18 +228,18 @@ export function SplitEventModal({
           </div>
         )}
 
-        <div className="action-row modal-card__footer">
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
+        <DialogFooter>
+          <Button
+            variant="ghost"
+            size="sm"
             onClick={onCancel}
             disabled={isSubmitting}
           >
             취소
-          </button>
-          <button
-            type="button"
-            className="btn btn--primary btn--sm"
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
             data-testid="confirm-split-submit-button"
             disabled={!validation.valid || isSubmitting}
             onClick={() =>
@@ -237,10 +249,10 @@ export function SplitEventModal({
               })
             }
           >
-            {isSubmitting ? "분할 처리 중..." : "범위 분할 확정 실행"}
-          </button>
-        </div>
-      </div>
-    </div>
+            {isSubmitting ? "범위 나누는 중..." : "범위 나누기 실행"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

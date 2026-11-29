@@ -1,6 +1,16 @@
 "use client";
 
 import React, { useState } from "react";
+import {
+  Badge,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui";
 import type { WorkEventDetailResponse } from "@/domain/event-review-models";
 
 interface DissolveConfirmModalProps {
@@ -17,7 +27,7 @@ export function DissolveConfirmModal({
   onConfirmDissolve,
 }: DissolveConfirmModalProps) {
   const [reason, setReason] = useState(
-    "개별 작업 단위로 다시 분리하여 검토하기 위해 병합 해제"
+    "개별 작업 단위로 다시 나누어 검토하기 위해 통합 해제"
   );
 
   const memberCount =
@@ -26,32 +36,33 @@ export function DissolveConfirmModal({
     0;
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="dissolve-modal-title"
-      data-testid="dissolve-confirm-modal"
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !isSubmitting) {
+          onCancel();
+        }
+      }}
     >
-      <div className="modal-card">
-        <div className="modal-card__header">
-          <div>
-            <span className="badge badge--warning">
-              Dissolve (USER_COMPOSITE 병합 해제)
-            </span>
-            <h3 id="dissolve-modal-title" className="section-title">
-              이 병합 Event({event.event_id} · v{event.version})를 해제하시겠습니까?
-            </h3>
+      <DialogContent
+        data-testid="dissolve-confirm-modal"
+        style={{ maxWidth: 600 }}
+        onEscapeKeyDown={(e) => {
+          if (isSubmitting) e.preventDefault();
+        }}
+        onPointerDownOutside={(e) => {
+          if (isSubmitting) e.preventDefault();
+        }}
+      >
+        <DialogHeader>
+          <div className="status-banner__badges">
+            <Badge tone="warning">통합 해제 확인</Badge>
           </div>
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
-            onClick={onCancel}
-            disabled={isSubmitting}
-          >
-            닫기
-          </button>
-        </div>
+          <DialogTitle id="dissolve-modal-title">
+            이 통합 활동을 개별 활동으로 다시 나눌까요?
+          </DialogTitle>
+          <DialogDescription>{event.title}</DialogDescription>
+        </DialogHeader>
 
         <div
           className="status-banner status-banner--warning"
@@ -59,26 +70,24 @@ export function DissolveConfirmModal({
           data-testid="dissolve-impact-warning"
         >
           <p className="status-banner__headline">
-            병합 해제 시 파생 산출물 STALE 처리 및 멤버 재평가 안내
+            통합을 해제하면 기존 성과 문장은 재확인 필요 상태로 전환됩니다
           </p>
           <p className="status-banner__detail">
-            이 <code className="mono">USER_COMPOSITE</code>에 연결된{" "}
+            이 통합 활동에 연결된{" "}
             <strong className="mono">
-              Fact {event.downstream_impact.fact_count}건 · Claim{" "}
-              {event.downstream_impact.claim_count}건 · Export{" "}
+              정리된 사실 {event.downstream_impact.fact_count}건 · 성과 문장{" "}
+              {event.downstream_impact.claim_count}건 · 내보내기{" "}
               {event.downstream_impact.export_count}건
             </strong>
-            은 <code className="mono">STALE</code> 처리되며, 포함된{" "}
-            <strong>{memberCount}개 멤버 Event</strong>는 현재 소스 기준으로{" "}
-            <code className="mono">CANDIDATE</code> /{" "}
-            <code className="mono">CONFIRMED</code> /{" "}
-            <code className="mono">STALE</code> 상태로 재평가되어 목록에 복원됩니다.
+            은 재확인 필요 상태로 표시되며, 포함된{" "}
+            <strong>{memberCount}개의 개별 활동</strong>이 현재 기준으로 다시
+            목록에 복원됩니다.
           </p>
         </div>
 
         <div className="form-field">
           <label htmlFor="dissolve-reason-input" className="field-label">
-            병합 해제 사유
+            해제 사유
           </label>
           <textarea
             id="dissolve-reason-input"
@@ -97,31 +106,31 @@ export function DissolveConfirmModal({
             role="status"
             data-testid="dissolve-modal-processing-status"
           >
-            <strong>병합 해제 처리 중...</strong> 서버 200 커밋 응답 수신 전에는
-            상태를 변경하지 않습니다.
+            <strong>통합을 해제하고 있습니다...</strong> 서버 저장 응답이
+            완료되기 전에는 상태를 변경하지 않습니다.
           </div>
         )}
 
-        <div className="action-row modal-card__footer">
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
+        <DialogFooter>
+          <Button
+            variant="ghost"
+            size="sm"
             onClick={onCancel}
             disabled={isSubmitting}
           >
             취소
-          </button>
-          <button
-            type="button"
-            className="btn btn--danger btn--sm"
+          </Button>
+          <Button
+            variant="danger"
+            size="sm"
             data-testid="confirm-dissolve-submit-button"
             disabled={isSubmitting}
             onClick={() => onConfirmDissolve(reason.trim())}
           >
-            {isSubmitting ? "병합 해제 처리 중..." : "병합 해제 확정 실행"}
-          </button>
-        </div>
-      </div>
-    </div>
+            {isSubmitting ? "통합 해제 중..." : "통합 해제하기"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

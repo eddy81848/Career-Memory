@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import socket
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -26,6 +27,8 @@ from career_memory_api.github_provider.models import (
 )
 from career_memory_api.resolver.policy import EndpointSecurityPolicy
 from career_memory_api.schema_contracts.metadata_guard import validate_token_secret_ref
+from career_memory_api.telemetry.models import StageCategory
+from career_memory_api.telemetry.recorder import get_current_telemetry_recorder
 
 logger = logging.getLogger(__name__)
 if not any(isinstance(f, RedactingLogFilter) for f in logger.filters):
@@ -317,6 +320,26 @@ def _safe_endpoint_path(url: str) -> str:
     return redact_url_query(parts.path or "/")
 
 
+def _derive_github_span_name(endpoint_path: str, hints: Mapping[str, Any]) -> str:
+    hinted = hints.get("span_name")
+    if isinstance(hinted, str) and hinted.strip():
+        return hinted.strip()
+    lower = endpoint_path.lower()
+    if "/reviews" in lower:
+        return "github.fetch_pr_reviews"
+    if "/comments" in lower:
+        return "github.fetch_comments"
+    if "/pulls" in lower:
+        return "github.fetch_pulls"
+    if "/commits" in lower:
+        return "github.fetch_commits"
+    if "/issues" in lower:
+        return "github.fetch_issues"
+    if "/repos/" in lower or "/repositories/" in lower:
+        return "github.fetch_repository"
+    return "github.http_get"
+
+
 class SafeGitHubHttpTransport:
     """SSRF-guarded, token-redacting, error-classifying GitHub REST v3 HTTP transport.
 
@@ -428,6 +451,78 @@ class SafeGitHubHttpTransport:
         require_credentials: bool = False,
     ) -> WireHttpResponse:
         """Perform a strictly read-only GET with SSRF, redirect, byte-cap, and error checks."""
+        recorder = get_current_telemetry_recorder()
+        emit_span = recorder is not None and not recorder.suppress_wire_spans
+        span_started_at = self._clock() if emit_span else None
+        span_t0 = time.perf_counter() if emit_span else 0.0
+        span_hints = recorder.current_span_hints() if (emit_span and recorder is not None) else {}
+        span_http_status: int | None = None
+        span_bytes_read = 0
+        span_path = _safe_endpoint_path(url)
+        span_status = "SUCCESS"
+        span_error_code: str | None = None
+
+        try:
+            response = self._get_impl(
+                url,
+                token_secret_ref=token_secret_ref,
+                accept=accept,
+                timeout_seconds=timeout_seconds,
+                max_bytes=max_bytes,
+                follow_safe_redirects=follow_safe_redirects,
+                require_credentials=require_credentials,
+            )
+            span_http_status = response.status_code
+            span_bytes_read = len(response.body)
+            return response
+        except GitHubProviderError as exc:
+            span_status = "FAIL"
+            span_error_code = exc.code.value
+            span_http_status = exc.http_status
+            if exc.endpoint_path:
+                span_path = exc.endpoint_path
+            raise
+        except Exception as exc:
+            span_status = "FAIL"
+            span_error_code = type(exc).__name__
+            raise
+        finally:
+            if emit_span and recorder is not None and span_started_at is not None:
+                elapsed_ms = max(0, int(round((time.perf_counter() - span_t0) * 1000.0)))
+                ended_at = self._clock()
+                wall_ms = int(round((ended_at - span_started_at).total_seconds() * 1000.0))
+                attrs: dict[str, Any] = {
+                    "endpoint_path": span_path,
+                    "bytes_read": span_bytes_read,
+                }
+                if span_http_status is not None:
+                    attrs["http_status"] = span_http_status
+                if "stream_name" in span_hints:
+                    attrs["stream_name"] = span_hints["stream_name"]
+                if "page_number" in span_hints:
+                    attrs["page_number"] = span_hints["page_number"]
+                recorder.record_span(
+                    stage_category=StageCategory.GITHUB_API,
+                    span_name=_derive_github_span_name(span_path, span_hints),
+                    started_at=span_started_at,
+                    ended_at=ended_at,
+                    latency_ms=max(elapsed_ms, wall_ms, 0),
+                    status=span_status,
+                    error_code=span_error_code,
+                    attributes=attrs,
+                )
+
+    def _get_impl(
+        self,
+        url: str,
+        *,
+        token_secret_ref: str | None = None,
+        accept: str = "application/vnd.github+json",
+        timeout_seconds: float | None = None,
+        max_bytes: int | None = None,
+        follow_safe_redirects: bool = True,
+        require_credentials: bool = False,
+    ) -> WireHttpResponse:
         initial_check = self._security_policy.validate_endpoint_url(url)
         if not initial_check.allowed or initial_check.normalized_url is None:
             raise GitHubProviderError(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -48,6 +49,8 @@ from career_memory_api.schema_contracts.metadata_guard import (
     validate_sha256_hash,
 )
 from career_memory_api.sync_runs.models import ProcessingStatus, SyncRunStatus
+from career_memory_api.telemetry.models import StageCategory
+from career_memory_api.telemetry.recorder import get_current_telemetry_recorder
 
 ConnectionFactory = Callable[[], AbstractContextManager[psycopg.Connection]]
 
@@ -224,6 +227,53 @@ class PostgresBackfillPageCommitter:
         now: datetime | None = None,
     ) -> PageCommitResult:
         """Atomically persist one validated page batch and advance stream checkpoint."""
+        recorder = get_current_telemetry_recorder()
+        started_at = self._clock() if recorder is not None else None
+        t0 = time.perf_counter() if recorder is not None else 0.0
+        span_status = "SUCCESS"
+        span_error_code: str | None = None
+        result: PageCommitResult | None = None
+        try:
+            result = self._commit_page_batch_impl(request, now=now)
+            if result.status is not PageCommitStatus.COMMITTED:
+                span_status = "FAIL"
+                span_error_code = result.status.value
+            return result
+        except Exception as exc:
+            span_status = "FAIL"
+            span_error_code = type(exc).__name__
+            raise
+        finally:
+            if recorder is not None and started_at is not None:
+                elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+                ended_at = self._clock()
+                wall_ms = int(round((ended_at - started_at).total_seconds() * 1000.0))
+                attrs: dict[str, Any] = {
+                    "stream_name": request.stream_name.value,
+                    "page_number": request.page_number,
+                    "item_count": len(request.items),
+                }
+                if result is not None:
+                    attrs["commit_status"] = result.status.value
+                    attrs["objects_upserted"] = result.objects_upserted
+                    attrs["revisions_inserted"] = result.revisions_inserted
+                recorder.record_span(
+                    stage_category=StageCategory.DB_PERSIST,
+                    span_name="db.commit_page_batch",
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    latency_ms=max(elapsed_ms, wall_ms, 0),
+                    status=span_status,
+                    error_code=span_error_code,
+                    attributes=attrs,
+                )
+
+    def _commit_page_batch_impl(
+        self,
+        request: PageCommitRequest,
+        *,
+        now: datetime | None = None,
+    ) -> PageCommitResult:
         ts = now or self._clock()
         run_uuid = _normalize_uuid(request.sync_run_id, "sync_run_id")
         resource_uuid = _normalize_uuid(request.source_resource_id, "source_resource_id")
@@ -975,6 +1025,55 @@ class PostgresBackfillPageCommitter:
         now: datetime | None = None,
     ) -> FinalizeRunResult:
         """Single-transaction SUCCESS gate: emits 1 IMPORT_READY + promotes PR/DIRECT_COMMIT events."""
+        recorder = get_current_telemetry_recorder()
+        started_at = self._clock() if recorder is not None else None
+        t0 = time.perf_counter() if recorder is not None else 0.0
+        span_status = "SUCCESS"
+        span_error_code: str | None = None
+        result: FinalizeRunResult | None = None
+        try:
+            result = self._finalize_import_run_impl(request, now=now)
+            if not result.import_ready:
+                span_status = "FAIL"
+                span_error_code = result.failure_reason_code or result.outcome.value
+            return result
+        except Exception as exc:
+            span_status = "FAIL"
+            span_error_code = type(exc).__name__
+            raise
+        finally:
+            if recorder is not None and started_at is not None:
+                elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+                ended_at = self._clock()
+                wall_ms = int(round((ended_at - started_at).total_seconds() * 1000.0))
+                attrs: dict[str, Any] = {
+                    "pr_candidate_count": len(request.pr_candidates),
+                    "direct_commit_candidate_count": len(request.direct_commit_candidates),
+                }
+                if result is not None:
+                    attrs["outcome"] = result.outcome.value
+                    attrs["import_ready"] = result.import_ready
+                    attrs["promoted_pr_events"] = len(result.promoted_pr_event_ids)
+                    attrs["promoted_direct_commit_events"] = len(
+                        result.promoted_direct_commit_event_ids
+                    )
+                recorder.record_span(
+                    stage_category=StageCategory.DB_PERSIST,
+                    span_name="db.finalize_import_run",
+                    started_at=started_at,
+                    ended_at=ended_at,
+                    latency_ms=max(elapsed_ms, wall_ms, 0),
+                    status=span_status,
+                    error_code=span_error_code,
+                    attributes=attrs,
+                )
+
+    def _finalize_import_run_impl(
+        self,
+        request: FinalizeRunRequest,
+        *,
+        now: datetime | None = None,
+    ) -> FinalizeRunResult:
         ts = now or self._clock()
         run_uuid = _normalize_uuid(request.sync_run_id, "sync_run_id")
         resource_uuid = _normalize_uuid(request.source_resource_id, "source_resource_id")

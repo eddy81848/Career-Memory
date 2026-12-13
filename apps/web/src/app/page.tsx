@@ -1,6 +1,6 @@
 import React from "react";
-import { LiveFullstackShell } from "@/components/LiveFullstackShell";
+import { CareerMemoryWorkspace } from "@/features/pipeline/CareerMemoryWorkspace";
 
 export default function HomePage() {
-  return <LiveFullstackShell route="import" />;
+  return <CareerMemoryWorkspace routePath="/" />;
 }

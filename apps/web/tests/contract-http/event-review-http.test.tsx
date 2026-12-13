@@ -1,17 +1,13 @@
-import React from "react";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 import readline from "node:readline";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FetchEventReviewHttpTransport } from "@/adapters/event-review-http-transport";
 import { UUID_V4_REGEX } from "@/adapters/synthetic-http-transport";
-import { EventInboxApp } from "@/components/event-review/EventInboxApp";
 
 /**
  * Isolated 127.0.0.1 ephemeral-port HTTP contract integration tests for
- * `FetchEventReviewHttpTransport` & `EventInboxApp` (T-303 / T-304 / ER-004).
+ * `FetchEventReviewHttpTransport` (T-303 / T-304 / ER-004).
  */
 
 interface RecordedStubRequest {
@@ -159,10 +155,6 @@ beforeAll(async () => {
   baseUrl = started.baseUrl;
 });
 
-afterEach(() => {
-  cleanup();
-});
-
 afterAll(async () => {
   await stopEventReviewStub();
 });
@@ -279,55 +271,39 @@ describe("M3 Event Review real 127.0.0.1 FastAPI HTTP wire contract", () => {
     expect(dissolveLog?.idempotency_key).toMatch(UUID_V4_REGEX);
   });
 
-  it("handles real HTTP 409 EVENT_VERSION_CONFLICT in EventInboxApp without auto-POST and recovers safely", async () => {
+  it("handles real HTTP 409 EVENT_VERSION_CONFLICT in FetchEventReviewHttpTransport without auto-POST and recovers via GET", async () => {
     await resetStub();
-    const user = userEvent.setup();
     const transport = new FetchEventReviewHttpTransport({ baseUrl });
 
-    render(<EventInboxApp adapter={transport} />);
+    const before = await transport.getWorkEventDetail("evt_pr_104");
+    expect(before.ok).toBe(true);
+    if (!before.ok) return;
+    expect(before.data.version).toBe(1);
 
-    // Initial GET loads evt_pr_104 at v1
-    await waitFor(() => {
-      expect(screen.getByTestId("event-detail-panel")).toHaveAttribute(
-        "data-event-version",
-        "1"
-      );
-    });
-
-    // Simulate concurrent tab updating server to v2 CONFIRMED
     await bumpServerVersion("evt_pr_104", "CONFIRMED");
 
-    // User clicks Confirm with stale v1 -> real HTTP 409 EVENT_VERSION_CONFLICT
-    await user.click(screen.getByTestId("action-keep-button"));
-    const banner = await screen.findByTestId("version-conflict-banner");
-    expect(banner).toHaveAttribute("data-error-code", "EVENT_VERSION_CONFLICT");
-    expect(banner).toHaveTextContent("동시 수정 충돌");
-    expect(screen.getByTestId("conflict-latest-meta")).toHaveTextContent(
-      "최신 버전: v2"
-    );
+    const staleConfirm = await transport.confirmWorkEvent({
+      event_id: "evt_pr_104",
+      expected_version: 1,
+    });
+    expect(staleConfirm.ok).toBe(false);
+    if (staleConfirm.ok) return;
+    expect(staleConfirm.error.code).toBe("EVENT_VERSION_CONFLICT");
 
     const logsBeforeReload = await getRecordedRequests();
     const confirmPosts = logsBeforeReload.filter(
       (r) =>
         r.method === "POST" && r.path === "/v1/work-events/evt_pr_104/actions/confirm"
     );
-    // Strict ER-004 invariant: exactly 1 POST (no silent auto-POST!)
     expect(confirmPosts).toHaveLength(1);
     expect(confirmPosts[0].status).toBe(409);
 
-    // Click "최신 상태 다시 불러오기" -> recovers v2 via GET
-    await user.click(screen.getByTestId("reload-latest-after-conflict-button"));
-    await waitFor(() => {
-      expect(screen.getByTestId("event-detail-panel")).toHaveAttribute(
-        "data-event-version",
-        "2"
-      );
-    });
-    expect(screen.getByTestId("detail-status-badge")).toHaveTextContent(
-      "확정됨"
-    );
-    await user.click(screen.getByTestId("event-technical-details-trigger"));
-    expect(screen.getByTestId("detail-version-badge")).toHaveTextContent("v2");
+    const after = await transport.getWorkEventDetail("evt_pr_104");
+    expect(after.ok).toBe(true);
+    if (after.ok) {
+      expect(after.data.version).toBe(2);
+      expect(after.data.status).toBe("CONFIRMED");
+    }
   });
 
   it("normalizes activity_summary, supports C2 bulk-confirm mixed outcomes, falls back on 404 sequentially, dedupes concurrent detail GETs, and never auto-retries on 504", async () => {

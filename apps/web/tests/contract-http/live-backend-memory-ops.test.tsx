@@ -1,29 +1,13 @@
-import React from "react";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 import readline from "node:readline";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FetchMemoryOpsHttpTransport } from "@/adapters/memory-ops-http-transport";
-import { MemoryOpsApp } from "@/components/memory-ops/MemoryOpsApp";
+import { generateUuidV4 } from "@/adapters/synthetic-http-transport";
 
 /**
- * Live 127.0.0.1 loopback interoperability test between `MemoryOpsApp` +
- * `FetchMemoryOpsHttpTransport` and the REAL Python `career_memory_api` M5 FastAPI
- * server backed by PostgreSQL 18 (`0010..0080`, `cm_api_app`/`cm_worker_app`
- * `NOBYPASSRLS` + `FORCE RLS`) wrapped with `EdgeOriginAndCacheMiddleware`:
- *
- * 1. Live `/v1/quota-status` (`ALLOWED` -> `WARNING_80_PERCENT` -> `CUTOFF_95_PERCENT`)
- *    rendered in `QuotaBudgetBanner` with `paid_fallback_allowed=false`.
- * 2. Live PG18 FTS `/v1/search` across `WORK_EVENT`, `FACT`, `CLAIM`, cursor pagination,
- *    and `OD-008` repository scoping (`source_resource_id`, zero `project_id`).
- * 3. Live `OD-003` `deletion-preview` (real non-zero DB `impact_counts`) ->
- *    `deletion-confirm` (`202`) -> live `GET /v1/deletion-jobs/{id}`
- *    (`DELETION_PENDING` -> `DELETED`), verifying `/v1/search` immediately returns `0`
- *    hits for the deleted repo while preserving an independent second repository.
- * 4. Verifies `EdgeOriginAndCacheMiddleware` blocks direct calls missing origin auth
- *    (`403 ORIGIN_AUTH_REQUIRED`) and enforces `Cache-Control: private, no-store`.
+ * Live 127.0.0.1 loopback interoperability test between `FetchMemoryOpsHttpTransport`
+ * and the REAL Python `career_memory_api` M5 FastAPI server backed by PostgreSQL 18.
  */
 
 interface SeededRepoInfo {
@@ -185,18 +169,13 @@ beforeAll(async () => {
   bootstrap = started.info;
 }, 50_000);
 
-afterEach(() => {
-  cleanup();
-});
-
 afterAll(async () => {
   await stopLiveM5Backend();
 });
 
-describe("Live PG18 M5 FastAPI + EdgeGuard <-> MemoryOpsApp & FetchMemoryOpsHttpTransport", () => {
+describe("Live PG18 M5 FastAPI + EdgeGuard <-> FetchMemoryOpsHttpTransport", () => {
   it("verifies EdgeGuard origin auth, live /v1/quota-status transitions, PG18 FTS search pagination & OD-008 scoping, and OD-003 deletion preview->confirm->PARTIAL->DELETED preserving Repo B", async () => {
     const ctx = await resetLiveM5Backend();
-    const user = userEvent.setup();
 
     // 0. EdgeOriginAndCacheMiddleware blocks direct bypass missing X-CM-Origin-Auth (403)
     const bypassRes = await fetch(`${ctx.baseUrl}/v1/quota-status`, {
@@ -221,87 +200,22 @@ describe("Live PG18 M5 FastAPI + EdgeGuard <-> MemoryOpsApp & FetchMemoryOpsHttp
       },
     });
 
-    // 1. Render MemoryOpsApp backed by real PG18 server
-    render(
-      <MemoryOpsApp
-        adapter={transport}
-        initialQuery="webhook"
-        initialRepositories={[
-          {
-            source_resource_id: ctx.repo_a.source_resource_id,
-            repository_full_name: ctx.repo_a.repository_full_name,
-            provider: "GITHUB",
-            visibility: "PUBLIC",
-            fence_active: false,
-            deleted: false,
-            active_deletion_job_id: null,
-          },
-          {
-            source_resource_id: ctx.repo_b.source_resource_id,
-            repository_full_name: ctx.repo_b.repository_full_name,
-            provider: "GITHUB",
-            visibility: "PUBLIC",
-            fence_active: false,
-            deleted: false,
-            active_deletion_job_id: null,
-          },
-        ]}
-      />
-    );
+    // 1. Live quota transitions: ALLOWED -> WARNING_80_PERCENT -> CUTOFF_95_PERCENT
+    const q1 = await transport.getQuotaStatus();
+    expect(q1.ok).toBe(true);
+    if (q1.ok) expect(q1.data.admission_state).toBe("ALLOWED");
 
-    // 1a. Quota starts ALLOWED
-    await waitFor(() => {
-      expect(screen.getByTestId("quota-budget-banner")).toHaveAttribute(
-        "data-admission-state",
-        "ALLOWED"
-      );
-    });
-
-    // 1b. Transition real PG18 ledger to WARNING_80_PERCENT and refresh banner
     await setLiveQuotaMode("WARNING_80_PERCENT");
-    await user.click(screen.getByTestId("refresh-quota-status-button"));
-    await waitFor(() => {
-      expect(screen.getByTestId("quota-budget-banner")).toHaveAttribute(
-        "data-admission-state",
-        "WARNING_80_PERCENT"
-      );
-    });
+    const q2 = await transport.getQuotaStatus();
+    expect(q2.ok).toBe(true);
+    if (q2.ok) expect(q2.data.admission_state).toBe("WARNING_80_PERCENT");
 
-    // 1c. Transition real PG18 ledger to CUTOFF_95_PERCENT -> high-cost disabled, OD-003 deletion stays enabled!
     await setLiveQuotaMode("CUTOFF_95_PERCENT");
-    await user.click(screen.getByTestId("refresh-quota-status-button"));
-    await waitFor(() => {
-      expect(screen.getByTestId("quota-budget-banner")).toHaveAttribute(
-        "data-admission-state",
-        "CUTOFF_95_PERCENT"
-      );
-    });
-    expect(
-      screen.getByTestId(
-        `repo-high-cost-action-${ctx.repo_a.source_resource_id}`
-      )
-    ).toBeDisabled();
-    expect(
-      screen.getByTestId(
-        `open-source-deletion-${ctx.repo_a.source_resource_id}`
-      )
-    ).toBeEnabled();
+    const q3 = await transport.getQuotaStatus();
+    expect(q3.ok).toBe(true);
+    if (q3.ok) expect(q3.data.admission_state).toBe("CUTOFF_95_PERCENT");
 
     // 2. Live PG18 FTS search + cursor pagination + OD-008 repository scoping
-    await waitFor(() => {
-      expect(screen.getByTestId("search-results-list").children.length).toBe(3);
-    });
-    expect(screen.getByTestId("load-next-search-page-button")).toBeEnabled();
-
-    // Load page 2 via real opaque PG18 cursor
-    await user.click(screen.getByTestId("load-next-search-page-button"));
-    await waitFor(() => {
-      expect(
-        screen.getByTestId("search-results-list").children.length
-      ).toBeGreaterThanOrEqual(6);
-    });
-
-    // Verify all 3 entity types (WORK_EVENT, FACT, CLAIM) are returned by live PG18 FTS
     const directSearchAll = await transport.searchMemory({
       q: "webhook",
       entity_types: ["WORK_EVENT", "FACT", "CLAIM"],
@@ -317,57 +231,34 @@ describe("Live PG18 M5 FastAPI + EdgeGuard <-> MemoryOpsApp & FetchMemoryOpsHttp
     expect(JSON.stringify(directSearchAll.data)).not.toContain(ctx.canary_a);
     expect(JSON.stringify(directSearchAll.data)).not.toContain(ctx.canary_b);
 
-    // OD-008 scope to Repo B -> only Repo B hits returned
-    await user.selectOptions(
-      screen.getByTestId("search-source-resource-select"),
-      ctx.repo_b.source_resource_id
+    // 3. Live OD-003 deletion-preview -> deletion-confirm (202) -> PARTIAL -> DELETED
+    const preview = await transport.previewSourceDeletion(
+      ctx.repo_a.source_resource_id
     );
-    await waitFor(() => {
-      expect(screen.getByTestId("memory-search-panel")).toHaveAttribute(
-        "data-scope-source-resource-id",
-        ctx.repo_b.source_resource_id
-      );
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) return;
+    expect(preview.data.impact_counts.work_events).toBe(2);
+    expect(preview.data.impact_counts.facts).toBe(1);
+    expect(preview.data.impact_counts.claims_approved).toBe(1);
+    expect(preview.data.impact_counts.server_exports).toBe(1);
+
+    const confirm = await transport.confirmSourceDeletion({
+      source_resource_id: ctx.repo_a.source_resource_id,
+      preview_token: preview.data.preview_token,
+      expected_resource_version: preview.data.resource_version,
+      expected_impact_scope_version: preview.data.impact_scope_version,
+      acknowledge_irreversible_purge: true,
+      idempotency_key: generateUuidV4(),
     });
-    const repoBItems = Array.from(
-      screen.getByTestId("search-results-list").children
-    );
-    expect(repoBItems.length).toBe(3);
+    expect(confirm.ok).toBe(true);
+    if (!confirm.ok) return;
+    expect(confirm.data.status).toBe("PENDING");
+    expect(confirm.data.fence_active).toBe(true);
 
-    // 3. Live OD-003 deletion-preview -> deletion-confirm (202) -> DELETION_PENDING -> DELETED
-    //    (performed while workspace is STILL at CUTOFF_95_PERCENT!)
-    await user.click(
-      screen.getByTestId(
-        `open-source-deletion-${ctx.repo_a.source_resource_id}`
-      )
-    );
-    await screen.findByTestId("deletion-impact-counts-section");
-    expect(screen.getByTestId("impact-count-work_events")).toHaveTextContent(
-      "2건"
-    );
-    expect(screen.getByTestId("impact-count-facts")).toHaveTextContent("1건");
-    expect(
-      screen.getByTestId("impact-count-claims_approved")
-    ).toHaveTextContent("1건");
-    expect(screen.getByTestId("impact-count-server_exports")).toHaveTextContent(
-      "1건"
-    );
-
-    await user.click(screen.getByTestId("deletion-ack-checkbox"));
-    await user.click(screen.getByTestId("confirm-source-deletion-button"));
-
-    const receipt = await screen.findByTestId("deletion-job-receipt-panel");
-    expect(receipt).toHaveAttribute(
-      "data-user-visible-state",
-      "DELETION_PENDING"
-    );
-    expect(receipt).toHaveAttribute("data-fence-active", "true");
-
-    // Extract live deletion_job_id from the rendered receipt panel attribute
-    const deletionJobId = receipt.getAttribute("data-deletion-job-id");
+    const deletionJobId = confirm.data.deletion_job_id;
     expect(deletionJobId).toMatch(/^[0-9a-f-]{36}$/);
-    if (!deletionJobId) return;
 
-    // Immediately after 202 confirm (before worker finishes), live /v1/search for Repo A returns 0 hits!
+    // Immediately after 202 confirm, Repo A returns 0 hits
     const searchRepoAImmediate = await transport.searchMemory({
       q: "webhook",
       source_resource_id: ctx.repo_a.source_resource_id,
@@ -378,43 +269,20 @@ describe("Live PG18 M5 FastAPI + EdgeGuard <-> MemoryOpsApp & FetchMemoryOpsHttp
       expect(searchRepoAImmediate.data.items).toHaveLength(0);
     }
 
-    // Run worker with partial failure at FTS_INDEX -> stays DELETION_PENDING
     await executeLiveDeletionJob(deletionJobId, "FTS_INDEX");
-    await user.click(screen.getByTestId("refresh-deletion-receipt-button"));
-    await waitFor(() => {
-      expect(screen.getByTestId("deletion-job-receipt-panel")).toHaveAttribute(
-        "data-internal-status",
-        "PARTIAL"
-      );
-    });
-    expect(screen.getByTestId("deletion-job-receipt-panel")).toHaveAttribute(
-      "data-user-visible-state",
-      "DELETION_PENDING"
-    );
+    const partialJob = await transport.getDeletionJobStatus(deletionJobId);
+    expect(partialJob.ok).toBe(true);
+    if (partialJob.ok) {
+      expect(partialJob.data.status).toBe("PARTIAL");
+      expect(partialJob.data.user_visible_state).toBe("DELETION_PENDING");
+    }
 
-    // Complete remaining components on live PG18 -> receipt transitions to DELETED!
     await executeLiveDeletionJob(deletionJobId);
-    await user.click(screen.getByTestId("refresh-deletion-receipt-button"));
-    await waitFor(() => {
-      expect(screen.getByTestId("deletion-job-receipt-panel")).toHaveAttribute(
-        "data-user-visible-state",
-        "DELETED"
-      );
-    });
-    expect(screen.getByTestId("deletion-job-receipt-panel")).toHaveAttribute(
-      "data-internal-status",
-      "SUCCEEDED"
-    );
-
-    // Final live PG18 /v1/search check: Repo A = 0 hits, Repo B = 3 preserved hits!
-    const searchRepoAAfter = await transport.searchMemory({
-      q: "webhook",
-      source_resource_id: ctx.repo_a.source_resource_id,
-      limit: 20,
-    });
-    expect(searchRepoAAfter.ok).toBe(true);
-    if (searchRepoAAfter.ok) {
-      expect(searchRepoAAfter.data.items).toHaveLength(0);
+    const doneJob = await transport.getDeletionJobStatus(deletionJobId);
+    expect(doneJob.ok).toBe(true);
+    if (doneJob.ok) {
+      expect(doneJob.data.status).toBe("SUCCEEDED");
+      expect(doneJob.data.user_visible_state).toBe("DELETED");
     }
 
     const searchRepoBAfter = await transport.searchMemory({

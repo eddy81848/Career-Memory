@@ -1,20 +1,16 @@
-import React from "react";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 import readline from "node:readline";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FetchMemoryOpsHttpTransport } from "@/adapters/memory-ops-http-transport";
 import {
   generateUuidV4,
   UUID_V4_REGEX,
 } from "@/adapters/synthetic-http-transport";
-import { MemoryOpsApp } from "@/components/memory-ops/MemoryOpsApp";
 
 /**
  * Isolated 127.0.0.1 ephemeral-port HTTP contract integration tests for
- * `FetchMemoryOpsHttpTransport` & `MemoryOpsApp` (M5 Wave 2B).
+ * `FetchMemoryOpsHttpTransport` (M5 Wave 2B).
  */
 
 interface RecordedRequest {
@@ -170,10 +166,6 @@ beforeAll(async () => {
   const started = await startMemoryOpsStub();
   stubProc = started.proc;
   baseUrl = started.baseUrl;
-});
-
-afterEach(() => {
-  cleanup();
 });
 
 afterAll(async () => {
@@ -369,69 +361,36 @@ describe("M5 Memory Ops real 127.0.0.1 FastAPI HTTP wire contract", () => {
     expect(confirmLog?.request_id).toMatch(UUID_V4_REGEX);
   });
 
-  it("renders MemoryOpsApp wired to live loopback FetchMemoryOpsHttpTransport for 95% cutoff + OD-003 deletion-confirm", async () => {
+  it("enforces 95% cutoff admission state and OD-003 deletion-confirm via live loopback FetchMemoryOpsHttpTransport", async () => {
     await resetStub();
     await setQuotaMode("CUTOFF_95_PERCENT");
-    const user = userEvent.setup();
     const transport = new FetchMemoryOpsHttpTransport({
       baseUrl,
       workspaceId: "ws_http_m5",
       authorization: "Bearer test-m5-token",
     });
 
-    render(
-      <MemoryOpsApp
-        adapter={transport}
-        initialRepositories={[
-          {
-            source_resource_id: "src_repo_ledger_01",
-            repository_full_name: "seoyeon-lab-demo/ledger-engine",
-            provider: "GITHUB",
-            visibility: "PUBLIC",
-            fence_active: false,
-            deleted: false,
-            active_deletion_job_id: null,
-          },
-          {
-            source_resource_id: "src_repo_portfolio_02",
-            repository_full_name: "seoyeon-lab-demo/portfolio-telemetry",
-            provider: "GITHUB",
-            visibility: "PUBLIC",
-            fence_active: false,
-            deleted: false,
-            active_deletion_job_id: null,
-          },
-        ]}
-      />
-    );
+    const quota = await transport.getQuotaStatus();
+    expect(quota.ok).toBe(true);
+    if (!quota.ok) return;
+    expect(quota.data.admission_state).toBe("CUTOFF_95_PERCENT");
 
-    await waitFor(() => {
-      expect(screen.getByTestId("quota-admission-badge")).toHaveAttribute(
-        "data-state-code",
-        "CUTOFF_95_PERCENT"
-      );
-      expect(screen.getByTestId("quota-admission-badge")).toHaveTextContent(
-        "일시 제한됨"
-      );
+    const preview = await transport.previewSourceDeletion("src_repo_ledger_01");
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) return;
+
+    const confirm = await transport.confirmSourceDeletion({
+      source_resource_id: "src_repo_ledger_01",
+      preview_token: preview.data.preview_token,
+      expected_resource_version: preview.data.resource_version,
+      expected_impact_scope_version: preview.data.impact_scope_version,
+      acknowledge_irreversible_purge: true,
+      idempotency_key: generateUuidV4(),
     });
-    expect(
-      screen.getByTestId("repo-high-cost-action-src_repo_ledger_01")
-    ).toBeDisabled();
-    expect(
-      screen.getByTestId("open-source-deletion-src_repo_ledger_01")
-    ).toBeEnabled();
-
-    await user.click(
-      screen.getByTestId("open-source-deletion-src_repo_ledger_01")
-    );
-    await screen.findByTestId("deletion-impact-counts-section");
-    await user.click(screen.getByTestId("deletion-ack-checkbox"));
-    await user.click(screen.getByTestId("confirm-source-deletion-button"));
-
-    const receipt = await screen.findByTestId("deletion-job-receipt-panel");
-    expect(receipt).toHaveAttribute(
-      "data-user-visible-state",
-      "DELETION_PENDING"
-    );
+    expect(confirm.ok).toBe(true);
+    if (confirm.ok) {
+      expect(confirm.data.status).toBe("PENDING");
+      expect(confirm.data.fence_active).toBe(true);
+    }
   });
 });

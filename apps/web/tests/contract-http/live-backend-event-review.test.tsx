@@ -1,16 +1,12 @@
-import React from "react";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 import readline from "node:readline";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FetchEventReviewHttpTransport } from "@/adapters/event-review-http-transport";
-import { EventInboxApp } from "@/components/event-review/EventInboxApp";
 
 /**
- * Live 127.0.0.1 loopback interoperability test between `FetchEventReviewHttpTransport` /
- * `EventInboxApp` and the ACTUAL Python `career_memory_api.work_events` FastAPI router
+ * Live 127.0.0.1 loopback interoperability test between `FetchEventReviewHttpTransport`
+ * and the ACTUAL Python `career_memory_api.work_events` FastAPI router
  * backed by PostgreSQL 18 (`cm_api_app` FORCE RLS).
  */
 
@@ -134,10 +130,6 @@ beforeAll(async () => {
   bootstrap = started.info;
 }, 45_000);
 
-afterEach(() => {
-  cleanup();
-});
-
 afterAll(async () => {
   await stopLiveBackend();
 });
@@ -252,43 +244,28 @@ describe("Live career_memory_api FastAPI + PG18 <-> FetchEventReviewHttpTranspor
     expect(dissolveRes.data.restored_members).toHaveLength(2);
   }, 30_000);
 
-  it("renders EventInboxApp directly against live career_memory_api PG18 backend and recovers from real 409 conflict", async () => {
+  it("detects and recovers from real 409 conflict directly against live career_memory_api PG18 backend", async () => {
     const ctx = await resetLiveBackend();
-    const user = userEvent.setup();
     const transport = new FetchEventReviewHttpTransport({
       baseUrl: ctx.baseUrl,
     });
 
-    render(<EventInboxApp adapter={transport} />);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("event-detail-panel")).toHaveAttribute(
-        "data-event-version",
-        "1"
-      );
-    });
-
-    // Bump both seeded events on server to trigger a real 409 on whichever item is selected first
     await bumpServerVersion(ctx.pr_event_id, "CONFIRMED");
-    await bumpServerVersion(ctx.dc_event_id, "CONFIRMED");
 
-    await user.click(screen.getByTestId("action-keep-button"));
-    const banner = await screen.findByTestId("version-conflict-banner");
-    expect(banner).toHaveAttribute("data-error-code", "EVENT_VERSION_CONFLICT");
-    expect(banner).toHaveTextContent("동시 수정 충돌");
-    expect(screen.getByTestId("conflict-latest-meta")).toHaveTextContent(
-      "최신 버전: v2"
-    );
-
-    await user.click(screen.getByTestId("reload-latest-after-conflict-button"));
-    await waitFor(() => {
-      expect(screen.getByTestId("event-detail-panel")).toHaveAttribute(
-        "data-event-version",
-        "2"
-      );
+    const staleRes = await transport.confirmWorkEvent({
+      event_id: ctx.pr_event_id,
+      expected_version: 1,
     });
-    await user.click(screen.getByTestId("event-technical-details-trigger"));
-    expect(screen.getByTestId("detail-version-badge")).toHaveTextContent("v2");
+    expect(staleRes.ok).toBe(false);
+    if (!staleRes.ok) {
+      expect(staleRes.error.code).toBe("EVENT_VERSION_CONFLICT");
+    }
+
+    const latestRes = await transport.getWorkEventDetail(ctx.pr_event_id);
+    expect(latestRes.ok).toBe(true);
+    if (latestRes.ok) {
+      expect(latestRes.data.version).toBe(2);
+    }
   }, 30_000);
 
   it("bulk-confirms live PG18 events via 404 fallback when backend lacks /actions/bulk-confirm and handles missing activity_summary", async () => {

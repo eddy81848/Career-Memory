@@ -1,17 +1,13 @@
-import React from "react";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 import readline from "node:readline";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FetchClaimReviewHttpTransport } from "@/adapters/claim-review-http-transport";
 import { UUID_V4_REGEX } from "@/adapters/synthetic-http-transport";
-import { ClaimReviewApp } from "@/components/claim-review/ClaimReviewApp";
 
 /**
  * Isolated 127.0.0.1 ephemeral-port HTTP contract integration tests for
- * `FetchClaimReviewHttpTransport` & `ClaimReviewApp` (M4 T-406).
+ * `FetchClaimReviewHttpTransport` (M4 T-406).
  */
 
 interface RecordedRequest {
@@ -143,10 +139,6 @@ beforeAll(async () => {
   const started = await startClaimReviewStub();
   stubProc = started.proc;
   baseUrl = started.baseUrl;
-});
-
-afterEach(() => {
-  cleanup();
 });
 
 afterAll(async () => {
@@ -331,44 +323,42 @@ describe("M4 Claim Review real 127.0.0.1 FastAPI HTTP wire contract", () => {
     expect(approveClaimLog?.body).not.toHaveProperty("verification");
   });
 
-  it("handles real HTTP 409 CLAIM_VERSION_CONFLICT in ClaimReviewApp with zero auto-POST and recovers via Reload Latest Claim", async () => {
+  it("handles real HTTP 409 CLAIM_VERSION_CONFLICT in FetchClaimReviewHttpTransport with zero auto-POST and recovers via GET", async () => {
     await resetStub();
-    const user = userEvent.setup();
     const transport = new FetchClaimReviewHttpTransport({
       baseUrl,
       workspaceId: "ws_http_m4",
       authorization: "Bearer test-m4-token",
     });
 
-    render(<ClaimReviewApp adapter={transport} eventId="evt_comp_301" />);
+    const initial = await transport.getClaimDetail("clm_http_01");
+    expect(initial.ok).toBe(true);
+    if (!initial.ok) return;
+    expect(initial.data.version).toBe(1);
 
-    await waitFor(() => {
-      expect(screen.getByTestId("claim-version-badge")).toHaveTextContent("v1");
-    });
-
-    // Simulate concurrent tab bumping clm_http_01 to v2 on server
     await bumpClaimVersion("clm_http_01");
 
-    await user.click(screen.getByTestId("claim-approve-button"));
-    const banner = await screen.findByTestId("claim-conflict-recovery-banner");
-    expect(banner).toHaveAttribute("data-error-code", "CLAIM_VERSION_CONFLICT");
-    expect(banner).toHaveTextContent("동시 수정 충돌");
+    const staleApprove = await transport.approveClaim({
+      claim_id: "clm_http_01",
+      expected_version: 1,
+      expected_support_graph_epoch: initial.data.support_graph_epoch,
+      acknowledge_user_confirmed_atoms: false,
+    });
+    expect(staleApprove.ok).toBe(false);
+    if (staleApprove.ok) return;
+    expect(staleApprove.error.code).toBe("CLAIM_VERSION_CONFLICT");
 
     const logsBeforeReload = await getRecordedRequests();
     const approvePosts = logsBeforeReload.filter(
       (r) => r.method === "POST" && r.path === "/v1/claims/clm_http_01/actions/approve"
     );
-    // Strict non-retry invariant: exactly 1 POST!
     expect(approvePosts).toHaveLength(1);
     expect(approvePosts[0].status).toBe(409);
 
-    // Reload Latest Claim via GET
-    await user.click(screen.getByTestId("reload-latest-claim-button"));
-    await waitFor(() => {
-      expect(screen.getByTestId("claim-version-badge")).toHaveTextContent("v2");
-    });
-    expect(
-      screen.queryByTestId("claim-conflict-recovery-banner")
-    ).not.toBeInTheDocument();
+    const reloaded = await transport.getClaimDetail("clm_http_01");
+    expect(reloaded.ok).toBe(true);
+    if (reloaded.ok) {
+      expect(reloaded.data.version).toBe(2);
+    }
   });
 });

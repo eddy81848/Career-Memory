@@ -1,15 +1,22 @@
 import type { AiConnectionStatus, AiProviderId, AiProviderPreset } from "@/domain/ai-connection-models";
 
 /**
- * Career Memory v2 — Unified 5-Step Pipeline Domain & State Types
+ * Career Memory v2.1 — Focused 3-Step Project Pipeline & Global Profile/LLM Settings
  *
- * Security invariants:
- * - Zero raw API keys, OAuth tokens, or Plan C raw source quotes are persisted
- *   in state serialization or Web Storage.
- * - `lockedRepository` on a PipelineProject is write-once immutable.
+ * Architectural separation:
+ * - Global Account/GitHub Auth & BYOK LLM API configuration live in the Profile &
+ *   Settings modal (outside per-project pipelines) so changing LLM models/keys NEVER
+ *   destroys project work.
+ * - Per-project pipeline focuses exclusively on the 3 core creation stages:
+ *   Step 1: 레포지토리 선택 · 분석 (with immutable Repository Lock)
+ *   Step 2: AI 제안 검토 · 수정 · 일괄 컨펌
+ *   Step 3: 최종 결과물 · 문구 편집 · Zero-Quote 내보내기
+ * - Non-destructive step inspection: `viewingStep` can freely inspect any step
+ *   `<= currentStep` without triggering a reset; explicit re-run actions inside
+ *   that step open the destructive confirmation guard.
  */
 
-export type PipelineStepId = 1 | 2 | 3 | 4 | 5;
+export type PipelineStepId = 1 | 2 | 3;
 
 export type PipelineStepStatus =
   | "completed"
@@ -25,6 +32,8 @@ export type AuthStatus =
   | "unauthenticated"
   | "authenticated"
   | "auth_unavailable_503";
+
+export type SettingsTabId = "profile" | "llm";
 
 export interface AuthAccount {
   userId: string;
@@ -76,8 +85,8 @@ export interface RepositoryCandidate {
 }
 
 /**
- * Immutable once locked in Step 3.
- * Never mutated or replaced on the same project — even across rollbacks.
+ * Write-once immutable once locked in Step 1.
+ * Never mutated or replaced on the same project — even after explicit re-run.
  */
 export interface LockedRepository {
   readonly repoId: string;
@@ -206,10 +215,6 @@ export type EvidenceResolutionStatus =
   | "POLICY_BLOCKED"
   | "LIMIT";
 
-/**
- * Plan C Zero-Raw Retention ephemeral view.
- * Held strictly in React memory while the drawer is open and discarded on close.
- */
 export interface EphemeralEvidenceView {
   proposalId: string;
   proposalTitle: string;
@@ -246,8 +251,11 @@ export interface PipelineProject {
   title: string;
   createdAt: string;
   updatedAt: string;
+  /** Actual progressed stage (1..3); restored automatically on Auto-Resume. */
   currentStep: PipelineStepId;
-  highestCompletedStep: 0 | 1 | 2 | 3 | 4 | 5;
+  /** Currently viewed stage in canvas (`<= currentStep`); allows non-destructive inspection. */
+  viewingStep: PipelineStepId;
+  highestCompletedStep: 0 | 1 | 2 | 3;
   lockedRepository: LockedRepository | null;
   analysis: AnalysisRunState;
   proposals: ProposalItem[];
@@ -266,6 +274,8 @@ export interface RollbackRequest {
   affectedSteps: PipelineStepId[];
   willPreserveRepoLock: boolean;
   lockedRepoFullName: string | null;
+  /** When true, confirming rollback immediately starts re-analyzing the locked repo (Step 1). */
+  autoStartReanalysis?: boolean;
 }
 
 export interface WorkspaceBannerNotice {
@@ -301,30 +311,18 @@ export interface StepDefinition {
 export const PIPELINE_STEPS: readonly StepDefinition[] = [
   {
     id: 1,
-    shortTitle: "로그인 · GitHub",
-    title: "계정 로그인 및 GitHub 연동",
-    description: "서비스 계정 인증과 공개 저장소 읽기 권한을 연결합니다.",
+    shortTitle: "레포지토리 분석",
+    title: "GitHub 레포지토리 선택 및 분석",
+    description: "최근 12개월 공개 활동을 분석할 저장소 1개를 선택·고정합니다.",
   },
   {
     id: 2,
-    shortTitle: "LLM API 연동",
-    title: "LLM API 키 및 모델 설정",
-    description: "성과 문장 생성에 사용할 AI 공급자와 API 키를 검증합니다.",
-  },
-  {
-    id: 3,
-    shortTitle: "레포지토리 선택",
-    title: "분석할 GitHub 레포지토리 확정",
-    description: "최근 12개월 공개 활동을 분석할 1개 저장소를 선택·고정합니다.",
-  },
-  {
-    id: 4,
     shortTitle: "AI 제안 검토",
-    title: "AI 제안 항목 수정 및 일괄 컨펌",
+    title: "AI 제안 수정 및 일괄 컨펌",
     description: "원문 근거를 확인하고 개별 수정 또는 다중 선택으로 일괄 확정합니다.",
   },
   {
-    id: 5,
+    id: 3,
     shortTitle: "최종 결과물",
     title: "최종 Career Memory 편집 및 내보내기",
     description: "완성된 경력 서술을 직접 다듬고 이력서·Markdown·JSON으로 활용합니다.",

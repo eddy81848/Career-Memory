@@ -38,7 +38,7 @@ import type {
   ProposalItem,
 } from "../types";
 
-export interface Step5FinalResultProps {
+export interface Step3FinalResultProps {
   project: PipelineProject;
   busy: boolean;
   onEditProposal: (proposalId: string, nextText: string) => void;
@@ -54,7 +54,7 @@ export interface Step5FinalResultProps {
   onCreateNewProject: () => void;
 }
 
-export function Step5FinalResult({
+export function Step3FinalResult({
   project,
   busy,
   onEditProposal,
@@ -63,7 +63,7 @@ export function Step5FinalResult({
   onExportFile,
   onOpenProjectHub,
   onCreateNewProject,
-}: Step5FinalResultProps) {
+}: Step3FinalResultProps) {
   const [editingHeader, setEditingHeader] = useState(false);
   const [headlineDraft, setHeadlineDraft] = useState(project.finalHeadline);
   const [summaryDraft, setSummaryDraft] = useState(project.finalSummary);
@@ -100,7 +100,7 @@ export function Step5FinalResult({
     try {
       await navigator.clipboard.writeText(textToCopy);
     } catch {
-      // Fallback for non-secure test contexts
+      // Fallback in non-secure test contexts
     }
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1800);
@@ -125,10 +125,10 @@ export function Step5FinalResult({
   };
 
   return (
-    <section className="cm-step-canvas" data-testid="step-5-final-result">
+    <section className="cm-step-canvas" data-testid="step-3-final-result">
       <div className="cm-step-header">
         <div>
-          <p className="cm-eyebrow">STEP 5 OF 5 · FINAL CAREER MEMORY</p>
+          <p className="cm-eyebrow">STEP 3 OF 3 · FINAL CAREER MEMORY</p>
           <h1 className="cm-step-title">최종 결과물 확인 · 문구 편집 및 내보내기</h1>
           <p className="cm-step-desc">
             확정된 성과 문장을 이력서·포트폴리오 형식으로 미리 보고 문구를
@@ -161,7 +161,9 @@ export function Step5FinalResult({
             type="button"
             variant="primary"
             size="sm"
-            disabled={busy || exportingFormat !== null || confirmedProposals.length === 0}
+            disabled={
+              busy || exportingFormat !== null || confirmedProposals.length === 0
+            }
             onClick={() => handleDownloadExport("MARKDOWN")}
             data-testid="final-export-md-btn"
           >
@@ -172,7 +174,9 @@ export function Step5FinalResult({
             type="button"
             variant="outline"
             size="sm"
-            disabled={busy || exportingFormat !== null || confirmedProposals.length === 0}
+            disabled={
+              busy || exportingFormat !== null || confirmedProposals.length === 0
+            }
             onClick={() => handleDownloadExport("JSON")}
             data-testid="final-export-json-btn"
           >
@@ -182,7 +186,7 @@ export function Step5FinalResult({
         </div>
       </div>
 
-      {/* Zero-Quote Policy Bar (N-08) */}
+      {/* Zero-Quote Policy Bar */}
       <div className="cm-policy-strip">
         <div className="cm-policy-strip__left">
           <ShieldCheck className="ui-icon-sm cm-text-success" aria-hidden="true" />
@@ -206,7 +210,7 @@ export function Step5FinalResult({
         </label>
       </div>
 
-      {/* Format Switcher Tabs + Read.cv-Inspired Document Canvas */}
+      {/* Format Switcher Tabs */}
       <Tabs
         value={project.finalFormat}
         onValueChange={(v) =>
@@ -228,7 +232,6 @@ export function Step5FinalResult({
           </TabsTrigger>
         </TabsList>
 
-        {/* Resume Bullet Format */}
         <TabsContent value="resume">
           <div className="cm-doc-sheet" data-testid="final-resume-canvas">
             <div className="cm-doc-sheet__header">
@@ -347,10 +350,19 @@ export function Step5FinalResult({
                           rows={3}
                           value={itemTextDraft}
                           onChange={(e) => setItemTextDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                              e.preventDefault();
+                              saveItemEdit(item.id);
+                            } else if (e.key === "Escape") {
+                              setEditingItemId(null);
+                            }
+                          }}
                           aria-label="최종 성과 문장 직접 수정"
                           data-testid={`final-item-textarea-${item.id}`}
                         />
                         <div className="cm-inline-editor__actions">
+                          <span className="cm-kbd-hint">⌘/Ctrl+Enter 저장 · Esc 취소</span>
                           <Button
                             type="button"
                             variant="outline"
@@ -431,7 +443,6 @@ export function Step5FinalResult({
           </div>
         </TabsContent>
 
-        {/* Portfolio Card View */}
         <TabsContent value="portfolio">
           <div className="cm-portfolio-grid" data-testid="final-portfolio-canvas">
             {confirmedProposals.map((item) => (
@@ -481,7 +492,6 @@ export function Step5FinalResult({
           </div>
         </TabsContent>
 
-        {/* Markdown Preview */}
         <TabsContent value="markdown">
           <Card>
             <CardContent>
@@ -499,7 +509,6 @@ export function Step5FinalResult({
           </Card>
         </TabsContent>
 
-        {/* JSON Preview */}
         <TabsContent value="json">
           <Card>
             <CardContent>
@@ -515,7 +524,6 @@ export function Step5FinalResult({
         </TabsContent>
       </Tabs>
 
-      {/* Export Receipts Audit Log */}
       {project.exportReceipts.length > 0 ? (
         <Card data-testid="export-receipts-card">
           <CardContent>
@@ -544,7 +552,6 @@ export function Step5FinalResult({
         </Card>
       ) : null}
 
-      {/* Footer Project Management Navigation */}
       <div className="cm-final-footer">
         <Button
           type="button"

@@ -5,7 +5,9 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
+  CheckCheck,
   CheckCircle2,
+  Eye,
   EyeOff,
   FileSearch,
   GitCommit,
@@ -24,19 +26,22 @@ import { Badge, Button, Card, CardContent } from "@/components/ui";
 import { hasUnsupportedAtoms } from "../engine";
 import type {
   AnalysisRunState,
+  PipelineStepId,
   ProposalItem,
   ProposalVerificationLevel,
 } from "../types";
 
-export interface Step4ProposalReviewProps {
+export interface Step2ProposalReviewProps {
   proposals: ProposalItem[];
   selectedProposalIds: string[];
+  currentStep: PipelineStepId;
   analysis: AnalysisRunState;
   busy: boolean;
   onToggleSelect: (proposalId: string) => void;
   onSelectAll: (proposalIds: string[]) => void;
   onClearSelection: () => void;
   onConfirmProposal: (proposalId: string) => void;
+  onConfirmAllVerified: () => void;
   onBulkConfirm: () => void;
   onExcludeProposal: (proposalId: string) => void;
   onBulkExclude: () => void;
@@ -45,7 +50,9 @@ export interface Step4ProposalReviewProps {
   onUndoProposalEdit: (proposalId: string) => void;
   onRegenerateProposal: (proposalId: string) => void;
   onOpenEvidence: (proposal: ProposalItem) => void;
-  onAdvanceToStep5: () => void;
+  onAdvanceToFinal: () => void;
+  onRequestRerunFromStep2: () => void;
+  onReturnToCurrentStep: () => void;
 }
 
 type ReviewFilter = "all" | "pending" | "confirmed" | "excluded";
@@ -54,21 +61,23 @@ const VERIFICATION_META: Record<
   ProposalVerificationLevel,
   { label: string; tone: "success" | "info" | "warning" | "danger" }
 > = {
-  SOURCE_VERIFIED: { label: "원문 검증됨 (SOURCE_VERIFIED)", tone: "success" },
-  USER_CONFIRMED: { label: "사용자 확인됨 (USER_CONFIRMED)", tone: "info" },
-  MIXED: { label: "부분 검증 · 수정됨 (MIXED)", tone: "warning" },
-  UNVERIFIED: { label: "근거 확인 필요 (UNVERIFIED)", tone: "danger" },
+  SOURCE_VERIFIED: { label: "원문 검증됨", tone: "success" },
+  USER_CONFIRMED: { label: "사용자 확인됨", tone: "info" },
+  MIXED: { label: "수정 · 부분 검증", tone: "warning" },
+  UNVERIFIED: { label: "근거 확인 필요", tone: "danger" },
 };
 
-export function Step4ProposalReview({
+export function Step2ProposalReview({
   proposals,
   selectedProposalIds,
+  currentStep,
   analysis,
   busy,
   onToggleSelect,
   onSelectAll,
   onClearSelection,
   onConfirmProposal,
+  onConfirmAllVerified,
   onBulkConfirm,
   onExcludeProposal,
   onBulkExclude,
@@ -77,17 +86,30 @@ export function Step4ProposalReview({
   onUndoProposalEdit,
   onRegenerateProposal,
   onOpenEvidence,
-  onAdvanceToStep5,
-}: Step4ProposalReviewProps) {
+  onAdvanceToFinal,
+  onRequestRerunFromStep2,
+  onReturnToCurrentStep,
+}: Step2ProposalReviewProps) {
   const [filter, setFilter] = useState<ReviewFilter>("all");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
+
+  const isInspectingCompleted = currentStep > 2;
 
   const counts = useMemo(() => {
     const pending = proposals.filter((p) => p.status === "pending").length;
     const confirmed = proposals.filter((p) => p.status === "confirmed").length;
     const excluded = proposals.filter((p) => p.status === "excluded").length;
-    return { all: proposals.length, pending, confirmed, excluded };
+    const quickConfirmable = proposals.filter(
+      (p) => p.status === "pending" && !hasUnsupportedAtoms(p)
+    ).length;
+    return {
+      all: proposals.length,
+      pending,
+      confirmed,
+      excluded,
+      quickConfirmable,
+    };
   }, [proposals]);
 
   const visibleProposals = useMemo(() => {
@@ -114,9 +136,8 @@ export function Step4ProposalReview({
 
   const unsupportedSelectedCount = useMemo(
     () =>
-      proposals.filter(
-        (p) => selectedSet.has(p.id) && hasUnsupportedAtoms(p)
-      ).length,
+      proposals.filter((p) => selectedSet.has(p.id) && hasUnsupportedAtoms(p))
+        .length,
     [proposals, selectedSet]
   );
 
@@ -135,28 +156,70 @@ export function Step4ProposalReview({
   return (
     <section
       className="cm-step-canvas cm-step-canvas--with-bar"
-      data-testid="step-4-proposal-review"
+      data-testid="step-2-proposal-review"
     >
+      {/* Non-destructive Inspection Banner when already finalized on Step 3 */}
+      {isInspectingCompleted ? (
+        <div
+          className="cm-inspect-banner"
+          role="status"
+          data-testid="step-2-inspect-banner"
+        >
+          <div className="cm-inspect-banner__left">
+            <Eye className="ui-icon-sm" aria-hidden="true" />
+            <span>
+              <strong>이전 단계 결과 보기 (Step 2 완료):</strong> 기존 검토
+              결과와 원문 근거를 자유롭게 확인할 수 있습니다. 검토 상태를 초기화하고
+              다시 확정하려면 우측 &apos;이 단계부터 다시 검토&apos;를 클릭하세요.
+            </span>
+          </div>
+          <div className="cm-inline-actions">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onRequestRerunFromStep2}
+              data-testid="step-2-rerun-trigger-btn"
+            >
+              <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+              이 단계부터 다시 검토...
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              onClick={onReturnToCurrentStep}
+              data-testid="inspect-return-final-btn"
+            >
+              Step 3 · 최종 결과물로 돌아가기
+              <ArrowRight className="ui-icon-xs" aria-hidden="true" />
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       <div className="cm-step-header">
         <div>
-          <p className="cm-eyebrow">STEP 4 OF 5 · REVIEW &amp; BULK CONFIRM</p>
+          <p className="cm-eyebrow">STEP 2 OF 3 · REVIEW &amp; BULK CONFIRM</p>
           <h1 className="cm-step-title">AI 제안 검토 · 수정 및 일괄 컨펌</h1>
           <p className="cm-step-desc">
-            각 제안의 원문 근거와 검증 등급을 확인한 뒤 개별 수정하거나,
-            체크박스로 여러 항목을 한 번에 선택해 일괄 컨펌하세요.
+            각 제안의 원문 근거를 확인하고 개별 수정하거나, 체크박스로 여러 항목을
+            선택해 한 번에 일괄 컨펌하세요.
           </p>
         </div>
 
-        <Button
-          type="button"
-          variant="primary"
-          disabled={counts.confirmed === 0 || busy}
-          onClick={onAdvanceToStep5}
-          data-testid="step-4-advance-btn"
-        >
-          확정된 {counts.confirmed}건으로 최종 결과물 보기
-          <ArrowRight className="ui-icon-xs" aria-hidden="true" />
-        </Button>
+        {!isInspectingCompleted ? (
+          <Button
+            type="button"
+            variant="primary"
+            disabled={counts.confirmed === 0 || busy}
+            onClick={onAdvanceToFinal}
+            data-testid="step-2-advance-btn"
+          >
+            확정된 {counts.confirmed}건으로 최종 결과물 보기
+            <ArrowRight className="ui-icon-xs" aria-hidden="true" />
+          </Button>
+        ) : null}
       </div>
 
       {/* Partial Failure / Limit Transparency Notice (N-07) */}
@@ -173,27 +236,27 @@ export function Step4ProposalReview({
         </div>
       ) : null}
 
-      {/* Filter Pills + Select All Bar */}
+      {/* Filter Pills + Select All + 1-Click Verified Bulk Action */}
       <div className="cm-review-toolbar">
         <div className="cm-review-toolbar__left">
-          <label className="cm-select-all-label">
-            <input
-              type="checkbox"
-              checked={allVisibleSelected}
-              disabled={selectableIds.length === 0}
-              onChange={(e) => {
-                if (e.target.checked) {
-                  onSelectAll(selectableIds);
-                } else {
-                  onClearSelection();
-                }
-              }}
-              data-testid="select-all-proposals-checkbox"
-            />
-            <span>
-              전체 선택 ({selectableIds.length}건)
-            </span>
-          </label>
+          {!isInspectingCompleted ? (
+            <label className="cm-select-all-label">
+              <input
+                type="checkbox"
+                checked={allVisibleSelected}
+                disabled={selectableIds.length === 0}
+                onChange={(e) => {
+                  if (e.target.checked) {
+                    onSelectAll(selectableIds);
+                  } else {
+                    onClearSelection();
+                  }
+                }}
+                data-testid="select-all-proposals-checkbox"
+              />
+              <span>전체 선택 ({selectableIds.length})</span>
+            </label>
+          ) : null}
 
           <div className="cm-chip-row" role="tablist" aria-label="제안 상태 필터">
             {(
@@ -219,15 +282,28 @@ export function Step4ProposalReview({
           </div>
         </div>
 
-        <div className="cm-review-toolbar__summary">
-          <span className="mono">
-            컨펌 진행률: <strong>{counts.confirmed}</strong> /{" "}
+        <div className="cm-review-toolbar__right">
+          {!isInspectingCompleted && counts.quickConfirmable > 0 ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={busy}
+              onClick={onConfirmAllVerified}
+              data-testid="quick-confirm-all-verified-btn"
+            >
+              <CheckCheck className="ui-icon-xs" aria-hidden="true" />
+              검증된 {counts.quickConfirmable}건 모두 컨펌
+            </Button>
+          ) : null}
+          <span className="cm-review-toolbar__summary mono">
+            컨펌 <strong>{counts.confirmed}</strong> /{" "}
             {counts.all - counts.excluded}건
           </span>
         </div>
       </div>
 
-      {/* Proposal Cards List */}
+      {/* Proposal Cards */}
       {visibleProposals.length === 0 ? (
         <Card>
           <CardContent>
@@ -272,19 +348,20 @@ export function Step4ProposalReview({
                 data-testid={`proposal-card-${item.id}`}
                 data-proposal-status={item.status}
               >
-                <div className="cm-proposal-card__gutter">
-                  <input
-                    type="checkbox"
-                    checked={isSelected}
-                    disabled={item.status === "excluded"}
-                    aria-label={`${item.title} 선택`}
-                    onChange={() => onToggleSelect(item.id)}
-                    data-testid={`proposal-checkbox-${item.id}`}
-                  />
-                </div>
+                {!isInspectingCompleted ? (
+                  <div className="cm-proposal-card__gutter">
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      disabled={item.status === "excluded"}
+                      aria-label={`${item.title} 선택`}
+                      onChange={() => onToggleSelect(item.id)}
+                      data-testid={`proposal-checkbox-${item.id}`}
+                    />
+                  </div>
+                ) : null}
 
                 <div className="cm-proposal-card__main">
-                  {/* Top Badges Row */}
                   <div className="cm-proposal-card__top">
                     <div className="cm-proposal-card__badges">
                       <Badge tone="neutral" className="mono">
@@ -301,7 +378,10 @@ export function Step4ProposalReview({
                       <Badge tone={verifMeta.tone}>{verifMeta.label}</Badge>
 
                       {item.status === "confirmed" ? (
-                        <Badge tone="success" data-testid={`proposal-confirmed-badge-${item.id}`}>
+                        <Badge
+                          tone="success"
+                          data-testid={`proposal-confirmed-badge-${item.id}`}
+                        >
                           <CheckCircle2 className="ui-icon-xs" aria-hidden="true" />
                           컨펌됨
                         </Badge>
@@ -321,24 +401,35 @@ export function Step4ProposalReview({
                     </span>
                   </div>
 
-                  {/* Event Title & Metadata Summary */}
                   <h2 className="cm-proposal-card__title">{item.title}</h2>
                   <p className="cm-proposal-card__meta-line mono">
                     {item.summaryLine}
                   </p>
 
-                  {/* Claim Statement OR Inline Editor */}
                   {isEditing ? (
-                    <div className="cm-inline-editor" data-testid={`proposal-editor-${item.id}`}>
+                    <div
+                      className="cm-inline-editor"
+                      data-testid={`proposal-editor-${item.id}`}
+                    >
                       <textarea
                         className="cm-textarea"
                         rows={3}
                         value={draftText}
                         onChange={(e) => setDraftText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                            e.preventDefault();
+                            commitEdit(item.id);
+                          } else if (e.key === "Escape") {
+                            setEditingId(null);
+                            setDraftText("");
+                          }
+                        }}
                         aria-label="AI 제안 성과 문장 편집"
                         data-testid={`proposal-textarea-${item.id}`}
                       />
                       <div className="cm-inline-editor__actions">
+                        <span className="cm-kbd-hint">⌘/Ctrl+Enter 저장 · Esc 취소</span>
                         <Button
                           type="button"
                           variant="outline"
@@ -359,7 +450,7 @@ export function Step4ProposalReview({
                           data-testid={`proposal-save-edit-${item.id}`}
                         >
                           <Check className="ui-icon-xs" aria-hidden="true" />
-                          수정 내용 저장
+                          저장
                         </Button>
                       </div>
                     </div>
@@ -372,7 +463,6 @@ export function Step4ProposalReview({
                     </p>
                   )}
 
-                  {/* Context Refs + Atom Support Coverage (N-05 / N-06) */}
                   {item.atoms.length > 0 ? (
                     <div className="cm-atom-strip">
                       {item.atoms.map((atom) => (
@@ -388,7 +478,6 @@ export function Step4ProposalReview({
                     </div>
                   ) : null}
 
-                  {/* Exaggeration / Unsupported Atom Block Callout (N-05) */}
                   {unsupported ? (
                     <div
                       className="cm-unsupported-callout"
@@ -399,12 +488,11 @@ export function Step4ProposalReview({
                       <div>
                         <strong>과장 방지 차단 (근거 미확인 항목 포함):</strong>{" "}
                         {unsupportedAtoms[0]?.blockReason ??
-                          "원문 근거와 일치하지 않는 표현이 포함되어 있습니다. 문구를 직접 수정하거나 AI 재생성으로 근거에 맞게 다듬어 주세요."}
+                          "원문 근거와 일치하지 않는 표현이 포함되어 있습니다. 문구를 직접 수정하거나 AI 재생성으로 다듬어 주세요."}
                       </div>
                     </div>
                   ) : null}
 
-                  {/* Action Row */}
                   <div className="cm-proposal-card__actions">
                     <div className="cm-proposal-card__actions-left">
                       <Button
@@ -418,91 +506,102 @@ export function Step4ProposalReview({
                         원문 근거 보기
                       </Button>
 
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        disabled={isEditing || item.status === "excluded"}
-                        onClick={() => startEditing(item)}
-                        data-testid={`proposal-edit-btn-${item.id}`}
-                      >
-                        <Pencil className="ui-icon-xs" aria-hidden="true" />
-                        수정
-                      </Button>
-
-                      {item.editHistory.length > 0 ? (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => onUndoProposalEdit(item.id)}
-                          data-testid={`proposal-undo-btn-${item.id}`}
-                        >
-                          <Undo2 className="ui-icon-xs" aria-hidden="true" />
-                          되돌리기
-                        </Button>
-                      ) : null}
-
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        disabled={item.regenerating || item.status === "excluded"}
-                        onClick={() => onRegenerateProposal(item.id)}
-                        data-testid={`proposal-regen-btn-${item.id}`}
-                      >
-                        {item.regenerating ? (
-                          <Loader2
-                            className="ui-icon-xs ui-spin"
-                            aria-hidden="true"
-                          />
-                        ) : (
-                          <RefreshCw className="ui-icon-xs" aria-hidden="true" />
-                        )}
-                        AI 재생성
-                      </Button>
-                    </div>
-
-                    <div className="cm-proposal-card__actions-right">
-                      {item.status === "excluded" ? (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => onRestoreProposal(item.id)}
-                          data-testid={`proposal-restore-btn-${item.id}`}
-                        >
-                          <RotateCcw className="ui-icon-xs" aria-hidden="true" />
-                          제외 복원
-                        </Button>
-                      ) : (
+                      {!isInspectingCompleted ? (
                         <>
                           <Button
                             type="button"
                             variant="ghost"
                             size="sm"
-                            onClick={() => onExcludeProposal(item.id)}
-                            data-testid={`proposal-exclude-btn-${item.id}`}
+                            disabled={isEditing || item.status === "excluded"}
+                            onClick={() => startEditing(item)}
+                            data-testid={`proposal-edit-btn-${item.id}`}
                           >
-                            <EyeOff className="ui-icon-xs" aria-hidden="true" />
-                            제외
+                            <Pencil className="ui-icon-xs" aria-hidden="true" />
+                            수정
                           </Button>
-                          {item.status !== "confirmed" ? (
+
+                          {item.editHistory.length > 0 ? (
                             <Button
                               type="button"
-                              variant="primary"
+                              variant="ghost"
                               size="sm"
-                              disabled={unsupported || busy}
-                              onClick={() => onConfirmProposal(item.id)}
-                              data-testid={`proposal-confirm-btn-${item.id}`}
+                              onClick={() => onUndoProposalEdit(item.id)}
+                              data-testid={`proposal-undo-btn-${item.id}`}
                             >
-                              <Check className="ui-icon-xs" aria-hidden="true" />
-                              컨펌
+                              <Undo2 className="ui-icon-xs" aria-hidden="true" />
+                              되돌리기
                             </Button>
                           ) : null}
+
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={
+                              item.regenerating || item.status === "excluded"
+                            }
+                            onClick={() => onRegenerateProposal(item.id)}
+                            data-testid={`proposal-regen-btn-${item.id}`}
+                          >
+                            {item.regenerating ? (
+                              <Loader2
+                                className="ui-icon-xs ui-spin"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <RefreshCw
+                                className="ui-icon-xs"
+                                aria-hidden="true"
+                              />
+                            )}
+                            AI 재생성
+                          </Button>
                         </>
-                      )}
+                      ) : null}
                     </div>
+
+                    {!isInspectingCompleted ? (
+                      <div className="cm-proposal-card__actions-right">
+                        {item.status === "excluded" ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => onRestoreProposal(item.id)}
+                            data-testid={`proposal-restore-btn-${item.id}`}
+                          >
+                            <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+                            제외 복원
+                          </Button>
+                        ) : (
+                          <>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => onExcludeProposal(item.id)}
+                              data-testid={`proposal-exclude-btn-${item.id}`}
+                            >
+                              <EyeOff className="ui-icon-xs" aria-hidden="true" />
+                              제외
+                            </Button>
+                            {item.status !== "confirmed" ? (
+                              <Button
+                                type="button"
+                                variant="primary"
+                                size="sm"
+                                disabled={unsupported || busy}
+                                onClick={() => onConfirmProposal(item.id)}
+                                data-testid={`proposal-confirm-btn-${item.id}`}
+                              >
+                                <Check className="ui-icon-xs" aria-hidden="true" />
+                                컨펌
+                              </Button>
+                            ) : null}
+                          </>
+                        )}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
               </article>
@@ -511,18 +610,19 @@ export function Step4ProposalReview({
         </div>
       )}
 
-      {/* Bottom Sticky CTA Strip when no multi-select active */}
-      {selectedProposalIds.length === 0 && counts.confirmed > 0 ? (
+      {!isInspectingCompleted &&
+      selectedProposalIds.length === 0 &&
+      counts.confirmed > 0 ? (
         <div className="cm-step-bottom-cta">
           <span>
             <strong>{counts.confirmed}건</strong>의 성과 문장이 컨펌되었습니다.
-            최종 결과물 화면에서 문서 형태로 다듬고 바로 내보낼 수 있습니다.
+            최종 결과물 화면에서 문서 형태로 다듬고 바로 내보내세요.
           </span>
           <Button
             type="button"
             variant="primary"
-            onClick={onAdvanceToStep5}
-            data-testid="step-4-bottom-advance-btn"
+            onClick={onAdvanceToFinal}
+            data-testid="step-2-bottom-advance-btn"
           >
             최종 결과물 확인 및 편집으로 이동
             <ArrowRight className="ui-icon-xs" aria-hidden="true" />
@@ -530,15 +630,16 @@ export function Step4ProposalReview({
         </div>
       ) : null}
 
-      {/* Linear-style Floating Bulk Action Bar */}
-      <FloatingBulkActionBar
-        selectedCount={selectedProposalIds.length}
-        unsupportedSelectedCount={unsupportedSelectedCount}
-        onBulkConfirm={onBulkConfirm}
-        onBulkExclude={onBulkExclude}
-        onClearSelection={onClearSelection}
-        busy={busy}
-      />
+      {!isInspectingCompleted ? (
+        <FloatingBulkActionBar
+          selectedCount={selectedProposalIds.length}
+          unsupportedSelectedCount={unsupportedSelectedCount}
+          onBulkConfirm={onBulkConfirm}
+          onBulkExclude={onBulkExclude}
+          onClearSelection={onClearSelection}
+          busy={busy}
+        />
+      ) : null}
     </section>
   );
 }

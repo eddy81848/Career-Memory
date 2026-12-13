@@ -94,7 +94,7 @@ export function ProjectHubView({
                   <div className="cm-hub-card__top">
                     <div className="cm-hub-card__badges">
                       <Badge
-                        tone={project.currentStep === 5 ? "success" : "info"}
+                        tone={project.currentStep === 3 ? "success" : "info"}
                       >
                         Step {project.currentStep} · {stepMeta?.shortTitle}
                       </Badge>
@@ -132,7 +132,7 @@ export function ProjectHubView({
                     <Progress
                       value={pct}
                       size="sm"
-                      tone={project.currentStep === 5 ? "success" : "default"}
+                      tone={project.currentStep === 3 ? "success" : "default"}
                       aria-label={`${project.title} 진행률`}
                     />
                   </div>

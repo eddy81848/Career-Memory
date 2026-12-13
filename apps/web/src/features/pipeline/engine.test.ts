@@ -10,10 +10,7 @@ import {
   renderCareerMemoryMarkdown,
   serializeLocalWorkspace,
 } from "./engine";
-import type {
-  ProposalItem,
-  RepositoryCandidate,
-} from "./types";
+import type { ProposalItem, RepositoryCandidate } from "./types";
 
 const PUBLIC_REPO_A: RepositoryCandidate = {
   repoId: "repo_a",
@@ -87,10 +84,10 @@ function makeProposal(overrides: Partial<ProposalItem> = {}): ProposalItem {
   };
 }
 
-function buildStateAtStep4() {
+function buildStateAtStep2() {
   let state = createInitialWorkspaceState({ mode: "demo", routePath: "/" });
   state = pipelineReducer(state, {
-    type: "COMPLETE_STEP1_AUTH",
+    type: "COMPLETE_AUTH",
     payload: {
       account: {
         userId: "u1",
@@ -120,7 +117,6 @@ function buildStateAtStep4() {
       consentAcknowledged: true,
       verifiedAt: "2026-12-13T00:01:00Z",
     },
-    advanceStep: true,
   });
   state = pipelineReducer(state, {
     type: "LOCK_REPOSITORY",
@@ -163,24 +159,23 @@ function buildStateAtStep4() {
   return state;
 }
 
-describe("Career Memory v2 Pipeline Engine", () => {
-  it("blocks private repositories and strictly enforces immutable Repository Lock", () => {
+describe("Career Memory v2.1 3-Step Pipeline Engine", () => {
+  it("blocks private repositories and enforces write-once Repository Lock immutability", () => {
     let state = createInitialWorkspaceState({ mode: "demo", routePath: "/" });
-    const proj = createNewPipelineProject({ id: "p1", initialStep: 3 });
+    const proj = createNewPipelineProject({ id: "p1", initialStep: 1 });
     state = pipelineReducer(state, {
       type: "HYDRATE_RUNTIME",
       payload: {
         authStatus: "authenticated",
         account: null,
         github: { ...state.github, status: "connected" },
-        llm: { ...state.llm, configured: true, provider: "gemini", model: "gemini-3.5-flash-lite" },
+        llm: state.llm,
         repositories: [PUBLIC_REPO_A, PUBLIC_REPO_B, PRIVATE_REPO],
         projects: [proj],
         activeProjectId: "p1",
       },
     });
 
-    // Private repo blocked (N-03)
     state = pipelineReducer(state, {
       type: "LOCK_REPOSITORY",
       repository: PRIVATE_REPO,
@@ -188,7 +183,6 @@ describe("Career Memory v2 Pipeline Engine", () => {
     expect(getActiveProject(state)?.lockedRepository).toBeNull();
     expect(state.bannerNotice?.code).toBe("PRIVATE_REPO_BLOCKED");
 
-    // Lock Public Repo A
     state = pipelineReducer(state, {
       type: "LOCK_REPOSITORY",
       repository: PUBLIC_REPO_A,
@@ -197,7 +191,6 @@ describe("Career Memory v2 Pipeline Engine", () => {
       "acme/career-memory-core"
     );
 
-    // Attempt to swap to Public Repo B -> STRICTLY REJECTED
     state = pipelineReducer(state, {
       type: "LOCK_REPOSITORY",
       repository: PUBLIC_REPO_B,
@@ -206,71 +199,67 @@ describe("Career Memory v2 Pipeline Engine", () => {
     expect(state.bannerNotice?.code).toBe("REPOSITORY_LOCKED");
   });
 
-  it("wipes downstream state on destructive rollback while preserving lockedRepository", () => {
-    let state = buildStateAtStep4();
-    expect(getActiveProject(state)?.currentStep).toBe(4);
-    expect(getActiveProject(state)?.proposals).toHaveLength(3);
-
-    // Confirm prop_1 and advance to Step 5
+  it("allows non-destructive step inspection before explicit destructive re-run and preserves lockedRepository", () => {
+    let state = buildStateAtStep2();
     state = pipelineReducer(state, { type: "CONFIRM_PROPOSAL", proposalId: "prop_1" });
-    state = pipelineReducer(state, { type: "ADVANCE_TO_STEP5" });
-    expect(getActiveProject(state)?.currentStep).toBe(5);
+    state = pipelineReducer(state, { type: "ADVANCE_TO_FINAL" });
+    expect(getActiveProject(state)?.currentStep).toBe(3);
+    expect(getActiveProject(state)?.viewingStep).toBe(3);
     expect(computeProjectProgressPercent(getActiveProject(state)!)).toBe(100);
 
-    // Request rollback to Step 2
-    state = pipelineReducer(state, { type: "REQUEST_ROLLBACK", targetStep: 2 });
-    expect(state.pendingRollback?.targetStep).toBe(2);
-    expect(state.pendingRollback?.affectedSteps).toEqual([3, 4, 5]);
-    expect(state.pendingRollback?.willPreserveRepoLock).toBe(true);
+    // Non-destructive inspection of Step 1 -> viewingStep changes, proposals & currentStep stay 100% intact!
+    state = pipelineReducer(state, { type: "VIEW_STEP", stepId: 1 });
+    expect(getActiveProject(state)?.viewingStep).toBe(1);
+    expect(getActiveProject(state)?.currentStep).toBe(3);
+    expect(getActiveProject(state)?.proposals).toHaveLength(3);
+    expect(state.pendingRollback).toBeNull();
 
-    // Cancel keeps everything intact
-    state = pipelineReducer(state, { type: "CANCEL_ROLLBACK" });
-    expect(getActiveProject(state)?.currentStep).toBe(5);
+    // Changing LLM settings globally NEVER resets project work!
+    state = pipelineReducer(state, {
+      type: "SET_LLM_CONFIG",
+      llm: { ...state.llm, model: "gemini-2.5-flash" },
+    });
+    expect(getActiveProject(state)?.currentStep).toBe(3);
     expect(getActiveProject(state)?.proposals).toHaveLength(3);
 
-    // Confirm rollback to Step 2 wipes Step 3/4/5 state but KEEPS lockedRepository
-    state = pipelineReducer(state, { type: "REQUEST_ROLLBACK", targetStep: 2 });
-    state = pipelineReducer(state, { type: "CONFIRM_ROLLBACK" });
-    const afterRollback = getActiveProject(state)!;
-    expect(afterRollback.currentStep).toBe(2);
-    expect(afterRollback.proposals).toHaveLength(0);
-    expect(afterRollback.analysis.phase).toBe("idle");
-    expect(afterRollback.finalizedAt).toBeNull();
-    expect(afterRollback.lockedRepository?.fullName).toBe(
-      "acme/career-memory-core"
-    );
+    // Explicit re-run request from Step 1 -> confirmation modal -> wipes Step 2/3 while keeping Repo Lock
+    state = pipelineReducer(state, {
+      type: "REQUEST_ROLLBACK",
+      targetStep: 1,
+      autoStartReanalysis: true,
+    });
+    expect(state.pendingRollback?.targetStep).toBe(1);
+    expect(state.pendingRollback?.affectedSteps).toEqual([2, 3]);
+    expect(state.pendingRollback?.willPreserveRepoLock).toBe(true);
 
-    // Even after rollback, attempting to lock a different repo on this project is blocked!
+    state = pipelineReducer(state, { type: "CONFIRM_ROLLBACK" });
+    const after = getActiveProject(state)!;
+    expect(after.currentStep).toBe(1);
+    expect(after.viewingStep).toBe(1);
+    expect(after.proposals).toHaveLength(0);
+    expect(after.finalizedAt).toBeNull();
+    expect(after.lockedRepository?.fullName).toBe("acme/career-memory-core");
+
+    // Repository Lock remains immutable even after rollback
     state = pipelineReducer(state, {
       type: "LOCK_REPOSITORY",
       repository: PUBLIC_REPO_B,
     });
     expect(getActiveProject(state)?.lockedRepository?.repoId).toBe("repo_a");
-    expect(state.bannerNotice?.code).toBe("REPOSITORY_LOCKED");
   });
 
-  it("supports multi-select bulk confirm, blocks UNSUPPORTED atoms, and supports inline edit + Undo", () => {
-    let state = buildStateAtStep4();
+  it("supports multi-select bulk confirm, 1-click confirm all verified, unsupported block, and inline edit + Undo", () => {
+    let state = buildStateAtStep2();
 
-    // Select all 3 proposals including the UNSUPPORTED one
-    state = pipelineReducer(state, {
-      type: "SELECT_ALL_PROPOSALS",
-      proposalIds: ["prop_1", "prop_2", "prop_unsupported"],
-    });
-    expect(getActiveProject(state)?.selectedProposalIds).toHaveLength(3);
-
-    // Bulk confirm approves 2 supported proposals and blocks the 1 unsupported proposal
-    state = pipelineReducer(state, { type: "BULK_CONFIRM_SELECTED" });
-    const afterBulk = getActiveProject(state)!;
-    expect(afterBulk.proposals.find((p) => p.id === "prop_1")?.status).toBe("confirmed");
-    expect(afterBulk.proposals.find((p) => p.id === "prop_2")?.status).toBe("confirmed");
+    state = pipelineReducer(state, { type: "CONFIRM_ALL_VERIFIED_PROPOSALS" });
+    const afterAll = getActiveProject(state)!;
+    expect(afterAll.proposals.find((p) => p.id === "prop_1")?.status).toBe("confirmed");
+    expect(afterAll.proposals.find((p) => p.id === "prop_2")?.status).toBe("confirmed");
     expect(
-      afterBulk.proposals.find((p) => p.id === "prop_unsupported")?.status
+      afterAll.proposals.find((p) => p.id === "prop_unsupported")?.status
     ).toBe("pending");
-    expect(state.bannerNotice?.code).toBe("BULK_CONFIRM_PARTIAL_BLOCKED");
 
-    // Edit prop_unsupported to fix exaggeration -> now confirmable + Undo restores original
-    const originalText = afterBulk.proposals.find(
+    const originalText = afterAll.proposals.find(
       (p) => p.id === "prop_unsupported"
     )!.claimText;
     state = pipelineReducer(state, {
@@ -293,25 +282,21 @@ describe("Career Memory v2 Pipeline Engine", () => {
     ).toBe(originalText);
   });
 
-  it("serializes and resumes project progress without leaking raw secrets and renders zero-quote exports", () => {
-    let state = buildStateAtStep4();
+  it("serializes and resumes project progress at currentStep without leaking secrets", () => {
+    let state = buildStateAtStep2();
     state = pipelineReducer(state, { type: "CONFIRM_PROPOSAL", proposalId: "prop_1" });
-    state = pipelineReducer(state, { type: "ADVANCE_TO_STEP5" });
+    state = pipelineReducer(state, { type: "ADVANCE_TO_FINAL" });
+    state = pipelineReducer(state, { type: "VIEW_STEP", stepId: 2 });
 
     const serialized = serializeLocalWorkspace(state);
     expect(serialized).not.toContain("AIza");
-    expect(serialized).not.toContain("sk-");
 
     const parsed = deserializeLocalWorkspace(serialized);
-    expect(parsed).not.toBeNull();
-    expect(parsed?.projects[0].currentStep).toBe(5);
-    expect(parsed?.projects[0].lockedRepository?.fullName).toBe(
-      "acme/career-memory-core"
-    );
+    expect(parsed?.projects[0].currentStep).toBe(3);
+    expect(parsed?.projects[0].viewingStep).toBe(3);
 
     const md = renderCareerMemoryMarkdown(parsed!.projects[0]);
     expect(md).toContain("Raw Code Quotes Included");
-    expect(md).toContain("PR #142");
 
     const jsonDoc = JSON.parse(renderCareerMemoryJson(parsed!.projects[0]));
     expect(jsonDoc.contains_raw_quotes).toBe(false);

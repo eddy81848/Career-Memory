@@ -13,3 +13,7 @@ export {
   type StageProgressPanelProps,
 } from "./StageProgressPanel";
 export { EvidenceDrawer, type EvidenceDrawerProps } from "./EvidenceDrawer";
+export {
+  WorkspaceLoadingView,
+  type WorkspaceLoadingViewProps,
+} from "./WorkspaceLoadingView";

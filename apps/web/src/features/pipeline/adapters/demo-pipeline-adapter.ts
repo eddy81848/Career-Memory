@@ -443,7 +443,7 @@ export class DemoPipelineAdapter implements PipelineAdapter {
             : [
                 createNewPipelineProject({
                   id: "proj_primary",
-                  initialStep: llm.configured ? 3 : 2,
+                  initialStep: 1,
                 }),
               ],
         activeProjectId: saved.activeProjectId ?? saved.projects[0]?.id ?? "proj_primary",

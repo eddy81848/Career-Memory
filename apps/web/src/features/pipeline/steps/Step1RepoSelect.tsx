@@ -3,44 +3,65 @@
 import React, { useMemo, useState } from "react";
 import {
   ArrowRight,
+  CheckCircle2,
+  Eye,
   GitBranch,
   Globe,
   Info,
+  KeyRound,
   Lock,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
 } from "lucide-react";
 import { Badge, Button, Card, CardContent } from "@/components/ui";
 import type {
+  AnalysisRunState,
+  LlmConnectionConfig,
   LockedRepository,
   PipelineRuntimeMode,
+  PipelineStepId,
   RepositoryCandidate,
 } from "../types";
 
-export interface Step3RepoSelectProps {
+export interface Step1RepoSelectProps {
   mode: PipelineRuntimeMode;
   repositories: RepositoryCandidate[];
   lockedRepository: LockedRepository | null;
+  currentStep: PipelineStepId;
+  analysis: AnalysisRunState;
+  proposalCount: number;
+  llm: LlmConnectionConfig;
+  onOpenLlmSettings: () => void;
   onConfirmAndAnalyze: (
     repository: RepositoryCandidate,
     options?: { simulateRateLimit?: boolean }
   ) => void;
   onReanalyzeLockedRepo: (options?: { simulateRateLimit?: boolean }) => void;
+  onRequestRerunFromStep1: () => void;
+  onReturnToCurrentStep: () => void;
   onCreateNewProject: () => void;
   onRefreshRepos: () => Promise<void>;
 }
 
-export function Step3RepoSelect({
+export function Step1RepoSelect({
   mode,
   repositories,
   lockedRepository,
+  currentStep,
+  analysis,
+  proposalCount,
+  llm,
+  onOpenLlmSettings,
   onConfirmAndAnalyze,
   onReanalyzeLockedRepo,
+  onRequestRerunFromStep1,
+  onReturnToCurrentStep,
   onCreateNewProject,
   onRefreshRepos,
-}: Step3RepoSelectProps) {
+}: Step1RepoSelectProps) {
   const [query, setQuery] = useState("");
   const [selectedLang, setSelectedLang] = useState<string>("ALL");
   const [publicOnly, setPublicOnly] = useState(false);
@@ -83,24 +104,81 @@ export function Step3RepoSelect({
   );
 
   // =========================================================================
-  // STRICT REPOSITORY LOCK MODE (Read-Only when already locked!)
+  // LOCKED REPOSITORY MODE (Inspecting Completed Step 1 OR Ready to Re-Run)
   // =========================================================================
   if (lockedRepository) {
+    const isInspectingCompleted = currentStep > 1;
     return (
       <section
         className="cm-step-canvas"
         data-testid="repo-locked-readonly-panel"
       >
+        {isInspectingCompleted ? (
+          <div
+            className="cm-inspect-banner"
+            role="status"
+            data-testid="step-1-inspect-banner"
+          >
+            <div className="cm-inspect-banner__left">
+              <Eye className="ui-icon-sm" aria-hidden="true" />
+              <span>
+                <strong>이전 단계 결과 보기 (Step 1 완료):</strong> 현재 프로젝트는{" "}
+                <strong>Step {currentStep}</strong>까지 진행되어 있습니다.
+                아래에서 분석된 저장소 정보를 확인하거나, 필요할 때만 다시
+                분석할 수 있습니다.
+              </span>
+            </div>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              onClick={onReturnToCurrentStep}
+              data-testid="inspect-return-current-btn"
+            >
+              Step {currentStep}로 돌아가기
+              <ArrowRight className="ui-icon-xs" aria-hidden="true" />
+            </Button>
+          </div>
+        ) : null}
+
         <div className="cm-step-header">
           <div>
-            <p className="cm-eyebrow">STEP 3 OF 5 · REPOSITORY LOCKED</p>
-            <h1 className="cm-step-title">고정된 레포지토리로 분석 재시작</h1>
+            <p className="cm-eyebrow">STEP 1 OF 3 · LOCKED REPOSITORY</p>
+            <h1 className="cm-step-title">
+              {isInspectingCompleted
+                ? "분석 완료된 레포지토리 요약"
+                : "고정된 레포지토리로 분석 시작"}
+            </h1>
             <p className="cm-step-desc">
-              이 프로젝트는 이미 하나의 레포지토리에 고정되어 있어 이전 단계로
-              돌아가더라도 다른 레포지토리로 변경할 수 없습니다.
+              이 프로젝트는 하나의 공개 레포지토리에 고정되어 있어 컨텍스트가
+              섞이지 않습니다.
             </p>
           </div>
         </div>
+
+        {!llm.configured ? (
+          <div className="cm-llm-prompt-banner" data-testid="inline-llm-prompt">
+            <div className="cm-llm-prompt-banner__left">
+              <KeyRound className="ui-icon-sm" aria-hidden="true" />
+              <div>
+                <strong>LLM API 키가 아직 연결되지 않았습니다</strong>
+                <p>
+                  다시 분석할 때 AI 성과 문장 초안을 자동 생성하려면 프로필
+                  설정에서 API 키를 연결해 주세요.
+                </p>
+              </div>
+            </div>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              onClick={onOpenLlmSettings}
+              data-testid="inline-open-llm-settings-btn"
+            >
+              LLM API 연결하기
+            </Button>
+          </div>
+        ) : null}
 
         <Card className="cm-locked-repo-card">
           <CardContent>
@@ -118,6 +196,12 @@ export function Step3RepoSelect({
                     <GitBranch className="ui-icon-xs" aria-hidden="true" />
                     {lockedRepository.defaultBranch}
                   </Badge>
+                  {isInspectingCompleted ? (
+                    <Badge tone="success">
+                      <CheckCircle2 className="ui-icon-xs" aria-hidden="true" />
+                      스냅샷 완료
+                    </Badge>
+                  ) : null}
                 </div>
                 <h2
                   className="cm-locked-repo-card__name mono"
@@ -126,18 +210,44 @@ export function Step3RepoSelect({
                   {lockedRepository.fullName}
                 </h2>
                 <p className="cm-locked-repo-card__meta">
-                  잠금 확정 시각:{" "}
+                  잠금 시각:{" "}
                   {new Date(lockedRepository.lockedAt).toLocaleString("ko-KR")}
+                  {analysis.finishedAt
+                    ? ` · 최근 분석 완료: ${new Date(analysis.finishedAt).toLocaleString("ko-KR")}`
+                    : ""}
                 </p>
               </div>
             </div>
 
+            {isInspectingCompleted ? (
+              <div className="cm-snapshot-summary-grid">
+                <div className="cm-snapshot-stat">
+                  <span className="cm-snapshot-stat__label">수집 범위</span>
+                  <strong className="cm-snapshot-stat__value">
+                    최근 12개월 Public 스냅샷
+                  </strong>
+                </div>
+                <div className="cm-snapshot-stat">
+                  <span className="cm-snapshot-stat__label">생성된 AI 제안</span>
+                  <strong className="cm-snapshot-stat__value mono">
+                    {proposalCount}건
+                  </strong>
+                </div>
+                <div className="cm-snapshot-stat">
+                  <span className="cm-snapshot-stat__label">연결된 AI 모델</span>
+                  <strong className="cm-snapshot-stat__value mono">
+                    {llm.configured && llm.model ? llm.model : "미연결"}
+                  </strong>
+                </div>
+              </div>
+            ) : null}
+
             <div className="cm-lock-policy-note">
               <Info className="ui-icon-xs" aria-hidden="true" />
               <span>
-                프로젝트 컨텍스트 혼선을 막기 위해 다른 레포지토리는 이
+                프로젝트 컨텍스트 혼선을 방지하기 위해 다른 레포지토리는 이
                 프로젝트에서 선택할 수 없습니다. 다른 저장소를 분석하려면 새
-                프로젝트로 분리해 진행하세요.
+                프로젝트를 생성해 주세요.
               </span>
             </div>
 
@@ -149,17 +259,30 @@ export function Step3RepoSelect({
                 data-testid="locked-create-new-project-btn"
               >
                 <Plus className="ui-icon-xs" aria-hidden="true" />
-                새 프로젝트로 다른 레포지토리 분석
+                새 프로젝트로 다른 레포 분석
               </Button>
-              <Button
-                type="button"
-                variant="primary"
-                onClick={() => onReanalyzeLockedRepo()}
-                data-testid="locked-reanalyze-btn"
-              >
-                고정된 레포지토리로 다시 분석 시작
-                <ArrowRight className="ui-icon-xs" aria-hidden="true" />
-              </Button>
+
+              {isInspectingCompleted ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={onRequestRerunFromStep1}
+                  data-testid="step-1-rerun-trigger-btn"
+                >
+                  <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+                  이 레포지토리로 다시 분석하기...
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="primary"
+                  onClick={() => onReanalyzeLockedRepo()}
+                  data-testid="locked-reanalyze-btn"
+                >
+                  고정된 레포지토리로 분석 시작
+                  <ArrowRight className="ui-icon-xs" aria-hidden="true" />
+                </Button>
+              )}
             </div>
           </CardContent>
         </Card>
@@ -168,17 +291,17 @@ export function Step3RepoSelect({
   }
 
   // =========================================================================
-  // UNLOCKED REPOSITORY EXPLORER MODE (First-time selection)
+  // UNLOCKED FIRST-TIME REPOSITORY EXPLORER
   // =========================================================================
   return (
-    <section className="cm-step-canvas" data-testid="step-3-repo-select">
+    <section className="cm-step-canvas" data-testid="step-1-repo-select">
       <div className="cm-step-header">
         <div>
-          <p className="cm-eyebrow">STEP 3 OF 5 · SELECT REPOSITORY</p>
+          <p className="cm-eyebrow">STEP 1 OF 3 · SELECT REPOSITORY</p>
           <h1 className="cm-step-title">분석할 GitHub 레포지토리 선택</h1>
           <p className="cm-step-desc">
-            최근 12개월 공개 개발 활동을 분석할 1개의 Public 저장소를
-            선택하세요. 확정 후에는 프로젝트 끝까지 해당 저장소로 고정됩니다.
+            최근 12개월 공개 개발 활동을 분석할 Public 저장소 1개를 선택하세요.
+            확정 후에는 이 프로젝트가 해당 저장소에 고정됩니다.
           </p>
         </div>
         <Button
@@ -199,6 +322,31 @@ export function Step3RepoSelect({
           목록 새로고침
         </Button>
       </div>
+
+      {/* Non-blocking Inline LLM Setup Prompt (decoupled from pipeline!) */}
+      {!llm.configured ? (
+        <div className="cm-llm-prompt-banner" data-testid="inline-llm-prompt">
+          <div className="cm-llm-prompt-banner__left">
+            <KeyRound className="ui-icon-sm" aria-hidden="true" />
+            <div>
+              <strong>AI 성과 문장 생성을 위해 LLM API 키를 연결해 주세요</strong>
+              <p>
+                우측 상단 프로필 메뉴나 아래 버튼에서 Gemini · Groq · Cerebras ·
+                OpenAI API 키를 10초 만에 검증할 수 있습니다.
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            onClick={onOpenLlmSettings}
+            data-testid="inline-open-llm-settings-btn"
+          >
+            LLM API 키 연결하기
+          </Button>
+        </div>
+      ) : null}
 
       {/* Search & Filter Toolbar */}
       <div className="cm-filter-bar">
@@ -243,7 +391,7 @@ export function Step3RepoSelect({
         </div>
       </div>
 
-      {/* Repository Cards */}
+      {/* Repository List */}
       {filteredRepos.length === 0 ? (
         <Card>
           <CardContent>
@@ -333,7 +481,7 @@ export function Step3RepoSelect({
         </div>
       )}
 
-      {/* Confirmation Scope & Repository Lock Notice Bar */}
+      {/* Confirmation Scope Bar */}
       <Card className="cm-confirm-bar-card">
         <CardContent>
           <div className="cm-confirm-bar">
@@ -351,8 +499,8 @@ export function Step3RepoSelect({
                 <strong className="mono">
                   {selectedRepo?.fullName ?? "선택한 레포지토리"}
                 </strong>
-                에 영구 고정(Lock)되며, 최근 12개월 공개 PR·커밋의 최초 1회
-                스냅샷을 분석합니다. (이후 GitHub 변경은 자동 동기화되지 않음)
+                에 영구 고정되며, 최근 12개월 공개 활동의 최초 1회 스냅샷을
+                분석합니다.
               </p>
             </div>
 
@@ -368,7 +516,6 @@ export function Step3RepoSelect({
                     })
                   }
                   data-testid="simulate-rate-limit-btn"
-                  title="예외 상태(HTTP 429 Rate Limit) 및 안전한 재시도 UI 체험"
                 >
                   <ShieldAlert className="ui-icon-xs" aria-hidden="true" />
                   429 오류 시뮬레이션

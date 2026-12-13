@@ -20,6 +20,7 @@ import {
   createLiveEventReviewTransport,
   fetchLocalDevBootstrap,
   LiveImportServiceAdapter,
+  mapBootstrapResourceToPublicOption,
   type LocalDevBootstrapResponse,
 } from "@/adapters/live-runtime-client";
 import {
@@ -358,16 +359,16 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         : null,
     };
 
-    const [aiStatus, bootstrapRes] = await Promise.all([
+    const repositories = authRes.session.resources
+      .filter((r) => r.status !== "DELETED")
+      .map((r) => mapRepoOptionToCandidate(mapBootstrapResourceToPublicOption(r)));
+
+    const [aiStatus, projects] = await Promise.all([
       fetchAiConnectionStatus({ fetchImpl: this.fetchImpl }),
-      this.importAdapter.bootstrapSession(),
+      this.reconstructProjectsFromServer(repositories),
     ]);
     const llm = mapAiStatusToLlmConfig(aiStatus);
-    const repositories = bootstrapRes.ok
-      ? bootstrapRes.data.repositories.map(mapRepoOptionToCandidate)
-      : [];
 
-    const projects = await this.reconstructProjectsFromServer(repositories, llm);
     return {
       authStatus: "authenticated",
       csrfToken: authRes.csrf_token,
@@ -404,15 +405,15 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       scopeSummary: "로컬 PG18 런타임 연결 (공개 저장소 읽기 전용)",
       connectedAt: new Date().toISOString(),
     };
-    const [aiStatus, bootRes] = await Promise.all([
+    const repositories = bootstrap.resources
+      .filter((r) => r.status !== "DELETED")
+      .map((r) => mapRepoOptionToCandidate(mapBootstrapResourceToPublicOption(r)));
+
+    const [aiStatus, projects] = await Promise.all([
       fetchAiConnectionStatus({ fetchImpl: this.fetchImpl }),
-      this.importAdapter.bootstrapSession(),
+      this.reconstructProjectsFromServer(repositories),
     ]);
     const llm = mapAiStatusToLlmConfig(aiStatus);
-    const repositories = bootRes.ok
-      ? bootRes.data.repositories.map(mapRepoOptionToCandidate)
-      : [];
-    const projects = await this.reconstructProjectsFromServer(repositories, llm);
 
     return {
       authStatus: "authenticated",
@@ -428,53 +429,57 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
   /**
    * Auto-Resume from live backend DB state (Zero Web Storage).
+   * Runs workspace claims + per-repo events in a single parallel batch for fast TTI.
    */
   private async reconstructProjectsFromServer(
-    repositories: RepositoryCandidate[],
-    llm: LlmConnectionConfig
+    repositories: RepositoryCandidate[]
   ): Promise<PipelineProject[]> {
-    const importedRepos = repositories.filter((r) => r.latestImportReady);
+    const importedRepos = repositories
+      .filter((r) => r.latestImportReady)
+      .slice(0, 6);
     if (importedRepos.length === 0 || !this.eventAdapter || !this.claimAdapter) {
-      const initialStep: PipelineStepId = llm.configured ? 3 : 2;
-      return [createNewPipelineProject({ id: "proj_primary", initialStep })];
+      return [createNewPipelineProject({ id: "proj_primary", initialStep: 1 })];
     }
 
-    const projects: PipelineProject[] = [];
-    for (const repo of importedRepos.slice(0, 6)) {
-      const [eventsRes, claimsRes] = await Promise.all([
-        this.eventAdapter.listWorkEvents({
+    const [claimsRes, ...eventResponses] = await Promise.all([
+      this.claimAdapter.listClaims({ limit: 100 }),
+      ...importedRepos.map((repo) =>
+        this.eventAdapter!.listWorkEvents({
           source_resource_id: repo.repoId,
           status: "ALL",
           limit: 50,
-        }),
-        this.claimAdapter.listClaims({ limit: 100 }),
-      ]);
+        })
+      ),
+    ]);
 
-      const events = eventsRes.ok ? eventsRes.data.items : [];
-      const claimsByEvent = new Map<string, ClaimSummaryItem>();
-      if (claimsRes.ok) {
-        for (const c of claimsRes.data.items) {
-          if (!claimsByEvent.has(c.event_id) || c.status === "APPROVED") {
-            claimsByEvent.set(c.event_id, c);
-          }
+    const claimsByEvent = new Map<string, ClaimSummaryItem>();
+    if (claimsRes.ok) {
+      for (const c of claimsRes.data.items) {
+        if (!claimsByEvent.has(c.event_id) || c.status === "APPROVED") {
+          claimsByEvent.set(c.event_id, c);
         }
       }
+    }
 
+    const projects: PipelineProject[] = importedRepos.map((repo, idx) => {
+      const eventsRes = eventResponses[idx];
+      const events = eventsRes?.ok ? eventsRes.data.items : [];
       const proposals = events.map((ev) =>
         buildProposalFromBackend(ev, claimsByEvent.get(ev.event_id) ?? null)
       );
       const anyApproved = proposals.some((p) => p.status === "confirmed");
       const currentStep: PipelineStepId =
-        proposals.length === 0 ? 3 : anyApproved ? 5 : 4;
+        proposals.length === 0 ? 1 : anyApproved ? 3 : 2;
 
       const now = new Date().toISOString();
-      projects.push({
+      return {
         id: `proj_${repo.repoId}`,
         title: repo.fullName,
         createdAt: repo.lastPushedAt ?? now,
         updatedAt: now,
         currentStep,
-        highestCompletedStep: anyApproved ? 5 : proposals.length > 0 ? 3 : 2,
+        viewingStep: currentStep,
+        highestCompletedStep: anyApproved ? 3 : proposals.length > 0 ? 1 : 0,
         lockedRepository: {
           repoId: repo.repoId,
           fullName: repo.fullName,
@@ -502,8 +507,8 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         finalFormat: "resume",
         showCitations: true,
         exportReceipts: [],
-      });
-    }
+      };
+    });
 
     return projects;
   }

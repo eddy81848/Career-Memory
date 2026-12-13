@@ -24,24 +24,24 @@ import {
 } from "./types";
 
 /**
- * Pure deterministic state machine for the Career Memory v2 5-step pipeline.
+ * Pure deterministic state machine for Career Memory v2.1 (3-Step Project Pipeline).
  *
- * Enforced architectural invariants:
- * 1. Repository Lock immutability: once `project.lockedRepository` is set in Step 3,
- *    no action (including rollback + re-entering Step 3) can swap it to another repo.
- * 2. Destructive Rollback safety: navigating to an earlier completed step requires
- *    explicit confirmation (`REQUEST_ROLLBACK` -> `CONFIRM_ROLLBACK`) and wipes all
- *    downstream analysis/proposal/finalization state while preserving `lockedRepository`.
- * 3. Auto-Resume: hydrating persisted projects restores the most recent active project
- *    at its exact `currentStep`.
- * 4. Exaggeration/Unsupported-Atom Guard (N-05): proposals with >= 1 UNSUPPORTED atom
- *    cannot be confirmed individually or via bulk confirm until fixed.
- * 5. Zero-Secret Serialization: persisted JSON never contains API keys, OAuth tokens,
- *    or ephemeral Plan C raw code quotes.
+ * Key UX & Security Invariants:
+ * 1. Global Auth & LLM Settings are decoupled from project progress — switching LLM
+ *    models/keys in Profile Settings never resets any project's proposals or exports.
+ * 2. Non-destructive step inspection: clicking any completed step (`stepId <= currentStep`)
+ *    changes `viewingStep` immediately without showing a destructive modal or wiping data.
+ * 3. Explicit Re-run Guard: inside an inspected previous step, clicking "다시 실행" triggers
+ *    `REQUEST_ROLLBACK` -> destructive warning modal -> `CONFIRM_ROLLBACK` wipes downstream
+ *    stage data while STRICTLY preserving `lockedRepository`.
+ * 4. Strict Repository Lock: once locked in Step 1, `lockedRepository` can never be changed
+ *    to another repository on the same project.
+ * 5. Unsupported-Atom Guard (N-05): proposals with >= 1 UNSUPPORTED atom cannot be confirmed
+ *    until edited or regenerated.
  */
 
 export const LOCAL_PERSISTENCE_KEY = "career_memory_v2_pipeline_projects";
-export const LOCAL_PERSISTENCE_SCHEMA_VERSION = 2;
+export const LOCAL_PERSISTENCE_SCHEMA_VERSION = 3;
 
 export function createIdleAnalysisState(): AnalysisRunState {
   return {
@@ -106,7 +106,7 @@ export function createNewPipelineProject(options?: {
   id?: string;
   nowIso?: string;
   initialStep?: PipelineStepId;
-  highestCompletedStep?: 0 | 1 | 2 | 3 | 4 | 5;
+  highestCompletedStep?: 0 | 1 | 2 | 3;
 }): PipelineProject {
   const now = options?.nowIso ?? new Date().toISOString();
   const id =
@@ -115,7 +115,7 @@ export function createNewPipelineProject(options?: {
   const initialStep = options?.initialStep ?? 1;
   const highestCompletedStep =
     options?.highestCompletedStep ??
-    ((initialStep > 1 ? initialStep - 1 : 0) as 0 | 1 | 2 | 3 | 4 | 5);
+    ((initialStep > 1 ? initialStep - 1 : 0) as 0 | 1 | 2 | 3);
 
   return {
     id,
@@ -123,6 +123,7 @@ export function createNewPipelineProject(options?: {
     createdAt: now,
     updatedAt: now,
     currentStep: initialStep,
+    viewingStep: initialStep,
     highestCompletedStep,
     lockedRepository: null,
     analysis: createIdleAnalysisState(),
@@ -208,21 +209,17 @@ export function computeExportPolicyForProposals(
 }
 
 export function computeProjectProgressPercent(project: PipelineProject): number {
-  if (project.currentStep === 5) return 100;
-  if (project.currentStep === 4) {
+  if (project.currentStep === 3) return 100;
+  if (project.currentStep === 2) {
     const active = project.proposals.filter((p) => p.status !== "excluded");
-    if (active.length === 0) return 75;
+    if (active.length === 0) return 55;
     const confirmedCount = active.filter((p) => p.status === "confirmed").length;
-    return Math.min(95, 75 + Math.round((confirmedCount / active.length) * 20));
+    return Math.min(92, 55 + Math.round((confirmedCount / active.length) * 37));
   }
-  if (project.currentStep === 3) {
-    if (project.analysis.phase === "running") {
-      return Math.min(72, 50 + Math.round(project.analysis.percent * 0.22));
-    }
-    return project.lockedRepository ? 55 : 45;
+  if (project.analysis.phase === "running") {
+    return Math.min(48, 15 + Math.round(project.analysis.percent * 0.33));
   }
-  if (project.currentStep === 2) return 25;
-  return 10;
+  return project.lockedRepository ? 25 : 10;
 }
 
 export function computeStepStatus(
@@ -231,7 +228,7 @@ export function computeStepStatus(
 ): PipelineStepStatus {
   if (stepId === project.currentStep) {
     if (
-      stepId === 3 &&
+      stepId === 1 &&
       (project.analysis.phase === "failed" ||
         project.analysis.phase === "rate_limited")
     ) {
@@ -240,12 +237,20 @@ export function computeStepStatus(
     return "active";
   }
   if (stepId < project.currentStep) {
-    if (stepId === 3 && project.lockedRepository) {
+    if (stepId === 1 && project.lockedRepository) {
       return "locked";
     }
     return "completed";
   }
   return "pending";
+}
+
+export function canInspectStep(
+  project: PipelineProject,
+  stepId: PipelineStepId
+): boolean {
+  if (project.analysis.phase === "running") return false;
+  return stepId <= project.currentStep;
 }
 
 export function canTriggerRollbackToStep(
@@ -258,7 +263,8 @@ export function canTriggerRollbackToStep(
 
 export function buildRollbackRequest(
   project: PipelineProject,
-  targetStep: PipelineStepId
+  targetStep: PipelineStepId,
+  autoStartReanalysis = false
 ): RollbackRequest | null {
   if (!canTriggerRollbackToStep(project, targetStep)) {
     return null;
@@ -275,21 +281,8 @@ export function buildRollbackRequest(
         : PIPELINE_STEPS.map((s) => s.id).filter((id) => id > targetStep),
     willPreserveRepoLock: project.lockedRepository !== null,
     lockedRepoFullName: project.lockedRepository?.fullName ?? null,
+    autoStartReanalysis,
   };
-}
-
-export function resolveInitialStepFromConnections(
-  authStatus: AuthStatus,
-  github: GitHubConnectionState,
-  llm: LlmConnectionConfig
-): PipelineStepId {
-  if (authStatus !== "authenticated" || github.status !== "connected") {
-    return 1;
-  }
-  if (!llm.configured) {
-    return 2;
-  }
-  return 3;
 }
 
 export type PipelineAction =
@@ -313,11 +306,15 @@ export type PipelineAction =
       view: "hub" | "pipeline";
     }
   | {
+      type: "VIEW_STEP";
+      stepId: PipelineStepId;
+    }
+  | {
       type: "SET_BANNER";
       notice: WorkspaceBannerNotice | null;
     }
   | {
-      type: "COMPLETE_STEP1_AUTH";
+      type: "COMPLETE_AUTH";
       payload: {
         account: AuthAccount;
         github: GitHubConnectionState;
@@ -331,7 +328,6 @@ export type PipelineAction =
   | {
       type: "SET_LLM_CONFIG";
       llm: LlmConnectionConfig;
-      advanceStep?: boolean;
     }
   | {
       type: "SET_REPOSITORIES";
@@ -391,6 +387,7 @@ export type PipelineAction =
   | {
       type: "REQUEST_ROLLBACK";
       targetStep: PipelineStepId;
+      autoStartReanalysis?: boolean;
     }
   | {
       type: "CANCEL_ROLLBACK";
@@ -413,6 +410,9 @@ export type PipelineAction =
   | {
       type: "CONFIRM_PROPOSAL";
       proposalId: string;
+    }
+  | {
+      type: "CONFIRM_ALL_VERIFIED_PROPOSALS";
     }
   | {
       type: "BULK_CONFIRM_SELECTED";
@@ -453,7 +453,7 @@ export type PipelineAction =
       nowIso?: string;
     }
   | {
-      type: "ADVANCE_TO_STEP5";
+      type: "ADVANCE_TO_FINAL";
       nowIso?: string;
     }
   | {
@@ -504,14 +504,17 @@ export function pipelineReducer(
         view,
       } = action.payload;
 
-      let resolvedProjects = projects;
+      let resolvedProjects = projects.map((p) => ({
+        ...p,
+        // Auto-Resume always opens directly at the project's actual progress step
+        viewingStep: p.currentStep,
+      }));
       let resolvedActiveId = activeProjectId;
 
       if (resolvedProjects.length === 0) {
-        const startStep = resolveInitialStepFromConnections(authStatus, github, llm);
         const created = createNewPipelineProject({
           id: "proj_primary",
-          initialStep: startStep,
+          initialStep: 1,
         });
         resolvedProjects = [created];
         resolvedActiveId = created.id;
@@ -545,15 +548,27 @@ export function pipelineReducer(
         pendingRollback: null,
       };
 
+    case "VIEW_STEP": {
+      return updateActiveProject(
+        { ...state, view: "pipeline", pendingRollback: null },
+        (project) => {
+          if (!canInspectStep(project, action.stepId)) return project;
+          return {
+            ...project,
+            viewingStep: action.stepId,
+          };
+        }
+      );
+    }
+
     case "SET_BANNER":
       return {
         ...state,
         bannerNotice: action.notice,
       };
 
-    case "COMPLETE_STEP1_AUTH": {
+    case "COMPLETE_AUTH": {
       const now = new Date().toISOString();
-      const nextStep: PipelineStepId = state.llm.configured ? 3 : 2;
       const baseState: PipelineWorkspaceState = {
         ...state,
         authStatus: "authenticated",
@@ -564,7 +579,7 @@ export function pipelineReducer(
         repositories: action.payload.repositories,
         bannerNotice: {
           tone: "success",
-          message: `${action.payload.account.displayName} 계정 및 GitHub(${action.payload.github.accountHandle ?? "연결됨"}) 인증이 완료되었습니다.`,
+          message: `${action.payload.account.displayName} 계정 및 GitHub(${action.payload.github.accountHandle ?? "연결됨"}) 연동이 완료되었습니다.`,
         },
       };
 
@@ -572,7 +587,7 @@ export function pipelineReducer(
         const proj = createNewPipelineProject({
           id: "proj_primary",
           nowIso: now,
-          initialStep: nextStep,
+          initialStep: 1,
         });
         return {
           ...baseState,
@@ -582,18 +597,7 @@ export function pipelineReducer(
         };
       }
 
-      return updateActiveProject(baseState, (project) => {
-        if (project.currentStep !== 1) return project;
-        return {
-          ...project,
-          currentStep: nextStep,
-          highestCompletedStep: Math.max(
-            project.highestCompletedStep,
-            state.llm.configured ? 2 : 1
-          ) as 0 | 1 | 2 | 3 | 4 | 5,
-          updatedAt: now,
-        };
-      });
+      return baseState;
     }
 
     case "SIGN_OUT": {
@@ -612,36 +616,16 @@ export function pipelineReducer(
         activeProjectId: resetProject.id,
         bannerNotice: {
           tone: "info",
-          message: "로그아웃되었습니다. 다시 시작하려면 로그인해 주세요.",
+          message: "로그아웃되었습니다.",
         },
       };
     }
 
-    case "SET_LLM_CONFIG": {
-      const now = new Date().toISOString();
-      const nextState: PipelineWorkspaceState = {
+    case "SET_LLM_CONFIG":
+      return {
         ...state,
         llm: action.llm,
       };
-      if (!action.advanceStep || !action.llm.configured) {
-        return nextState;
-      }
-      return updateActiveProject(nextState, (project) => {
-        if (project.currentStep > 2) return project;
-        return {
-          ...project,
-          currentStep: 3,
-          highestCompletedStep: Math.max(project.highestCompletedStep, 2) as
-            | 0
-            | 1
-            | 2
-            | 3
-            | 4
-            | 5,
-          updatedAt: now,
-        };
-      });
-    }
 
     case "SET_REPOSITORIES":
       return {
@@ -650,15 +634,10 @@ export function pipelineReducer(
       };
 
     case "CREATE_NEW_PROJECT": {
-      const startStep = resolveInitialStepFromConnections(
-        state.authStatus,
-        state.github,
-        state.llm
-      );
       const created =
         action.project ??
         createNewPipelineProject({
-          initialStep: startStep,
+          initialStep: 1,
         });
       return {
         ...state,
@@ -678,6 +657,9 @@ export function pipelineReducer(
       if (!found) return state;
       return {
         ...state,
+        projects: state.projects.map((p) =>
+          p.id === found.id ? { ...p, viewingStep: p.currentStep } : p
+        ),
         activeProjectId: found.id,
         view: "pipeline",
         pendingRollback: null,
@@ -688,12 +670,7 @@ export function pipelineReducer(
     case "DELETE_PROJECT": {
       const remaining = state.projects.filter((p) => p.id !== action.projectId);
       if (remaining.length === 0) {
-        const startStep = resolveInitialStepFromConnections(
-          state.authStatus,
-          state.github,
-          state.llm
-        );
-        const fresh = createNewPipelineProject({ initialStep: startStep });
+        const fresh = createNewPipelineProject({ initialStep: 1 });
         return {
           ...state,
           projects: [fresh],
@@ -717,7 +694,6 @@ export function pipelineReducer(
       const active = getActiveProject(state);
       if (!active) return state;
 
-      // N-03: Public repository policy guard
       if (action.repository.visibility !== "public") {
         return {
           ...state,
@@ -730,8 +706,6 @@ export function pipelineReducer(
         };
       }
 
-      // STRICT REPOSITORY LOCK IMMUTABILITY:
-      // Once locked on a project, switching to any other repo is impossible.
       if (
         active.lockedRepository !== null &&
         active.lockedRepository.repoId !== action.repository.repoId
@@ -763,13 +737,11 @@ export function pipelineReducer(
           ...project,
           title: locked.fullName,
           lockedRepository: locked,
-          highestCompletedStep: Math.max(project.highestCompletedStep, 3) as
+          highestCompletedStep: Math.max(project.highestCompletedStep, 1) as
             | 0
             | 1
             | 2
-            | 3
-            | 4
-            | 5,
+            | 3,
           finalHeadline:
             project.finalHeadline || `${locked.fullName} 주요 기술 성과`,
           finalSummary:
@@ -797,7 +769,8 @@ export function pipelineReducer(
           );
           return {
             ...project,
-            currentStep: 3,
+            currentStep: 1,
+            viewingStep: 1,
             analysis: {
               phase: "running",
               syncRunId: action.syncRunId ?? null,
@@ -834,14 +807,13 @@ export function pipelineReducer(
       const now = action.payload.nowIso ?? new Date().toISOString();
       return updateActiveProject(state, (project) => ({
         ...project,
-        currentStep: 4,
-        highestCompletedStep: Math.max(project.highestCompletedStep, 3) as
+        currentStep: 2,
+        viewingStep: 2,
+        highestCompletedStep: Math.max(project.highestCompletedStep, 1) as
           | 0
           | 1
           | 2
-          | 3
-          | 4
-          | 5,
+          | 3,
         analysis: {
           ...project.analysis,
           phase: action.payload.phase,
@@ -870,7 +842,8 @@ export function pipelineReducer(
       const now = action.payload.nowIso ?? new Date().toISOString();
       return updateActiveProject(state, (project) => ({
         ...project,
-        currentStep: 3,
+        currentStep: 1,
+        viewingStep: 1,
         analysis: {
           ...project.analysis,
           phase: action.payload.phase,
@@ -895,7 +868,11 @@ export function pipelineReducer(
     case "REQUEST_ROLLBACK": {
       const active = getActiveProject(state);
       if (!active) return state;
-      const req = buildRollbackRequest(active, action.targetStep);
+      const req = buildRollbackRequest(
+        active,
+        action.targetStep,
+        Boolean(action.autoStartReanalysis)
+      );
       if (!req) return state;
       return {
         ...state,
@@ -913,24 +890,17 @@ export function pipelineReducer(
       if (!state.pendingRollback) return state;
       const { targetStep } = state.pendingRollback;
       const now = action.nowIso ?? new Date().toISOString();
+      const lockedName = getActiveProject(state)?.lockedRepository?.fullName;
 
       return {
         ...updateActiveProject(state, (project) => {
-          const nextHighest = Math.max(0, targetStep - 1) as
-            | 0
-            | 1
-            | 2
-            | 3
-            | 4
-            | 5;
-
-          if (targetStep <= 3) {
-            // Wipe ALL downstream Step 3 analysis / Step 4 proposals / Step 5 final artifacts,
-            // while STRICTLY PRESERVING `project.lockedRepository`!
+          if (targetStep === 1) {
+            // Wipe Step 2 proposals & Step 3 finalization/exports while STRICTLY preserving lockedRepository
             return {
               ...project,
-              currentStep: targetStep,
-              highestCompletedStep: nextHighest,
+              currentStep: 1,
+              viewingStep: 1,
+              highestCompletedStep: 0,
               lockedRepository: project.lockedRepository,
               analysis: createIdleAnalysisState(),
               proposals: [],
@@ -941,11 +911,12 @@ export function pipelineReducer(
             };
           }
 
-          // Rollback from Step 5 -> Step 4: reset Step 5 finalization & exports, keep Step 4 proposals for editing
+          // Rollback to Step 2: wipe Step 3 finalization & exports, keep Step 2 proposals for revision
           return {
             ...project,
-            currentStep: 4,
-            highestCompletedStep: 3,
+            currentStep: 2,
+            viewingStep: 2,
+            highestCompletedStep: 1,
             finalizedAt: null,
             exportReceipts: [],
             updatedAt: now,
@@ -955,13 +926,13 @@ export function pipelineReducer(
         bannerNotice: {
           tone: "info",
           message:
-            targetStep <= 3
-              ? `Step ${targetStep} 단계로 돌아갔으며 이후 단계 작업 내용이 초기화되었습니다.${
-                  getActiveProject(state)?.lockedRepository
-                    ? ` (고정된 레포지토리 ${getActiveProject(state)?.lockedRepository?.fullName} 잠금은 유지됩니다.)`
+            targetStep === 1
+              ? `이후 단계 작업 내용이 초기화되었습니다.${
+                  lockedName
+                    ? ` 고정된 레포지토리(${lockedName})로 다시 분석을 시작할 수 있습니다.`
                     : ""
                 }`
-              : "Step 4(AI 제안 검토) 단계로 돌아갔습니다. 수정·컨펌 후 최종 결과물을 다시 생성할 수 있습니다.",
+              : "최종 결과물 확정 상태가 초기화되어 AI 제안 검토 단계로 돌아갔습니다.",
         },
       };
     }
@@ -1004,7 +975,7 @@ export function pipelineReducer(
             tone: "warning",
             code: "UNSUPPORTED_ATOM_BLOCKED",
             message:
-              "근거가 확인되지 않은(UNSUPPORTED) 주장이 포함되어 있어 바로 컨펌할 수 없습니다. 문구를 수정하거나 과장 표현을 제거한 뒤 컨펌해 주세요.",
+              "근거가 확인되지 않은(UNSUPPORTED) 주장이 포함되어 있어 바로 컨펌할 수 없습니다. 문구를 수정하거나 AI 재생성으로 다듬어 주세요.",
           },
         };
       }
@@ -1022,6 +993,53 @@ export function pipelineReducer(
           updatedAt: now,
         })),
         bannerNotice: null,
+      };
+    }
+
+    case "CONFIRM_ALL_VERIFIED_PROPOSALS": {
+      const active = getActiveProject(state);
+      if (!active) return state;
+      let confirmedCount = 0;
+      let skippedUnsupported = 0;
+
+      const nextProposals = active.proposals.map((p) => {
+        if (p.status !== "pending") return p;
+        if (hasUnsupportedAtoms(p)) {
+          skippedUnsupported += 1;
+          return p;
+        }
+        confirmedCount += 1;
+        return { ...p, status: "confirmed" as const };
+      });
+
+      if (confirmedCount === 0) {
+        return {
+          ...state,
+          bannerNotice: {
+            tone: "info",
+            message:
+              skippedUnsupported > 0
+                ? `근거 미확인 항목 ${skippedUnsupported}건은 문구 수정 후 컨펌할 수 있습니다.`
+                : "이미 모든 검증된 항목이 컨펌되었습니다.",
+          },
+        };
+      }
+
+      const now = new Date().toISOString();
+      return {
+        ...updateActiveProject(state, (project) => ({
+          ...project,
+          proposals: nextProposals,
+          selectedProposalIds: [],
+          updatedAt: now,
+        })),
+        bannerNotice: {
+          tone: skippedUnsupported > 0 ? "warning" : "success",
+          message:
+            skippedUnsupported > 0
+              ? `검증된 ${confirmedCount}건 일괄 컨펌 완료 · 근거 미확인 ${skippedUnsupported}건은 확인이 필요합니다.`
+              : `검증된 ${confirmedCount}건을 한 번에 컨펌했습니다.`,
+        },
       };
     }
 
@@ -1099,7 +1117,7 @@ export function pipelineReducer(
         })),
         bannerNotice: {
           tone: "info",
-          message: `선택한 ${count}건을 제외 상태로 전환했습니다. (원본 데이터는 삭제되지 않으며 언제든 복원할 수 있습니다.)`,
+          message: `선택한 ${count}건을 제외 상태로 전환했습니다. (원본은 보존되며 언제든 복원할 수 있습니다.)`,
         },
       };
     }
@@ -1126,9 +1144,6 @@ export function pipelineReducer(
           if (p.id !== action.proposalId) return p;
           if (p.claimText === trimmed) return p;
 
-          // If the user explicitly edits a proposal that previously had an UNSUPPORTED atom,
-          // mark unresolved atoms as USER_CONFIRMED once the user edits/curates the claim text
-          // (in hosted mode, server revalidation supplies exact updated status).
           const resolvedAtoms = p.atoms.map((a) =>
             a.status === "UNSUPPORTED"
               ? {
@@ -1183,7 +1198,9 @@ export function pipelineReducer(
             claimText: lastSnapshot.text,
             verification: lastSnapshot.verification,
             editHistory: remainingHistory,
-            userEdited: remainingHistory.length > 0 || lastSnapshot.text !== p.originalClaimText,
+            userEdited:
+              remainingHistory.length > 0 ||
+              lastSnapshot.text !== p.originalClaimText,
           };
         }),
         updatedAt: now,
@@ -1226,7 +1243,7 @@ export function pipelineReducer(
       }));
     }
 
-    case "ADVANCE_TO_STEP5": {
+    case "ADVANCE_TO_FINAL": {
       const active = getActiveProject(state);
       if (!active) return state;
       const confirmed = active.proposals.filter((p) => p.status === "confirmed");
@@ -1245,8 +1262,9 @@ export function pipelineReducer(
       return {
         ...updateActiveProject(state, (project) => ({
           ...project,
-          currentStep: 5,
-          highestCompletedStep: 5,
+          currentStep: 3,
+          viewingStep: 3,
+          highestCompletedStep: 3,
           selectedProposalIds: [],
           finalizedAt: now,
           updatedAt: now,
@@ -1308,11 +1326,10 @@ export function serializeLocalWorkspace(
     demoLlmConfigured: state.llm.configured,
     demoLlmProvider: state.llm.provider,
     demoLlmModel: state.llm.model,
-    // Only masked hint (e.g. "demo...7x9k") — NEVER raw key
     demoLlmKeyHint: state.llm.keyHint,
     projects: state.projects.map((p) => ({
       ...p,
-      // Running phase should recover cleanly to idle on hard reload in demo mode
+      viewingStep: p.currentStep,
       analysis:
         p.analysis.phase === "running"
           ? createIdleAnalysisState()
@@ -1355,7 +1372,10 @@ export function deserializeLocalWorkspace(
         typeof parsed.demoLlmModel === "string" ? parsed.demoLlmModel : null,
       demoLlmKeyHint:
         typeof parsed.demoLlmKeyHint === "string" ? parsed.demoLlmKeyHint : null,
-      projects: parsed.projects,
+      projects: parsed.projects.map((p) => ({
+        ...p,
+        viewingStep: p.currentStep,
+      })),
     };
   } catch {
     return null;

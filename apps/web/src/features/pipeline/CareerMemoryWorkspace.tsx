@@ -4,10 +4,10 @@ import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } 
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
   FolderKanban,
   Info,
   KeyRound,
-  LogOut,
   Plus,
   X,
 } from "lucide-react";
@@ -17,25 +17,27 @@ import {
   RepoLockBadge,
   RollbackConfirmModal,
   StageProgressPanel,
+  WorkspaceLoadingView,
 } from "@/components/design-system";
-import { Badge, Button, WorkspaceLoadingSkeleton } from "@/components/ui";
+import { Button } from "@/components/ui";
 import { BrandMark } from "@/components/ui/brand-mark";
 import type { AiProviderId } from "@/domain/ai-connection-models";
 import { DemoPipelineAdapter } from "./adapters/demo-pipeline-adapter";
 import { HostedPipelineAdapter } from "./adapters/hosted-pipeline-adapter";
 import type { PipelineAdapter } from "./adapters/pipeline-adapter";
+import { ProfileSettingsModal } from "./components/ProfileSettingsModal";
 import {
   computeExportPolicyForProposals,
   createInitialWorkspaceState,
   getActiveProject,
+  hasUnsupportedAtoms,
   pipelineReducer,
 } from "./engine";
+import { AuthGateView } from "./steps/AuthGateView";
 import { ProjectHubView } from "./steps/ProjectHubView";
-import { Step1AuthGitHub } from "./steps/Step1AuthGitHub";
-import { Step2LlmSetup } from "./steps/Step2LlmSetup";
-import { Step3RepoSelect } from "./steps/Step3RepoSelect";
-import { Step4ProposalReview } from "./steps/Step4ProposalReview";
-import { Step5FinalResult } from "./steps/Step5FinalResult";
+import { Step1RepoSelect } from "./steps/Step1RepoSelect";
+import { Step2ProposalReview } from "./steps/Step2ProposalReview";
+import { Step3FinalResult } from "./steps/Step3FinalResult";
 import {
   mapAiStatusToLlmConfig,
   type EphemeralEvidenceView,
@@ -43,6 +45,7 @@ import {
   type PipelineRuntimeMode,
   type ProposalItem,
   type RepositoryCandidate,
+  type SettingsTabId,
 } from "./types";
 
 export interface CareerMemoryWorkspaceProps {
@@ -99,6 +102,11 @@ export function CareerMemoryWorkspace({
 
   const [hydrated, setHydrated] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [settingsModal, setSettingsModal] = useState<{
+    open: boolean;
+    tab: SettingsTabId;
+  }>({ open: false, tab: "profile" });
+
   const [evidenceModal, setEvidenceModal] = useState<{
     open: boolean;
     proposal: ProposalItem | null;
@@ -116,7 +124,6 @@ export function CareerMemoryWorkspace({
 
   const activeProject = getActiveProject(state);
 
-  // Hydrate runtime state (Auto-Resume from server in hosted/live, or non-secret local state in demo)
   const runHydrate = useCallback(async () => {
     setBusyAction(true);
     try {
@@ -149,7 +156,7 @@ export function CareerMemoryWorkspace({
   }, [runHydrate]);
 
   // Persist non-secret Demo workspace state ONLY after user interaction & ONLY in Demo mode.
-  // Hosted mode NEVER calls localStorage/sessionStorage (N-10 invariant).
+  // Hosted mode strictly writes ZERO Web Storage keys (N-10).
   useEffect(() => {
     if (!hydrated || !hasMutatedRef.current) return;
     if (mode !== "demo" || !adapter.persistWorkspace) return;
@@ -174,7 +181,7 @@ export function CareerMemoryWorkspace({
   };
 
   // =========================================================================
-  // Step 1 Actions
+  // Auth & Global Profile/LLM Settings Actions (Decoupled from Pipeline!)
   // =========================================================================
   const handleDemoSignIn = async () => {
     markMutated();
@@ -182,7 +189,7 @@ export function CareerMemoryWorkspace({
     try {
       const res = await adapter.signInAndConnectGitHub();
       dispatch({
-        type: "COMPLETE_STEP1_AUTH",
+        type: "COMPLETE_AUTH",
         payload: {
           account: res.account,
           github: res.github,
@@ -198,6 +205,7 @@ export function CareerMemoryWorkspace({
   const handleSignOut = async () => {
     markMutated();
     analysisAbortRef.current?.abort();
+    setSettingsModal({ open: false, tab: "profile" });
     setBusyAction(true);
     try {
       await adapter.signOut(state.csrfToken);
@@ -207,9 +215,6 @@ export function CareerMemoryWorkspace({
     }
   };
 
-  // =========================================================================
-  // Step 2 Actions
-  // =========================================================================
   const handleSaveLlm = async (input: {
     provider: AiProviderId;
     model: string;
@@ -224,7 +229,6 @@ export function CareerMemoryWorkspace({
       dispatch({
         type: "SET_LLM_CONFIG",
         llm: mapAiStatusToLlmConfig(res, res.latency_ms ?? null),
-        advanceStep: true,
       });
       dispatch({
         type: "SET_BANNER",
@@ -243,12 +247,11 @@ export function CareerMemoryWorkspace({
     dispatch({
       type: "SET_LLM_CONFIG",
       llm: nextLlm,
-      advanceStep: false,
     });
   };
 
   // =========================================================================
-  // Step 3 & Step 3->4 Analysis Actions (Strict Repository Lock!)
+  // Step 1 & Step 1->2 Analysis Actions (Strict Repository Lock!)
   // =========================================================================
   const executeAnalysis = useCallback(
     async (
@@ -345,8 +348,18 @@ export function CareerMemoryWorkspace({
     await executeAnalysis(activeProject.lockedRepository, options);
   };
 
+  const handleConfirmRollback = async () => {
+    markMutated();
+    const shouldAutoAnalyze = Boolean(state.pendingRollback?.autoStartReanalysis);
+    const locked = activeProject?.lockedRepository ?? null;
+    dispatch({ type: "CONFIRM_ROLLBACK" });
+    if (shouldAutoAnalyze && locked) {
+      await executeAnalysis(locked);
+    }
+  };
+
   // =========================================================================
-  // Step 4 Actions
+  // Step 2 Proposal Actions
   // =========================================================================
   const handleConfirmProposal = async (proposalId: string) => {
     markMutated();
@@ -354,6 +367,18 @@ export function CareerMemoryWorkspace({
     if (!target) return;
     dispatch({ type: "CONFIRM_PROPOSAL", proposalId });
     await adapter.confirmProposals([target]);
+  };
+
+  const handleConfirmAllVerified = async () => {
+    markMutated();
+    if (!activeProject) return;
+    const eligible = activeProject.proposals.filter(
+      (p) => p.status === "pending" && !hasUnsupportedAtoms(p)
+    );
+    dispatch({ type: "CONFIRM_ALL_VERIFIED_PROPOSALS" });
+    if (eligible.length > 0) {
+      await adapter.confirmProposals(eligible);
+    }
   };
 
   const handleBulkConfirm = async () => {
@@ -460,7 +485,7 @@ export function CareerMemoryWorkspace({
   };
 
   // =========================================================================
-  // Step 5 Export
+  // Step 3 Export
   // =========================================================================
   const handleExportFile = async (format: ExportFileFormat) => {
     markMutated();
@@ -501,19 +526,39 @@ export function CareerMemoryWorkspace({
   };
 
   // =========================================================================
-  // Loading Skeleton (Hosted initial session check)
+  // 1. Calm v2 Loading Shell (No awkward full-width legacy skeleton)
   // =========================================================================
   if (!hydrated && state.authStatus === "loading") {
     return (
-      <WorkspaceLoadingSkeleton
-        statusMessage="Career Memory 워크스페이스 세션을 확인하고 있습니다..."
+      <WorkspaceLoadingView
+        message="워크스페이스를 불러오고 있습니다"
+        onRetry={runHydrate}
       />
+    );
+  }
+
+  // =========================================================================
+  // 2. Unauthenticated Gate (Centered, no empty left stepper!)
+  // =========================================================================
+  if (state.authStatus !== "authenticated") {
+    return (
+      <div className="cm-app-shell" data-testid="career-memory-workspace">
+        <AuthGateView
+          mode={mode}
+          routePath={routePath}
+          authStatus={state.authStatus}
+          authError={state.authError}
+          busy={busyAction}
+          onDemoSignIn={handleDemoSignIn}
+          onRetrySessionCheck={runHydrate}
+        />
+      </div>
     );
   }
 
   const showProgressView =
     activeProject !== null &&
-    activeProject.currentStep === 3 &&
+    activeProject.viewingStep === 1 &&
     activeProject.lockedRepository !== null &&
     (activeProject.analysis.phase === "running" ||
       activeProject.analysis.phase === "failed" ||
@@ -525,7 +570,7 @@ export function CareerMemoryWorkspace({
         본문으로 건너뛰기
       </a>
 
-      {/* Persistent Global Workspace Header */}
+      {/* Streamlined Global Topbar */}
       <header className="cm-topbar">
         <div className="cm-topbar__left">
           <button
@@ -537,12 +582,6 @@ export function CareerMemoryWorkspace({
             <span>Career Memory</span>
           </button>
 
-          {mode === "demo" ? (
-            <Badge tone="neutral">Demo</Badge>
-          ) : (
-            <Badge tone="info">Live</Badge>
-          )}
-
           {activeProject?.lockedRepository ? (
             <>
               <span className="cm-topbar__divider" aria-hidden="true" />
@@ -552,77 +591,80 @@ export function CareerMemoryWorkspace({
         </div>
 
         <div className="cm-topbar__right">
-          {state.authStatus === "authenticated" ? (
-            <>
-              <Button
-                type="button"
-                variant={state.view === "hub" ? "secondary" : "ghost"}
-                size="sm"
-                onClick={() =>
-                  dispatch({
-                    type: "SET_VIEW",
-                    view: state.view === "hub" ? "pipeline" : "hub",
-                  })
-                }
-                data-testid="topbar-projects-btn"
-              >
-                <FolderKanban className="ui-icon-xs" aria-hidden="true" />
-                내 프로젝트 ({state.projects.length})
-              </Button>
+          <Button
+            type="button"
+            variant={state.view === "hub" ? "secondary" : "ghost"}
+            size="sm"
+            onClick={() =>
+              dispatch({
+                type: "SET_VIEW",
+                view: state.view === "hub" ? "pipeline" : "hub",
+              })
+            }
+            data-testid="topbar-projects-btn"
+          >
+            <FolderKanban className="ui-icon-xs" aria-hidden="true" />
+            내 프로젝트 ({state.projects.length})
+          </Button>
 
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  markMutated();
-                  dispatch({ type: "CREATE_NEW_PROJECT" });
-                }}
-                data-testid="topbar-new-project-btn"
-              >
-                <Plus className="ui-icon-xs" aria-hidden="true" />
-                새 프로젝트
-              </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              markMutated();
+              dispatch({ type: "CREATE_NEW_PROJECT" });
+            }}
+            data-testid="topbar-new-project-btn"
+          >
+            <Plus className="ui-icon-xs" aria-hidden="true" />
+            새 프로젝트
+          </Button>
 
-              {state.llm.configured && state.llm.model ? (
-                <span
-                  className="cm-topbar__ai-pill mono"
-                  data-testid="topbar-llm-status"
-                >
-                  <KeyRound className="ui-icon-xs" aria-hidden="true" />
-                  {state.llm.model}
-                </span>
-              ) : null}
+          <span className="cm-topbar__divider" aria-hidden="true" />
 
-              {state.account ? (
-                <span className="cm-topbar__user">
-                  <span className="cm-avatar" aria-hidden="true">
-                    {state.account.avatarInitials}
-                  </span>
-                  <span className="cm-topbar__user-name">
-                    {state.account.displayName}
-                  </span>
-                </span>
-              ) : null}
+          {/* LLM Status Pill -> Opens Global Settings Modal on LLM Tab */}
+          <button
+            type="button"
+            className={`cm-topbar__ai-btn mono ${
+              state.llm.configured
+                ? "cm-topbar__ai-btn--ok"
+                : "cm-topbar__ai-btn--warn"
+            }`}
+            onClick={() => setSettingsModal({ open: true, tab: "llm" })}
+            data-testid="topbar-llm-trigger"
+            title="LLM API 키 및 모델 설정 열기"
+          >
+            <KeyRound className="ui-icon-xs" aria-hidden="true" />
+            <span>
+              {state.llm.configured && state.llm.model
+                ? state.llm.model
+                : "AI 키 연결"}
+            </span>
+          </button>
 
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={handleSignOut}
-                disabled={busyAction}
-                aria-label="로그아웃"
-                data-testid="topbar-signout-btn"
-              >
-                <LogOut className="ui-icon-xs" aria-hidden="true" />
-                로그아웃
-              </Button>
-            </>
+          {/* Profile Trigger -> Opens Global Profile & Integrations Modal */}
+          {state.account ? (
+            <button
+              type="button"
+              className="cm-profile-btn"
+              onClick={() => setSettingsModal({ open: true, tab: "profile" })}
+              data-testid="topbar-profile-trigger"
+              aria-label="프로필 및 연동 설정 열기"
+            >
+              <span className="cm-avatar" aria-hidden="true">
+                {state.account.avatarInitials}
+              </span>
+              <span className="cm-topbar__user-name">
+                {state.account.displayName}
+              </span>
+              <ChevronDown className="ui-icon-xs" aria-hidden="true" />
+            </button>
           ) : null}
         </div>
       </header>
 
-      {/* Main Layout: Persistent Left Stepper Rail + Single-Focus Canvas */}
+      {/* Main Layout: 3-Step Left Stepper Rail + Focused Canvas */}
       <div
         className={`cm-workspace-body ${
           state.view === "hub" ? "cm-workspace-body--single" : ""
@@ -631,9 +673,7 @@ export function CareerMemoryWorkspace({
         {state.view === "pipeline" && activeProject ? (
           <PipelineStepper
             project={activeProject}
-            onSelectPreviousStep={(targetStep) =>
-              dispatch({ type: "REQUEST_ROLLBACK", targetStep })
-            }
+            onInspectStep={(stepId) => dispatch({ type: "VIEW_STEP", stepId })}
           />
         ) : null}
 
@@ -683,49 +723,8 @@ export function CareerMemoryWorkspace({
                 dispatch({ type: "DELETE_PROJECT", projectId });
               }}
             />
-          ) : !activeProject ? null : activeProject.currentStep === 1 ? (
-            <Step1AuthGitHub
-              mode={mode}
-              routePath={routePath}
-              authStatus={state.authStatus}
-              authError={state.authError}
-              account={state.account}
-              github={state.github}
-              busy={busyAction}
-              onDemoSignIn={handleDemoSignIn}
-              onRetrySessionCheck={runHydrate}
-              onContinueNext={() => {
-                markMutated();
-                if (state.account) {
-                  dispatch({
-                    type: "COMPLETE_STEP1_AUTH",
-                    payload: {
-                      account: state.account,
-                      github: state.github,
-                      repositories: state.repositories,
-                    },
-                  });
-                }
-              }}
-            />
-          ) : activeProject.currentStep === 2 ? (
-            <Step2LlmSetup
-              llm={state.llm}
-              lockedRepoFullName={
-                activeProject.lockedRepository?.fullName ?? null
-              }
-              onSaveLlm={handleSaveLlm}
-              onDisconnectLlm={handleDisconnectLlm}
-              onContinueNext={() => {
-                markMutated();
-                dispatch({
-                  type: "SET_LLM_CONFIG",
-                  llm: state.llm,
-                  advanceStep: true,
-                });
-              }}
-            />
-          ) : showProgressView && activeProject.lockedRepository ? (
+          ) : !activeProject ? null : showProgressView &&
+            activeProject.lockedRepository ? (
             <StageProgressPanel
               repository={activeProject.lockedRepository}
               analysis={activeProject.analysis}
@@ -736,13 +735,30 @@ export function CareerMemoryWorkspace({
                 dispatch({ type: "CANCEL_ANALYSIS" });
               }}
             />
-          ) : activeProject.currentStep === 3 ? (
-            <Step3RepoSelect
+          ) : activeProject.viewingStep === 1 ? (
+            <Step1RepoSelect
               mode={mode}
               repositories={state.repositories}
               lockedRepository={activeProject.lockedRepository}
+              currentStep={activeProject.currentStep}
+              analysis={activeProject.analysis}
+              proposalCount={activeProject.proposals.length}
+              llm={state.llm}
+              onOpenLlmSettings={() =>
+                setSettingsModal({ open: true, tab: "llm" })
+              }
               onConfirmAndAnalyze={handleConfirmAndLockRepo}
               onReanalyzeLockedRepo={handleReanalyzeLockedRepo}
+              onRequestRerunFromStep1={() =>
+                dispatch({
+                  type: "REQUEST_ROLLBACK",
+                  targetStep: 1,
+                  autoStartReanalysis: true,
+                })
+              }
+              onReturnToCurrentStep={() =>
+                dispatch({ type: "VIEW_STEP", stepId: activeProject.currentStep })
+              }
               onCreateNewProject={() => {
                 markMutated();
                 dispatch({ type: "CREATE_NEW_PROJECT" });
@@ -752,10 +768,11 @@ export function CareerMemoryWorkspace({
                 dispatch({ type: "SET_REPOSITORIES", repositories: repos });
               }}
             />
-          ) : activeProject.currentStep === 4 ? (
-            <Step4ProposalReview
+          ) : activeProject.viewingStep === 2 ? (
+            <Step2ProposalReview
               proposals={activeProject.proposals}
               selectedProposalIds={activeProject.selectedProposalIds}
+              currentStep={activeProject.currentStep}
               analysis={activeProject.analysis}
               busy={busyAction}
               onToggleSelect={(proposalId) => {
@@ -770,6 +787,7 @@ export function CareerMemoryWorkspace({
                 dispatch({ type: "CLEAR_PROPOSAL_SELECTION" })
               }
               onConfirmProposal={handleConfirmProposal}
+              onConfirmAllVerified={handleConfirmAllVerified}
               onBulkConfirm={handleBulkConfirm}
               onExcludeProposal={handleExcludeProposal}
               onBulkExclude={handleBulkExclude}
@@ -784,13 +802,19 @@ export function CareerMemoryWorkspace({
               }}
               onRegenerateProposal={handleRegenerateProposal}
               onOpenEvidence={handleOpenEvidence}
-              onAdvanceToStep5={() => {
+              onAdvanceToFinal={() => {
                 markMutated();
-                dispatch({ type: "ADVANCE_TO_STEP5" });
+                dispatch({ type: "ADVANCE_TO_FINAL" });
               }}
+              onRequestRerunFromStep2={() =>
+                dispatch({ type: "REQUEST_ROLLBACK", targetStep: 2 })
+              }
+              onReturnToCurrentStep={() =>
+                dispatch({ type: "VIEW_STEP", stepId: activeProject.currentStep })
+              }
             />
           ) : (
-            <Step5FinalResult
+            <Step3FinalResult
               project={activeProject}
               busy={busyAction}
               onEditProposal={handleEditProposal}
@@ -815,14 +839,26 @@ export function CareerMemoryWorkspace({
         </main>
       </div>
 
-      {/* Destructive Rollback Confirmation Modal */}
+      {/* Global Profile, GitHub & LLM Settings Modal (Decoupled from Pipeline) */}
+      <ProfileSettingsModal
+        open={settingsModal.open}
+        activeTab={settingsModal.tab}
+        onTabChange={(tab) => setSettingsModal((prev) => ({ ...prev, tab }))}
+        onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
+        account={state.account}
+        github={state.github}
+        llm={state.llm}
+        busySignOut={busyAction}
+        onSaveLlm={handleSaveLlm}
+        onDisconnectLlm={handleDisconnectLlm}
+        onSignOut={handleSignOut}
+      />
+
+      {/* Explicit Re-Run Confirmation Modal (Only on explicit "다시 실행" click) */}
       <RollbackConfirmModal
         request={state.pendingRollback}
         onCancel={() => dispatch({ type: "CANCEL_ROLLBACK" })}
-        onConfirm={() => {
-          markMutated();
-          dispatch({ type: "CONFIRM_ROLLBACK" });
-        }}
+        onConfirm={handleConfirmRollback}
       />
 
       {/* Plan C Zero-Raw Ephemeral Evidence Drawer */}

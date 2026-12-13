@@ -53,13 +53,13 @@ export function RollbackConfirmModal({
               <AlertTriangle className="ui-icon-sm" />
             </span>
             <DialogTitle>
-              Step {request?.targetStep} ({targetMeta?.shortTitle}) 단계로
-              돌아가시겠습니까?
+              Step {request?.targetStep} ({targetMeta?.shortTitle})부터 다시
+              실행하시겠습니까?
             </DialogTitle>
           </div>
           <DialogDescription>
             <strong>
-              해당 단계로 돌아가면 이후 단계의 작업 내용이 모두 삭제되고
+              해당 단계부터 다시 시작하면 이후 단계의 작업 내용이 모두 삭제되고
               여기서부터 다시 시작됩니다.
             </strong>
           </DialogDescription>
@@ -76,11 +76,9 @@ export function RollbackConfirmModal({
                   <li key={step.id}>
                     <span className="mono">Step {step.id}</span> ·{" "}
                     {step.shortTitle}
-                    {step.id === 3
-                      ? " (수집·분석 실행 결과 초기화)"
-                      : step.id === 4
-                        ? " (AI 제안 검토·수정·컨펌 상태 삭제)"
-                        : " (최종 결과물 확정·내보내기 이력 삭제)"}
+                    {step.id === 2
+                      ? " (AI 제안 검토 · 수정 · 컨펌 상태 삭제)"
+                      : " (최종 결과물 확정 · 내보내기 이력 삭제)"}
                   </li>
                 ))}
               </ul>
@@ -95,7 +93,7 @@ export function RollbackConfirmModal({
                 <span>
                   레포지토리 잠금 유지: 이 프로젝트에 고정된{" "}
                   <strong className="mono">{request.lockedRepoFullName}</strong>
-                  은(는) 변경되지 않으며, 재시작 시에도 동일 저장소로 진행됩니다.
+                  은(는) 유지되며, 다시 실행 시에도 동일 저장소로 분석합니다.
                 </span>
               </div>
             ) : null}
@@ -109,7 +107,7 @@ export function RollbackConfirmModal({
             onClick={onCancel}
             data-testid="rollback-cancel-btn"
           >
-            취소하고 현재 단계 유지
+            취소하고 기존 결과 유지
           </Button>
           <Button
             type="button"
@@ -118,7 +116,9 @@ export function RollbackConfirmModal({
             data-testid="rollback-confirm-btn"
           >
             <RotateCcw className="ui-icon-xs" aria-hidden="true" />
-            초기화하고 Step {request?.targetStep}부터 재시작
+            {request?.autoStartReanalysis
+              ? "초기화하고 다시 분석 시작"
+              : `초기화하고 Step ${request?.targetStep}부터 재시작`}
           </Button>
         </DialogFooter>
       </DialogContent>

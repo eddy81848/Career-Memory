@@ -3,9 +3,10 @@
 import React from "react";
 import {
   AlertCircle,
+  ArrowRight,
   Check,
+  Eye,
   Lock,
-  RotateCcw,
 } from "lucide-react";
 import {
   PIPELINE_STEPS,
@@ -13,31 +14,38 @@ import {
   type PipelineStepId,
 } from "@/features/pipeline/types";
 import {
-  canTriggerRollbackToStep,
+  canInspectStep,
   computeProjectProgressPercent,
   computeStepStatus,
 } from "@/features/pipeline/engine";
 
 export interface PipelineStepperProps {
   project: PipelineProject;
-  onSelectPreviousStep: (targetStep: PipelineStepId) => void;
+  onInspectStep: (stepId: PipelineStepId) => void;
 }
 
 export function PipelineStepper({
   project,
-  onSelectPreviousStep,
+  onInspectStep,
 }: PipelineStepperProps) {
   const progressPct = computeProjectProgressPercent(project);
+  const isInspectingEarlier = project.viewingStep < project.currentStep;
+  const confirmedCount = project.proposals.filter(
+    (p) => p.status === "confirmed"
+  ).length;
+  const activeProposalTotal = project.proposals.filter(
+    (p) => p.status !== "excluded"
+  ).length;
 
   return (
     <aside
       className="cm-rail"
-      aria-label="5단계 Career Memory 파이프라인 진행 단계"
+      aria-label="3단계 Career Memory 프로젝트 진행 단계"
       data-testid="pipeline-stepper"
     >
       <div className="cm-rail__summary">
         <div className="cm-rail__summary-row">
-          <span className="cm-rail__eyebrow">PIPELINE PROGRESS</span>
+          <span className="cm-rail__eyebrow">PROJECT PIPELINE</span>
           <span className="cm-rail__pct mono" data-testid="pipeline-progress-pct">
             {progressPct}%
           </span>
@@ -48,7 +56,7 @@ export function PipelineStepper({
           aria-valuenow={progressPct}
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-label="전체 파이프라인 진행률"
+          aria-label="프로젝트 진행률"
         >
           <div
             className="cm-rail__bar-fill"
@@ -60,42 +68,58 @@ export function PipelineStepper({
       <ol className="cm-stepper-list">
         {PIPELINE_STEPS.map((step) => {
           const status = computeStepStatus(project, step.id);
-          const canRollback = canTriggerRollbackToStep(project, step.id);
-          const isStep3Locked = step.id === 3 && Boolean(project.lockedRepository);
+          const canClick = canInspectStep(project, step.id);
+          const isViewing = project.viewingStep === step.id;
 
           const statusLabel =
-            status === "active"
-              ? "진행 중"
-              : status === "locked"
-                ? "고정 완료"
-                : status === "completed"
-                  ? "완료"
-                  : status === "error"
-                    ? "오류"
-                    : "대기";
+            isViewing && step.id < project.currentStep
+              ? "보는 중"
+              : status === "active"
+                ? "진행 중"
+                : status === "locked"
+                  ? "고정됨"
+                  : status === "completed"
+                    ? "완료"
+                    : status === "error"
+                      ? "오류"
+                      : "대기";
+
+          let subText = step.description;
+          let subIsMono = false;
+          if (step.id === 1 && project.lockedRepository) {
+            subText = project.lockedRepository.fullName;
+            subIsMono = true;
+          } else if (step.id === 2 && project.proposals.length > 0) {
+            subText = `컨펌 ${confirmedCount} / ${activeProposalTotal}건`;
+          } else if (step.id === 3 && project.currentStep === 3) {
+            subText = `확정 ${confirmedCount}건 · 편집 및 내보내기`;
+          }
 
           return (
             <li
               key={step.id}
-              className={`cm-stepper-item cm-stepper-item--${status}`}
+              className={`cm-stepper-item cm-stepper-item--${status} ${
+                isViewing ? "cm-stepper-item--viewing" : ""
+              }`}
               data-testid={`stepper-step-${step.id}`}
               data-step-status={status}
+              data-step-viewing={isViewing ? "true" : "false"}
             >
               <button
                 type="button"
                 className="cm-stepper-btn"
-                disabled={!canRollback}
-                aria-current={status === "active" ? "step" : undefined}
+                disabled={!canClick}
+                aria-current={isViewing ? "step" : undefined}
                 title={
-                  canRollback
-                    ? `Step ${step.id}(${step.shortTitle})로 되돌아가기 — 이후 단계는 초기화됩니다.`
-                    : status === "active"
-                      ? `현재 진행 중인 단계: ${step.shortTitle}`
-                      : `아직 진행 전 단계: ${step.shortTitle}`
+                  canClick
+                    ? step.id < project.currentStep
+                      ? `Step ${step.id}(${step.shortTitle}) 결과 보기`
+                      : `Step ${step.id}(${step.shortTitle})로 이동`
+                    : `아직 진행 전 단계: ${step.shortTitle}`
                 }
                 onClick={() => {
-                  if (canRollback) {
-                    onSelectPreviousStep(step.id);
+                  if (canClick) {
+                    onInspectStep(step.id);
                   }
                 }}
               >
@@ -114,25 +138,23 @@ export function PipelineStepper({
                 <span className="cm-stepper-body">
                   <span className="cm-stepper-row">
                     <span className="cm-stepper-title">{step.shortTitle}</span>
-                    <span className={`cm-stepper-pill cm-stepper-pill--${status}`}>
+                    <span
+                      className={`cm-stepper-pill ${
+                        isViewing && step.id < project.currentStep
+                          ? "cm-stepper-pill--viewing"
+                          : `cm-stepper-pill--${status}`
+                      }`}
+                    >
+                      {isViewing && step.id < project.currentStep ? (
+                        <Eye className="ui-icon-xs" aria-hidden="true" />
+                      ) : null}
                       {statusLabel}
                     </span>
                   </span>
 
-                  {isStep3Locked && project.lockedRepository ? (
-                    <span className="cm-stepper-sub mono">
-                      {project.lockedRepository.fullName}
-                    </span>
-                  ) : (
-                    <span className="cm-stepper-sub">{step.description}</span>
-                  )}
-
-                  {canRollback ? (
-                    <span className="cm-stepper-rollback-hint">
-                      <RotateCcw className="ui-icon-xs" aria-hidden="true" />
-                      클릭해 이 단계부터 재시작
-                    </span>
-                  ) : null}
+                  <span className={`cm-stepper-sub ${subIsMono ? "mono" : ""}`}>
+                    {subText}
+                  </span>
                 </span>
               </button>
             </li>
@@ -140,10 +162,22 @@ export function PipelineStepper({
         })}
       </ol>
 
+      {isInspectingEarlier ? (
+        <button
+          type="button"
+          className="cm-rail-return-btn"
+          onClick={() => onInspectStep(project.currentStep)}
+          data-testid="rail-return-current-btn"
+        >
+          <span>현재 단계(Step {project.currentStep})로 복귀</span>
+          <ArrowRight className="ui-icon-xs" aria-hidden="true" />
+        </button>
+      ) : null}
+
       <div className="cm-rail__footer">
         <p className="cm-rail__footnote">
-          완료된 이전 단계를 클릭하면 확인 모달을 거쳐 이후 단계를 초기화하고 다시
-          시작할 수 있습니다.
+          이전 단계를 클릭하면 작업 내용을 초기화하지 않고 결과를 그대로 확인할
+          수 있습니다. 재실행이 필요하면 각 단계 화면에서 직접 선택하세요.
         </p>
       </div>
     </aside>

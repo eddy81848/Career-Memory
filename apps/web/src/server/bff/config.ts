@@ -43,6 +43,7 @@ export const DEFAULT_PKCE_TTL_SECONDS = 300;
 export const DEFAULT_SESSION_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
 export const DEFAULT_AI_CONFIG_COOKIE_NAME = "cm_ai_cfg";
 export const DEFAULT_AI_CONFIG_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
+export const DEFAULT_PIPELINE_STATE_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
 
 const SAFE_ORIGIN_RE = /^https?:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?$/;
 const SAFE_COOKIE_NAME_RE = /^[A-Za-z0-9._-]+$/;
@@ -67,11 +68,13 @@ export interface BffConfig {
   readonly sessionCookieName: string;
   readonly pkceCookieName: string;
   readonly aiConfigCookieName: string;
+  readonly pipelineStateCookieName: string;
   readonly originHmacSecret: string | null;
   readonly refreshSkewSeconds: number;
   readonly pkceTtlSeconds: number;
   readonly sessionCookieMaxAgeSeconds: number;
   readonly aiConfigCookieMaxAgeSeconds: number;
+  readonly pipelineStateCookieMaxAgeSeconds: number;
 }
 
 export function normalizeOrigin(raw: string, envName: string): string {
@@ -199,6 +202,7 @@ export function loadBffConfig(
     sessionCookieName: cookieSecure ? "__Host-cm_session" : "cm_session",
     pkceCookieName: cookieSecure ? "__Host-cm_pkce" : "cm_pkce",
     aiConfigCookieName,
+    pipelineStateCookieName: cookieSecure ? "__Host-cm_pipe" : "cm_pipe",
     originHmacSecret,
     refreshSkewSeconds: parsePositiveInt(
       env.CAREER_MEMORY_REFRESH_SKEW_SECONDS,
@@ -219,6 +223,11 @@ export function loadBffConfig(
       env.CAREER_MEMORY_AI_CONFIG_COOKIE_MAX_AGE_SECONDS,
       DEFAULT_AI_CONFIG_COOKIE_MAX_AGE_SECONDS,
       "CAREER_MEMORY_AI_CONFIG_COOKIE_MAX_AGE_SECONDS"
+    ),
+    pipelineStateCookieMaxAgeSeconds: parsePositiveInt(
+      env.CAREER_MEMORY_PIPELINE_STATE_COOKIE_MAX_AGE_SECONDS,
+      DEFAULT_PIPELINE_STATE_COOKIE_MAX_AGE_SECONDS,
+      "CAREER_MEMORY_PIPELINE_STATE_COOKIE_MAX_AGE_SECONDS"
     ),
   };
 }

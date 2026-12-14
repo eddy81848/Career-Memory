@@ -31,10 +31,10 @@ export function PipelineStepper({
   const progressPct = computeProjectProgressPercent(project);
   const isInspectingEarlier = project.viewingStep < project.currentStep;
   const confirmedEventCount = project.workEvents.filter(
-    (e) => e.status === "CONFIRMED"
+    (e) => e.status === "CONFIRMED" && e.policy_state.status === "ACTIVE"
   ).length;
   const activeEventTotal = project.workEvents.filter(
-    (e) => e.status !== "REJECTED"
+    (e) => e.status !== "REJECTED" && e.status !== "SUPERSEDED"
   ).length;
   const confirmedCount = project.proposals.filter(
     (p) => p.status === "confirmed"
@@ -123,7 +123,9 @@ export function PipelineStepper({
                     ? step.id < project.currentStep
                       ? `Step ${step.id}(${step.shortTitle}) 결과 보기`
                       : `Step ${step.id}(${step.shortTitle})로 이동`
-                    : `아직 진행 전 단계: ${step.shortTitle}`
+                    : project.analysis.phase === "running"
+                      ? "분석이 진행 중입니다. 완료 후 단계를 이동할 수 있습니다."
+                      : `아직 진행 전 단계: ${step.shortTitle}`
                 }
                 onClick={() => {
                   if (canClick) {

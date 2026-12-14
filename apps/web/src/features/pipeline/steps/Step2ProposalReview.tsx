@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -19,13 +19,27 @@ import {
   RefreshCw,
   RotateCcw,
   Scissors,
+  Search,
   ShieldAlert,
   Sparkles,
   Undo2,
 } from "lucide-react";
 import { FloatingBulkActionBar } from "@/components/design-system";
-import { Badge, Button, Card, CardContent } from "@/components/ui";
 import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui";
+import {
+  hasStaleAtoms,
   hasUnsupportedAtoms,
   isProposalConfirmable,
   isProposalGenerated,
@@ -52,7 +66,10 @@ export interface Step2ProposalReviewProps {
   onExcludeProposal: (proposalId: string) => void;
   onBulkExclude: () => void;
   onRestoreProposal: (proposalId: string) => void;
-  onEditProposal: (proposalId: string, nextText: string) => void;
+  onEditProposal: (
+    proposalId: string,
+    nextText: string
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
   onUndoProposalEdit: (proposalId: string) => void;
   onRegenerateProposal: (proposalId: string) => void;
   onGenerateMissingProposals?: (ungenerated: ProposalItem[]) => void;
@@ -103,8 +120,16 @@ export function Step2ProposalReview({
   onReturnToCurrentStep,
 }: Step2ProposalReviewProps) {
   const [filter, setFilter] = useState<ReviewFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
+  // CLAIM-09 explicit acknowledgment modal for USER_CONFIRMED / MIXED claims
+  const [pendingUserConfirmedAck, setPendingUserConfirmedAck] = useState<
+    | { kind: "single"; proposalId: string; titles: string[] }
+    | { kind: "bulk"; count: number; titles: string[] }
+    | null
+  >(null);
 
   const isInspectingCompleted = currentStep > 3;
 
@@ -117,15 +142,20 @@ export function Step2ProposalReview({
   );
 
   const counts = useMemo(() => {
-    const pending = proposals.filter((p) => p.status === "pending").length;
-    const confirmed = proposals.filter((p) => p.status === "confirmed").length;
+    const active = proposals.filter((p) => p.status !== "excluded");
+    const pending = active.filter((p) => p.status === "pending").length;
+    const confirmed = active.filter((p) => p.status === "confirmed").length;
     const excluded = proposals.filter((p) => p.status === "excluded").length;
     const ungenerated = ungeneratedProposals.length;
-    const quickConfirmable = proposals.filter(
-      (p) => p.status === "pending" && isProposalConfirmable(p)
+    // CLAIM-09: 1-click bulk confirm strictly covers SOURCE_VERIFIED items only
+    const quickConfirmable = active.filter(
+      (p) =>
+        p.status === "pending" &&
+        isProposalConfirmable(p) &&
+        p.verification === "SOURCE_VERIFIED"
     ).length;
     return {
-      all: proposals.length,
+      all: active.length,
       pending,
       ungenerated,
       confirmed,
@@ -134,27 +164,66 @@ export function Step2ProposalReview({
     };
   }, [proposals, ungeneratedProposals]);
 
-  const visibleProposals = useMemo(() => {
-    if (filter === "all") return proposals;
-    if (filter === "ungenerated") {
-      return proposals.filter(
-        (p) => p.status !== "excluded" && !isProposalGenerated(p)
-      );
+  // Avoid stranding the user on a vanished "ungenerated" tab when the last ungenerated item finishes
+  useEffect(() => {
+    if (filter === "ungenerated" && counts.ungenerated === 0) {
+      setFilter("all");
+      onClearSelection();
     }
-    return proposals.filter((p) => p.status === filter);
-  }, [proposals, filter]);
+  }, [filter, counts.ungenerated, onClearSelection]);
 
+  const visibleProposals = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return proposals.filter((p) => {
+      if (filter === "all" && p.status === "excluded") return false;
+      if (filter === "ungenerated") {
+        if (p.status === "excluded" || isProposalGenerated(p)) return false;
+      } else if (filter !== "all" && p.status !== filter) {
+        return false;
+      }
+      if (q) {
+        const hay = [
+          p.title,
+          p.claimText,
+          p.summaryLine,
+          p.anchorRef,
+          p.anchorType,
+          ...p.tags,
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [proposals, filter, searchQuery]);
+
+  // On "all" / "pending" / "ungenerated" tabs, exclude already-confirmed items from "전체 선택"
+  // so bulk exclude cannot accidentally reject already-confirmed claims.
   const selectableIds = useMemo(
     () =>
       visibleProposals
-        .filter((p) => p.status !== "excluded")
+        .filter((p) => {
+          if (p.status === "excluded") return false;
+          if (filter === "confirmed") return p.status === "confirmed";
+          return p.status === "pending";
+        })
         .map((p) => p.id),
-    [visibleProposals]
+    [visibleProposals, filter]
   );
 
   const selectedSet = useMemo(
     () => new Set(selectedProposalIds),
     [selectedProposalIds]
+  );
+
+  // Scope bulk counts & actions strictly to currently visible selected proposals
+  const visibleSelectedProposals = useMemo(
+    () =>
+      visibleProposals.filter(
+        (p) => selectedSet.has(p.id) && p.status !== "excluded"
+      ),
+    [visibleProposals, selectedSet]
   );
 
   const allVisibleSelected =
@@ -163,25 +232,67 @@ export function Step2ProposalReview({
 
   const nonConfirmableSelectedCount = useMemo(
     () =>
-      proposals.filter(
-        (p) =>
-          selectedSet.has(p.id) &&
-          p.status !== "confirmed" &&
-          !isProposalConfirmable(p)
+      visibleSelectedProposals.filter(
+        (p) => p.status === "pending" && !isProposalConfirmable(p)
       ).length,
-    [proposals, selectedSet]
+    [visibleSelectedProposals]
   );
+
+  const eligibleConfirmSelectedProposals = useMemo(
+    () =>
+      visibleSelectedProposals.filter(
+        (p) => p.status === "pending" && isProposalConfirmable(p)
+      ),
+    [visibleSelectedProposals]
+  );
+
+  const eligibleConfirmSelectedCount = eligibleConfirmSelectedProposals.length;
+
+  const requestConfirmSingle = (item: ProposalItem) => {
+    if (!isProposalConfirmable(item)) return;
+    if (item.verification !== "SOURCE_VERIFIED") {
+      setPendingUserConfirmedAck({
+        kind: "single",
+        proposalId: item.id,
+        titles: [item.title],
+      });
+      return;
+    }
+    onConfirmProposal(item.id);
+  };
+
+  const requestBulkConfirm = () => {
+    const userConfirmedItems = eligibleConfirmSelectedProposals.filter(
+      (p) => p.verification !== "SOURCE_VERIFIED"
+    );
+    if (userConfirmedItems.length > 0) {
+      setPendingUserConfirmedAck({
+        kind: "bulk",
+        count: userConfirmedItems.length,
+        titles: userConfirmedItems.slice(0, 4).map((p) => p.title),
+      });
+      return;
+    }
+    onBulkConfirm();
+  };
 
   const startEditing = (item: ProposalItem) => {
     setEditingId(item.id);
     setDraftText(item.claimText);
+    setEditError(null);
   };
 
-  const commitEdit = (proposalId: string) => {
+  const commitEdit = async (proposalId: string) => {
     if (!draftText.trim()) return;
-    onEditProposal(proposalId, draftText.trim());
+    setEditError(null);
+    const res = await onEditProposal(proposalId, draftText.trim());
+    if (res && !res.ok) {
+      setEditError(res.error ?? "문장 수정에 실패했습니다.");
+      return;
+    }
     setEditingId(null);
     setDraftText("");
+    setEditError(null);
   };
 
   return (
@@ -200,8 +311,8 @@ export function Step2ProposalReview({
             <Eye className="ui-icon-sm" aria-hidden="true" />
             <span>
               <strong>이전 단계 결과 보기 (Step 3 완료):</strong> 기존 검토
-              결과와 원문 근거를 자유롭게 확인할 수 있습니다. 검토 상태를 초기화하고
-              다시 확정하려면 우측 &apos;이 단계부터 다시 검토&apos;를 클릭하세요.
+              결과와 원문 근거를 자유롭게 확인할 수 있습니다. 검토 단계로 돌아가
+              다시 수정·확정하려면 우측 &apos;이 단계부터 다시 검토...&apos;를 클릭하세요.
             </span>
           </div>
           <div className="cm-inline-actions">
@@ -307,7 +418,10 @@ export function Step2ProposalReview({
                 role="tab"
                 aria-selected={filter === key}
                 className={`cm-chip ${filter === key ? "cm-chip--active" : ""}`}
-                onClick={() => setFilter(key)}
+                onClick={() => {
+                  setFilter(key);
+                  onClearSelection();
+                }}
                 data-testid={`filter-proposals-${key}`}
               >
                 {label}
@@ -316,7 +430,27 @@ export function Step2ProposalReview({
           </div>
         </div>
 
-        <div className="cm-review-toolbar__right">
+        <div className="cm-review-toolbar__right cm-review-toolbar__right--nowrap">
+          <div className="cm-search-box cm-search-box--compact">
+            <Search
+              className="ui-icon-xs cm-search-box__icon"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              className="cm-search-input"
+              placeholder="PR 번호·제목·문장 검색..."
+              aria-label="AI 제안 검색"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                if (selectedProposalIds.length > 0) {
+                  onClearSelection();
+                }
+              }}
+              data-testid="proposal-search-input"
+            />
+          </div>
           {!isInspectingCompleted &&
           counts.ungenerated > 0 &&
           onGenerateMissingProposals ? (
@@ -348,12 +482,11 @@ export function Step2ProposalReview({
               data-testid="quick-confirm-all-verified-btn"
             >
               <CheckCheck className="ui-icon-xs" aria-hidden="true" />
-              검증된 {counts.quickConfirmable}건 모두 컨펌
+              원문 검증 {counts.quickConfirmable}건 모두 컨펌
             </Button>
           ) : null}
           <span className="cm-review-toolbar__summary mono">
-            컨펌 <strong>{counts.confirmed}</strong> /{" "}
-            {counts.all - counts.excluded}건
+            컨펌 <strong>{counts.confirmed}</strong> / {counts.all}건
           </span>
         </div>
       </div>
@@ -390,6 +523,7 @@ export function Step2ProposalReview({
             const isEditing = editingId === item.id;
             const generated = isProposalGenerated(item);
             const unsupported = hasUnsupportedAtoms(item);
+            const stale = hasStaleAtoms(item);
             const confirmable = isProposalConfirmable(item);
             const verifMeta = !generated
               ? item.claimGenerationState === "rate_limited"
@@ -398,8 +532,8 @@ export function Step2ProposalReview({
                   ? { label: "AI 생성 실패", tone: "danger" as const }
                   : { label: "AI 문장 미생성", tone: "neutral" as const }
               : VERIFICATION_META[item.verification];
-            const unsupportedAtoms = item.atoms.filter(
-              (a) => a.status === "UNSUPPORTED"
+            const blockingAtoms = item.atoms.filter(
+              (a) => a.status === "UNSUPPORTED" || a.status === "STALE"
             );
 
             return (
@@ -505,15 +639,28 @@ export function Step2ProposalReview({
                         aria-label="AI 제안 성과 문장 편집"
                         data-testid={`proposal-textarea-${item.id}`}
                       />
+                      {editError ? (
+                        <div
+                          className="cm-callout cm-callout--danger"
+                          role="alert"
+                          style={{ marginTop: "0.4rem" }}
+                          data-testid={`proposal-edit-error-${item.id}`}
+                        >
+                          <AlertTriangle className="ui-icon-xs" aria-hidden="true" />
+                          <span>{editError}</span>
+                        </div>
+                      ) : null}
                       <div className="cm-inline-editor__actions">
                         <span className="cm-kbd-hint">⌘/Ctrl+Enter 저장 · Esc 취소</span>
                         <Button
                           type="button"
                           variant="outline"
                           size="sm"
+                          disabled={busy}
                           onClick={() => {
                             setEditingId(null);
                             setDraftText("");
+                            setEditError(null);
                           }}
                         >
                           취소
@@ -522,8 +669,8 @@ export function Step2ProposalReview({
                           type="button"
                           variant="primary"
                           size="sm"
-                          disabled={!draftText.trim()}
-                          onClick={() => commitEdit(item.id)}
+                          disabled={busy || !draftText.trim()}
+                          onClick={() => void commitEdit(item.id)}
                           data-testid={`proposal-save-edit-${item.id}`}
                         >
                           <Check className="ui-icon-xs" aria-hidden="true" />
@@ -555,7 +702,7 @@ export function Step2ProposalReview({
                             type="button"
                             variant="primary"
                             size="sm"
-                            disabled={item.regenerating || busy}
+                            disabled={item.regenerating || busy || generatingMissing}
                             onClick={() => onRegenerateProposal(item.id)}
                             data-testid={`proposal-generate-now-btn-${item.id}`}
                           >
@@ -573,6 +720,7 @@ export function Step2ProposalReview({
                             type="button"
                             variant="outline"
                             size="sm"
+                            disabled={busy}
                             onClick={() => startEditing(item)}
                           >
                             <Pencil className="ui-icon-xs" aria-hidden="true" />
@@ -605,7 +753,12 @@ export function Step2ProposalReview({
                     </div>
                   ) : null}
 
-                  {unsupported ? (
+                  {generated &&
+                  item.status !== "excluded" &&
+                  (unsupported ||
+                    stale ||
+                    item.verification === "UNVERIFIED" ||
+                    item.approvable === false) ? (
                     <div
                       className="cm-unsupported-callout"
                       role="note"
@@ -613,9 +766,15 @@ export function Step2ProposalReview({
                     >
                       <ShieldAlert className="ui-icon-sm" aria-hidden="true" />
                       <div>
-                        <strong>과장 방지 차단 (근거 미확인 항목 포함):</strong>{" "}
-                        {unsupportedAtoms[0]?.blockReason ??
-                          "원문 근거와 일치하지 않는 표현이 포함되어 있습니다. 문구를 직접 수정하거나 AI 재생성으로 다듬어 주세요."}
+                        <strong>
+                          {stale
+                            ? "근거 재검증 필요 (STALE):"
+                            : "과장 방지 차단 (근거 미확인 항목 포함):"}
+                        </strong>{" "}
+                        {blockingAtoms[0]?.blockReason ??
+                          (stale
+                            ? "연결된 핵심 사실(Fact)이 변경되어 재검증이 필요합니다. 문구를 수정 저장하거나 'AI 재생성'으로 다시 검증해 주세요."
+                            : "원문 근거와 일치하지 않는 표현이 포함되어 있습니다. 문구를 직접 수정하거나 AI 재생성으로 다듬어 주세요.")}
                       </div>
                     </div>
                   ) : null}
@@ -652,7 +811,7 @@ export function Step2ProposalReview({
                             type="button"
                             variant="ghost"
                             size="sm"
-                            disabled={isEditing || item.status === "excluded"}
+                            disabled={busy || isEditing || item.status === "excluded"}
                             onClick={() => startEditing(item)}
                             data-testid={`proposal-edit-btn-${item.id}`}
                           >
@@ -665,6 +824,7 @@ export function Step2ProposalReview({
                               type="button"
                               variant="ghost"
                               size="sm"
+                              disabled={busy || item.status === "excluded"}
                               onClick={() => onUndoProposalEdit(item.id)}
                               data-testid={`proposal-undo-btn-${item.id}`}
                             >
@@ -678,7 +838,10 @@ export function Step2ProposalReview({
                             variant="ghost"
                             size="sm"
                             disabled={
-                              item.regenerating || item.status === "excluded"
+                              busy ||
+                              generatingMissing ||
+                              item.regenerating ||
+                              item.status === "excluded"
                             }
                             onClick={() => onRegenerateProposal(item.id)}
                             data-testid={`proposal-regen-btn-${item.id}`}
@@ -707,6 +870,7 @@ export function Step2ProposalReview({
                             type="button"
                             variant="outline"
                             size="sm"
+                            disabled={busy}
                             onClick={() => onRestoreProposal(item.id)}
                             data-testid={`proposal-restore-btn-${item.id}`}
                           >
@@ -719,6 +883,7 @@ export function Step2ProposalReview({
                               type="button"
                               variant="ghost"
                               size="sm"
+                              disabled={busy}
                               onClick={() => onExcludeProposal(item.id)}
                               data-testid={`proposal-exclude-btn-${item.id}`}
                             >
@@ -731,7 +896,7 @@ export function Step2ProposalReview({
                                 variant="primary"
                                 size="sm"
                                 disabled={!confirmable || busy}
-                                onClick={() => onConfirmProposal(item.id)}
+                                onClick={() => requestConfirmSingle(item)}
                                 data-testid={`proposal-confirm-btn-${item.id}`}
                               >
                                 <Check className="ui-icon-xs" aria-hidden="true" />
@@ -751,7 +916,7 @@ export function Step2ProposalReview({
       )}
 
       {!isInspectingCompleted &&
-      selectedProposalIds.length === 0 &&
+      visibleSelectedProposals.length === 0 &&
       counts.confirmed > 0 ? (
         <div className="cm-step-bottom-cta">
           <span>
@@ -761,6 +926,7 @@ export function Step2ProposalReview({
           <Button
             type="button"
             variant="primary"
+            disabled={busy}
             onClick={onAdvanceToFinal}
             data-testid="step-2-bottom-advance-btn"
           >
@@ -772,14 +938,74 @@ export function Step2ProposalReview({
 
       {!isInspectingCompleted ? (
         <FloatingBulkActionBar
-          selectedCount={selectedProposalIds.length}
+          selectedCount={visibleSelectedProposals.length}
+          eligibleConfirmCount={eligibleConfirmSelectedCount}
           unsupportedSelectedCount={nonConfirmableSelectedCount}
-          onBulkConfirm={onBulkConfirm}
+          onBulkConfirm={requestBulkConfirm}
           onBulkExclude={onBulkExclude}
           onClearSelection={onClearSelection}
           busy={busy}
         />
       ) : null}
+
+      {/* CLAIM-09: Explicit acknowledgment before approving USER_CONFIRMED / MIXED claims */}
+      <Dialog
+        open={pendingUserConfirmedAck !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingUserConfirmedAck(null);
+        }}
+      >
+        <DialogContent data-testid="user-confirmed-ack-modal">
+          <DialogHeader>
+            <DialogTitle>
+              <AlertTriangle className="ui-icon-sm" aria-hidden="true" />
+              사용자 확인(USER_CONFIRMED) 근거 포함 승인 확인
+            </DialogTitle>
+            <DialogDescription>
+              선택한 항목 중{" "}
+              {pendingUserConfirmedAck?.kind === "bulk"
+                ? `${pendingUserConfirmedAck.count}건`
+                : "1건"}
+              은 원문 코드 직접 일치(SOURCE_VERIFIED)가 아닌 사용자 확인 사실 또는
+              메타데이터 기반 문장입니다. 내보내기 시 <code>ALLOW_USER_CONFIRMED</code>{" "}
+              정책이 적용되며, 원문 직접 근거 없이 사용자 확인 사실이 포함됨을
+              인지하고 승인합니다.
+            </DialogDescription>
+          </DialogHeader>
+          {pendingUserConfirmedAck && pendingUserConfirmedAck.titles.length > 0 ? (
+            <ul className="cm-event-detail-list">
+              {pendingUserConfirmedAck.titles.map((t, idx) => (
+                <li key={`${t}_${idx}`}>{t}</li>
+              ))}
+            </ul>
+          ) : null}
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button type="button" variant="outline">
+                취소
+              </Button>
+            </DialogClose>
+            <Button
+              type="button"
+              variant="primary"
+              disabled={busy}
+              onClick={() => {
+                const pending = pendingUserConfirmedAck;
+                setPendingUserConfirmedAck(null);
+                if (!pending) return;
+                if (pending.kind === "single") {
+                  onConfirmProposal(pending.proposalId);
+                } else {
+                  onBulkConfirm();
+                }
+              }}
+              data-testid="confirm-user-confirmed-ack-btn"
+            >
+              인지하고 승인
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </section>
   );
 }

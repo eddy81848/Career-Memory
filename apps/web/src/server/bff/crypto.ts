@@ -18,6 +18,7 @@ const AES_GCM_TAG_BYTES = 16;
 export const SESSION_COOKIE_AAD = "cm_session_v1";
 export const PKCE_COOKIE_AAD = "cm_pkce_v1";
 export const AI_CONFIG_COOKIE_AAD = "cm_ai_cfg_v1";
+export const PIPELINE_STATE_COOKIE_AAD = "cm_pipe_v1";
 
 export type AiProviderId = "gemini" | "groq" | "cerebras" | "openai";
 
@@ -45,6 +46,23 @@ export interface AiConfigEnvelope {
   consent_acknowledged: true;
   user_sub: string;
   updated_at: string; // ISO-8601 UTC
+}
+
+export interface PipelineRepoStateEntry {
+  step: 1 | 2 | 3 | 4;
+  force_regenerate: boolean;
+  /** Max PostgreSQL claim updated_at before rollback (strictly `>` filter); null = no filter. */
+  claims_after: string | null;
+  /** Max PostgreSQL export created_at before rollback (strictly `>` filter); null = no filter. */
+  exports_after: string | null;
+  updated_at: string;
+}
+
+export interface PipelineStateEnvelope {
+  user_sub: string;
+  active_repo_id: string | null;
+  repos: Record<string, PipelineRepoStateEntry>;
+  updated_at: string;
 }
 
 export interface SessionEnvelope {
@@ -190,6 +208,87 @@ export function isValidAiConfigEnvelope(
     obj.updated_at.trim().length > 0 &&
     !Number.isNaN(Date.parse(obj.updated_at))
   );
+}
+
+const SAFE_REPO_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
+export const MAX_PIPELINE_STATE_REPOS = 8;
+
+function isValidIsoTimestampOrNull(value: unknown): value is string | null {
+  if (value === null) return true;
+  if (typeof value !== "string" || value.length === 0 || value.length > 64) {
+    return false;
+  }
+  return !Number.isNaN(Date.parse(value));
+}
+
+export function isValidPipelineRepoStateEntry(
+  value: unknown
+): value is PipelineRepoStateEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return (
+    (obj.step === 1 || obj.step === 2 || obj.step === 3 || obj.step === 4) &&
+    typeof obj.force_regenerate === "boolean" &&
+    isValidIsoTimestampOrNull(obj.claims_after) &&
+    isValidIsoTimestampOrNull(obj.exports_after) &&
+    typeof obj.updated_at === "string" &&
+    obj.updated_at.length > 0 &&
+    obj.updated_at.length <= 64 &&
+    !Number.isNaN(Date.parse(obj.updated_at))
+  );
+}
+
+export function isValidPipelineStateEnvelope(
+  value: unknown
+): value is PipelineStateEnvelope {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (
+    typeof obj.user_sub !== "string" ||
+    obj.user_sub.trim().length === 0 ||
+    typeof obj.updated_at !== "string" ||
+    obj.updated_at.length === 0 ||
+    obj.updated_at.length > 64 ||
+    Number.isNaN(Date.parse(obj.updated_at))
+  ) {
+    return false;
+  }
+  if (
+    obj.active_repo_id !== null &&
+    (typeof obj.active_repo_id !== "string" ||
+      !SAFE_REPO_ID_RE.test(obj.active_repo_id))
+  ) {
+    return false;
+  }
+  if (!obj.repos || typeof obj.repos !== "object" || Array.isArray(obj.repos)) {
+    return false;
+  }
+  const entries = Object.entries(obj.repos as Record<string, unknown>);
+  if (entries.length > MAX_PIPELINE_STATE_REPOS) return false;
+  for (const [repoId, entry] of entries) {
+    if (!SAFE_REPO_ID_RE.test(repoId)) return false;
+    if (!isValidPipelineRepoStateEntry(entry)) return false;
+  }
+  return true;
+}
+
+export function encryptPipelineStateCookie(
+  state: PipelineStateEnvelope,
+  secret: string
+): string {
+  return encryptEnvelope(state, secret, PIPELINE_STATE_COOKIE_AAD);
+}
+
+export function decryptPipelineStateCookie(
+  rawCookieValue: string | null | undefined,
+  secret: string
+): PipelineStateEnvelope | null {
+  const parsed = decryptEnvelope(
+    rawCookieValue,
+    secret,
+    PIPELINE_STATE_COOKIE_AAD
+  );
+  return isValidPipelineStateEnvelope(parsed) ? parsed : null;
 }
 
 export function encryptSessionCookie(

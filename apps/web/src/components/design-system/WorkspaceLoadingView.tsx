@@ -20,11 +20,25 @@ export function WorkspaceLoadingView({
   onRetry,
 }: WorkspaceLoadingViewProps) {
   const [showSlowHint, setShowSlowHint] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [retryEpoch, setRetryEpoch] = useState(0);
 
   useEffect(() => {
+    setShowSlowHint(false);
     const timer = window.setTimeout(() => setShowSlowHint(true), 6_000);
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [retryEpoch]);
+
+  const handleRetryClick = async () => {
+    if (!onRetry || retrying) return;
+    setRetrying(true);
+    setRetryEpoch((n) => n + 1);
+    try {
+      await onRetry();
+    } finally {
+      setRetrying(false);
+    }
+  };
 
   return (
     <div
@@ -34,7 +48,7 @@ export function WorkspaceLoadingView({
     >
       <header className="cm-topbar">
         <div className="cm-topbar__left">
-          <span className="cm-brand-btn" aria-label="Career Memory">
+          <span className="cm-brand-btn">
             <BrandMark size={20} />
             <span>Career Memory</span>
           </span>
@@ -67,9 +81,13 @@ export function WorkspaceLoadingView({
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={onRetry}
+                  disabled={retrying}
+                  onClick={() => void handleRetryClick()}
                 >
-                  <RefreshCw className="ui-icon-xs" aria-hidden="true" />
+                  <RefreshCw
+                    className={`ui-icon-xs ${retrying ? "ui-spin" : ""}`}
+                    aria-hidden="true"
+                  />
                   다시 확인
                 </Button>
               ) : null}

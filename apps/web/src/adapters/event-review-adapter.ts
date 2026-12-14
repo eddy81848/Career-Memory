@@ -136,6 +136,11 @@ export interface EventReviewAdapter {
     input: RejectWorkEventInput
   ): Promise<EventReviewResult<WorkEventDetailResponse>>;
 
+  /** Restore excluded (제외 복원) -> POST /v1/work-events/{id}/actions/reopen */
+  reopenWorkEvent?(
+    input: RejectWorkEventInput
+  ): Promise<EventReviewResult<WorkEventDetailResponse>>;
+
   /** Split (범위 분할) -> POST /v1/work-events/{id}/actions/split */
   splitWorkEvent(
     input: SplitWorkEventInput

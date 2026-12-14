@@ -264,7 +264,9 @@ export function normalizeFactSummary(
 export function normalizeFactSupportItem(raw: unknown): FactSupportItem {
   const obj = asRecord(raw) ?? {};
   const supportMeta = asRecord(obj.support_metadata) ?? {};
-  const locator = normalizeLocator(obj.locator ?? supportMeta.locator);
+  const locator = normalizeLocator(
+    obj.locator ?? supportMeta.locator ?? supportMeta.verified_locator
+  );
   return {
     support_id:
       typeof obj.support_id === "string"
@@ -657,7 +659,12 @@ export function normalizeExportDetail(raw: unknown): ExportDetailResponse {
       const cObj = asRecord(rawClaim);
       if (!cObj) continue;
       const cid = typeof cObj.claim_id === "string" ? cObj.claim_id : "";
-      const cver = typeof cObj.claim_version === "number" ? cObj.claim_version : 1;
+      const cver =
+        typeof cObj.claim_version === "number"
+          ? cObj.claim_version
+          : typeof cObj.version === "number"
+            ? cObj.version
+            : 1;
       const cverif = (typeof cObj.computed_verification === "string"
         ? cObj.computed_verification
         : "SOURCE_VERIFIED") as ComputedVerification;
@@ -1400,7 +1407,8 @@ export class FetchClaimReviewHttpTransport implements ClaimReviewAdapter {
       },
       body: {
         expected_version: input.expected_version,
-        ...(input.expected_support_graph_epoch !== undefined
+        ...(typeof input.expected_support_graph_epoch === "string" &&
+        /^sha256:[0-9a-f]{64}$/.test(input.expected_support_graph_epoch)
           ? {
               expected_support_graph_epoch: input.expected_support_graph_epoch,
             }

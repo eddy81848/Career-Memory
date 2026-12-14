@@ -223,16 +223,15 @@ export class HttpDevLogsAdapter implements DevLogsAdapter {
                 },
               };
             }
-            this.sessionResolved = true;
-            if (payload.authenticated && payload.session?.workspace_id) {
-              this.cachedWorkspaceId = payload.session.workspace_id;
+            if (payload.authenticated === true) {
+              this.sessionResolved = true;
+              if (payload.session?.workspace_id) {
+                this.cachedWorkspaceId = payload.session.workspace_id;
+              }
             }
-          } else {
-            this.sessionResolved = true;
           }
         } catch {
-          this.sessionResolved = true;
-          // Proceed without workspace binding; server-side Cloudflare Access gate enforces auth.
+          // Do not latch sessionResolved on transient network/503 failure; retry next call.
         }
       } else {
         this.sessionResolved = true;

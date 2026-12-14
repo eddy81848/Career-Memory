@@ -980,7 +980,7 @@ describe("Round 4 Track A — BFF Encrypted HttpOnly AI Config & Proxy Header In
 
       expect(res.status).toBe(200);
       const cookies = getSetCookies(res);
-      expect(cookies).toHaveLength(2);
+      expect(cookies).toHaveLength(3);
       expect(
         cookies.some(
           (c) => c.includes("__Host-cm_session=;") && c.includes("Max-Age=0")
@@ -989,6 +989,11 @@ describe("Round 4 Track A — BFF Encrypted HttpOnly AI Config & Proxy Header In
       expect(
         cookies.some(
           (c) => c.includes("cm_ai_cfg=;") && c.includes("Max-Age=0")
+        )
+      ).toBe(true);
+      expect(
+        cookies.some(
+          (c) => c.includes("__Host-cm_pipe=;") && c.includes("Max-Age=0")
         )
       ).toBe(true);
     });

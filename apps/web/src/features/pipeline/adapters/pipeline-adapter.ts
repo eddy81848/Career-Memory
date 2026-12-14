@@ -112,6 +112,7 @@ export interface ProposalMutationPatch {
   verification?: ProposalItem["verification"];
   atoms?: ProposalItem["atoms"];
   status?: ProposalItem["status"];
+  approvable?: boolean;
 }
 
 export interface BulkProposalMutationResult {
@@ -132,7 +133,26 @@ export interface EditProposalResult {
   supportGraphEpoch?: string | number;
   verification?: ProposalItem["verification"];
   atoms?: ProposalItem["atoms"];
+  approvable?: boolean;
   reApproved?: boolean;
+  error?: string;
+}
+
+export interface DisconnectLlmResult {
+  ok: boolean;
+  llm?: LlmConnectionConfig;
+  error?: string;
+}
+
+export interface RefreshWorkEventsResult {
+  ok: boolean;
+  workEvents?: WorkEventSummaryItem[];
+  error?: string;
+}
+
+export interface RefreshRepositoriesResult {
+  ok: boolean;
+  repositories?: RepositoryCandidate[];
   error?: string;
 }
 
@@ -152,9 +172,10 @@ export interface PipelineAdapter {
     csrfToken: string | null;
   }): Promise<SaveAiConfigResult>;
 
-  disconnectLlmConfig(csrfToken: string | null): Promise<LlmConnectionConfig>;
+  disconnectLlmConfig(csrfToken: string | null): Promise<DisconnectLlmResult>;
 
   refreshRepositories(): Promise<RepositoryCandidate[]>;
+  refreshRepositoriesSafe?(): Promise<RefreshRepositoriesResult>;
 
   /** Step 1: One-time snapshot import + WorkEvent discovery (no premature LLM calls). */
   runRepositoryImport(
@@ -163,6 +184,7 @@ export interface PipelineAdapter {
 
   /** Step 2 (Notion Event Inbox): Refresh & inspect WorkEvents. */
   refreshWorkEvents(repoId: string): Promise<WorkEventSummaryItem[]>;
+  refreshWorkEventsSafe?(repoId: string): Promise<RefreshWorkEventsResult>;
   getWorkEventDetail(
     eventId: string
   ): Promise<{ ok: boolean; detail?: WorkEventDetailResponse; error?: string }>;
@@ -177,6 +199,9 @@ export interface PipelineAdapter {
     outcome: string | null;
   }): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }>;
   excludeWorkEvents(
+    events: WorkEventSummaryItem[]
+  ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }>;
+  restoreWorkEvents(
     events: WorkEventSummaryItem[]
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }>;
   splitWorkEvent(input: {
@@ -233,11 +258,48 @@ export interface PipelineAdapter {
     predicate: string;
     objectText: string;
     reason?: string;
-  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }>;
+  }): Promise<{
+    ok: boolean;
+    fact?: FactSummaryItem;
+    invalidatedClaimsCount?: number;
+    invalidatedClaimAtomsCount?: number;
+    error?: string;
+  }>;
   rejectFact(input: {
     fact: FactSummaryItem;
     reason: string;
-  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }>;
+  }): Promise<{
+    ok: boolean;
+    fact?: FactSummaryItem;
+    invalidatedClaimsCount?: number;
+    invalidatedClaimAtomsCount?: number;
+    error?: string;
+  }>;
+  refreshProposalForEvent?(
+    proposal: ProposalItem
+  ): Promise<{ ok: boolean; patch?: ProposalMutationPatch; error?: string }>;
+
+  /** Hosted HttpOnly BFF pipeline-state persistence (Zero Web Storage compliant). */
+  syncPipelineState?(input: {
+    repoId?: string;
+    step?: 1 | 2 | 3 | 4;
+    forceRegenerate?: boolean;
+    watermarkAction?: "snapshot_all" | "snapshot_exports" | "clear" | "preserve";
+    activeRepoId?: string | null;
+    deleteRepoId?: string;
+  }): Promise<{ ok: boolean; error?: string }>;
+
+  /** Download an existing READY export (triggers live Plan C EXPORT_DOWNLOAD refetch). */
+  downloadExport?(exportId: string): Promise<{
+    ok: boolean;
+    renderedContent?: string;
+    format?: ExportFileFormat;
+    error?: string;
+    errorCode?: string;
+  }>;
+
+  /** Delete an existing export artifact (DELETE /v1/exports/{id}). */
+  deleteExport?(exportId: string): Promise<{ ok: boolean; error?: string }>;
 
   /** Legacy combined entry kept for backwards test compatibility. */
   runRepositoryAnalysis(
@@ -248,7 +310,8 @@ export interface PipelineAdapter {
   getMemoryOpsAdapter(): MemoryOpsAdapter | null;
 
   confirmProposals(
-    proposals: ProposalItem[]
+    proposals: ProposalItem[],
+    options?: { acknowledgeUserConfirmed?: boolean }
   ): Promise<BulkProposalMutationResult>;
 
   editProposal(

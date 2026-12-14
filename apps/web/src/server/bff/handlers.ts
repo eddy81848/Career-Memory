@@ -27,6 +27,15 @@ import {
   type AiConfigEnvelope,
 } from "@/server/bff/ai-config";
 import {
+  buildClearPipelineStateCookieHeader,
+  buildEmptyPipelineStatePayload,
+  buildPipelineStateWirePayload,
+  buildSetPipelineStateCookieHeader,
+  mergePipelineStateEnvelope,
+  readPipelineStateForSession,
+  validateSavePipelineStateInput,
+} from "@/server/bff/pipeline-state";
+import {
   decodeJwtPayloadUnverified,
   decryptPkceCookie,
   decryptSessionCookie,
@@ -619,6 +628,7 @@ export async function handleAuthLogout(
     return jsonPrivateResponse({ authenticated: false }, 200, [
       buildClearSessionCookieHeader(config),
       buildClearAiConfigCookieHeader(config),
+      buildClearPipelineStateCookieHeader(config),
     ]);
   }
 
@@ -663,6 +673,7 @@ export async function handleAuthLogout(
   return jsonPrivateResponse({ authenticated: false }, 200, [
     buildClearSessionCookieHeader(config),
     buildClearAiConfigCookieHeader(config),
+    buildClearPipelineStateCookieHeader(config),
   ]);
 }
 
@@ -1400,6 +1411,193 @@ export async function handleDeleteAiConfig(
     },
     200,
     [buildClearAiConfigCookieHeader(config)],
+    { Vary: AI_CONFIG_VARY }
+  );
+}
+
+/**
+ * `GET /auth/pipeline-state` — Returns non-secret per-repository pipeline step
+ * & rollback watermarks bound to the active `cm_session` (Hosted Zero-Storage compliant).
+ */
+export async function handleGetPipelineState(
+  request: Request,
+  deps?: BffDependencies
+): Promise<Response> {
+  let resolved: ReturnType<typeof resolveDeps>;
+  try {
+    resolved = resolveDeps(deps);
+  } catch (err) {
+    return handleConfigError(err);
+  }
+  const { config } = resolved;
+
+  const { session } = readSessionFromRequest(request, config);
+  if (!session) {
+    return jsonPrivateResponse(buildEmptyPipelineStatePayload(), 200, [], {
+      Vary: AI_CONFIG_VARY,
+    });
+  }
+
+  const state = readPipelineStateForSession(request, config, session.user_sub);
+  if (!state) {
+    return jsonPrivateResponse(buildEmptyPipelineStatePayload(), 200, [], {
+      Vary: AI_CONFIG_VARY,
+    });
+  }
+
+  return jsonPrivateResponse(buildPipelineStateWirePayload(state), 200, [], {
+    Vary: AI_CONFIG_VARY,
+  });
+}
+
+/**
+ * `PUT /auth/pipeline-state` — Validates Origin + CSRF + active session and
+ * persists an encrypted HttpOnly `__Host-cm_pipe` / `cm_pipe` cookie containing
+ * ONLY opaque repo UUIDs, step numbers (1..4), and PostgreSQL server timestamps.
+ */
+export async function handleSavePipelineState(
+  request: Request,
+  deps?: BffDependencies
+): Promise<Response> {
+  let resolved: ReturnType<typeof resolveDeps>;
+  try {
+    resolved = resolveDeps(deps);
+  } catch (err) {
+    return handleConfigError(err);
+  }
+  const { config, nowSeconds } = resolved;
+
+  if (!verifyOriginAndFetchSite(request, config)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Cross-origin or invalid Origin header rejected.",
+      false
+    );
+  }
+
+  const { session, hadCookie } = readSessionFromRequest(request, config);
+  if (!session) {
+    return errorResponse(
+      401,
+      "SESSION_TERMINATED",
+      "Authentication session is missing or invalid.",
+      false,
+      hadCookie
+        ? [
+            buildClearSessionCookieHeader(config),
+            buildClearPipelineStateCookieHeader(config),
+          ]
+        : []
+    );
+  }
+
+  const providedCsrf = request.headers.get("x-csrf-token");
+  if (!verifySessionCsrfToken(config.cookieSecret, session, providedCsrf)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Missing or invalid X-CSRF-Token header.",
+      false
+    );
+  }
+
+  let rawBodyText = "";
+  try {
+    rawBodyText = await request.text();
+  } catch {
+    return errorResponse(
+      400,
+      "INVALID_REQUEST_BODY",
+      "요청 본문을 읽을 수 없습니다.",
+      false
+    );
+  }
+
+  const parsedInput = parseOptionalJsonObject(rawBodyText);
+  const validation = validateSavePipelineStateInput(parsedInput);
+  if (!validation.ok) {
+    return errorResponse(
+      400,
+      validation.error_code,
+      validation.message,
+      false
+    );
+  }
+
+  const existing = readPipelineStateForSession(request, config, session.user_sub);
+  const nowIso = new Date(nowSeconds() * 1000).toISOString();
+  const nextEnvelope = mergePipelineStateEnvelope(
+    existing,
+    validation,
+    session.user_sub,
+    nowIso
+  );
+
+  return jsonPrivateResponse(
+    {
+      ok: true,
+      ...buildPipelineStateWirePayload(nextEnvelope),
+    },
+    200,
+    [buildSetPipelineStateCookieHeader(nextEnvelope, config)],
+    { Vary: AI_CONFIG_VARY }
+  );
+}
+
+/**
+ * `DELETE /auth/pipeline-state` — Enforces Origin + CSRF and clears the
+ * encrypted `cm_pipe` cookie (`Max-Age=0`).
+ */
+export async function handleDeletePipelineState(
+  request: Request,
+  deps?: BffDependencies
+): Promise<Response> {
+  let resolved: ReturnType<typeof resolveDeps>;
+  try {
+    resolved = resolveDeps(deps);
+  } catch (err) {
+    return handleConfigError(err);
+  }
+  const { config } = resolved;
+
+  if (!verifyOriginAndFetchSite(request, config)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Cross-origin or missing Origin header rejected.",
+      false
+    );
+  }
+
+  const { session } = readSessionFromRequest(request, config);
+  const providedCsrf = request.headers.get("x-csrf-token");
+
+  if (!session) {
+    if (!providedCsrf || !providedCsrf.trim()) {
+      return errorResponse(
+        403,
+        "CSRF_VALIDATION_FAILED",
+        "Missing CSRF token.",
+        false
+      );
+    }
+  } else if (!verifySessionCsrfToken(config.cookieSecret, session, providedCsrf)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Invalid or missing CSRF token.",
+      false
+    );
+  }
+
+  return jsonPrivateResponse(
+    {
+      ok: true,
+      ...buildEmptyPipelineStatePayload(),
+    },
+    200,
+    [buildClearPipelineStateCookieHeader(config)],
     { Vary: AI_CONFIG_VARY }
   );
 }

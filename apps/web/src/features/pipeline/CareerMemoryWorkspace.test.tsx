@@ -114,6 +114,31 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     await user.click(screen.getByTestId("confirm-dissolve-btn"));
     await screen.findByTestId("work-event-card-evt_repo_cm_core_1");
 
+    // Split a PR work event into 2 PR_SEGMENT items -> modal MUST close & render both segments!
+    await user.click(screen.getByTestId("event-split-btn-evt_repo_cm_core_3"));
+    await screen.findByTestId("event-split-modal");
+    const splitTitleA = await screen.findByTestId("split-title-a-input");
+    const splitTitleB = screen.getByTestId("split-title-b-input");
+    await user.clear(splitTitleA);
+    await user.type(splitTitleA, "분할 테스트 파트 A");
+    await user.clear(splitTitleB);
+    await user.type(splitTitleB, "분할 테스트 파트 B");
+    await user.click(screen.getByTestId("confirm-split-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("event-split-modal")).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText("분할 테스트 파트 A")).toBeVisible();
+    expect(await screen.findByText("분할 테스트 파트 B")).toBeVisible();
+
+    // Exclude an event -> appears in "제외됨" tab -> Restore back to candidate!
+    await user.click(screen.getByTestId("event-exclude-btn-evt_repo_cm_core_1"));
+    expect(screen.getByTestId("event-filter-excluded")).toHaveTextContent("제외됨 1");
+    await user.click(screen.getByTestId("event-filter-excluded"));
+    const restoreEvBtn = await screen.findByTestId("event-restore-btn-evt_repo_cm_core_1");
+    await user.click(restoreEvBtn);
+    expect(screen.getByTestId("event-filter-excluded")).toHaveTextContent("제외됨 0");
+    await user.click(screen.getByTestId("event-filter-all"));
+
     // Confirm all candidate events and trigger paced AI Claim Generation -> Step 3
     await user.click(screen.getByTestId("event-confirm-all-candidates-btn"));
     await waitFor(() => {
@@ -241,7 +266,7 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
       screen.queryByTestId("rollback-confirm-modal")
     ).not.toBeInTheDocument();
 
-    // Click Step 2 in stepper -> shows Step 2 Event Curation immediately with ZERO modal!
+    // Step 2 inspect mode MUST be strictly read-only (no mutations or generate CTA)
     await user.click(
       screen.getByTestId("stepper-step-2").querySelector("button")!
     );
@@ -249,6 +274,25 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     expect(
       screen.queryByTestId("rollback-confirm-modal")
     ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("step-2-generate-claims-btn")
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("event-select-all-checkbox")
+    ).not.toBeInTheDocument();
+
+    // Step 3 inspect mode -> FactReviewDrawer MUST also be strictly read-only
+    await user.click(
+      screen.getByTestId("stepper-step-3").querySelector("button")!
+    );
+    const firstFactsBtn = screen.getAllByTestId(/^proposal-facts-btn-/)[0];
+    await user.click(firstFactsBtn);
+    await screen.findByTestId("fact-review-drawer");
+    expect(
+      screen.queryByTestId("fact-drawer-reextract-btn")
+    ).not.toBeInTheDocument();
+    expect(screen.queryAllByTestId(/^fact-edit-btn-/)).toHaveLength(0);
+    await user.click(screen.getByTestId("fact-drawer-close-btn"));
 
     // Click Step 1 in stepper -> shows Step 1 locked repo summary immediately with ZERO modal!
     await user.click(
@@ -335,5 +379,203 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
           : 0
       ).toBe(0);
     });
+  });
+
+  it("prevents off-screen repo lock, preserves Step 2 events after reload, blocks USER_COMPOSITE direct exclude, clears modal API key on close, and guards blank MemoryOps search", async () => {
+    const user = userEvent.setup();
+    const adapter1 = new DemoPipelineAdapter({
+      stepDelayMs: 5,
+      storage: memoryStorage,
+    });
+
+    const { unmount } = render(
+      <CareerMemoryWorkspace modeOverride="demo" adapter={adapter1} />
+    );
+
+    await user.click(await screen.findByTestId("demo-github-signin-btn"));
+    await screen.findByTestId("step-1-repo-select");
+
+    // 1. Filtering out all repos MUST disable lock CTA (cannot lock hidden repo)
+    const searchInput = screen.getByTestId("repo-search-input");
+    await user.type(searchInput, "definitely-no-such-repo-xyz");
+    expect(screen.getByTestId("confirm-lock-repo-btn")).toBeDisabled();
+    await user.clear(searchInput);
+    expect(screen.getByTestId("confirm-lock-repo-btn")).toBeEnabled();
+
+    // 2. ProfileSettingsModal MUST clear raw apiKeyInput when closed and reopened
+    await user.click(screen.getByTestId("topbar-llm-trigger"));
+    await screen.findByTestId("profile-settings-modal");
+    const keyInput = screen.getByTestId("llm-apikey-input") as HTMLInputElement;
+    await user.type(keyInput, "temporary-secret-key-12345");
+    expect(keyInput.value).toBe("temporary-secret-key-12345");
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("profile-settings-modal")
+      ).not.toBeInTheDocument();
+    });
+    await user.click(screen.getByTestId("topbar-llm-trigger"));
+    await screen.findByTestId("profile-settings-modal");
+    expect(
+      (screen.getByTestId("llm-apikey-input") as HTMLInputElement).value
+    ).toBe("");
+    await user.keyboard("{Escape}");
+
+    // 3. Complete Step 1 -> reload at Step 2 -> Step 2 confirm MUST NOT wipe workEvents!
+    await user.click(screen.getByTestId("confirm-lock-repo-btn"));
+    await screen.findByTestId("step-2-event-curation");
+    const initialCardCount = screen.getAllByTestId(/^work-event-card-/).length;
+    expect(initialCardCount).toBeGreaterThanOrEqual(3);
+
+    unmount();
+    const adapter2 = new DemoPipelineAdapter({
+      stepDelayMs: 5,
+      storage: memoryStorage,
+    });
+    render(<CareerMemoryWorkspace modeOverride="demo" adapter={adapter2} />);
+    await screen.findByTestId("step-2-event-curation");
+
+    // Merge first 2 events after reload -> verifies demoEventsByRepo was hydrated AND USER_COMPOSITE hides direct Exclude
+    const checkboxes = screen.getAllByTestId(/^event-checkbox-/);
+    await user.click(checkboxes[0]);
+    await user.click(checkboxes[1]);
+    await user.click(screen.getByTestId("event-bulk-merge-btn"));
+    await screen.findByTestId("event-merge-modal");
+    await user.click(screen.getByTestId("confirm-merge-btn"));
+
+    await waitFor(() => {
+      const compCards = screen
+        .getAllByTestId(/^work-event-card-/)
+        .filter((el) => el.getAttribute("data-anchor-mode") === "USER_COMPOSITE");
+      expect(compCards.length).toBe(1);
+      const compId = compCards[0]
+        .getAttribute("data-testid")!
+        .replace("work-event-card-", "");
+      // Single Exclude button MUST NOT appear on USER_COMPOSITE
+      expect(
+        screen.queryByTestId(`event-exclude-btn-${compId}`)
+      ).not.toBeInTheDocument();
+    });
+
+    // Selecting ONLY the USER_COMPOSITE MUST disable bulk exclude
+    const compCard = screen
+      .getAllByTestId(/^work-event-card-/)
+      .find((el) => el.getAttribute("data-anchor-mode") === "USER_COMPOSITE")!;
+    const compId = compCard
+      .getAttribute("data-testid")!
+      .replace("work-event-card-", "");
+    await user.click(screen.getByTestId(`event-checkbox-${compId}`));
+    expect(screen.getByTestId("event-bulk-exclude-btn")).toBeDisabled();
+
+    // 4. MemoryOpsView MUST disable blank search submit & include FACT entity filter
+    await user.click(screen.getByTestId("topbar-memory-ops-btn"));
+    await screen.findByTestId("memory-ops-view");
+    expect(screen.getByTestId("memory-search-submit-btn")).toBeDisabled();
+    expect(screen.getByRole("option", { name: "핵심 Fact" })).toBeInTheDocument();
+  });
+
+  it("verifies Step 2 Edit/PAO rendering/expanded detail auto-refetch/search/exclude+bulk-restore counts, Step 3 search & CLAIM-09 USER_CONFIRMED ack, and Step 4 policy selector", async () => {
+    const user = userEvent.setup();
+    const adapter = new DemoPipelineAdapter({
+      stepDelayMs: 5,
+      storage: memoryStorage,
+    });
+
+    render(<CareerMemoryWorkspace modeOverride="demo" adapter={adapter} />);
+    await user.click(await screen.findByTestId("demo-github-signin-btn"));
+    await screen.findByTestId("step-1-repo-select");
+    await user.click(screen.getByTestId("confirm-lock-repo-btn"));
+    await screen.findByTestId("step-2-event-curation");
+
+    // 1. Expand detail -> Edit title + Problem/Action/Outcome -> Detail auto-refetches cleanly (no error!) and PAO renders on card
+    await user.click(screen.getByTestId("event-detail-toggle-evt_repo_cm_core_1"));
+    await screen.findByTestId("event-detail-panel-evt_repo_cm_core_1");
+    await user.click(screen.getByTestId("event-edit-btn-evt_repo_cm_core_1"));
+    const titleInput = screen.getByTestId("event-edit-title-evt_repo_cm_core_1");
+    await user.clear(titleInput);
+    await user.type(titleInput, "편집된 HMAC 게이트웨이 작업");
+    await user.type(screen.getByPlaceholderText("해결하려던 과제"), "세션 위변조 취약점 제거");
+    await user.type(screen.getByPlaceholderText("수행한 핵심 작업"), "HMAC-SHA256 이중 검증 구현");
+    await user.type(screen.getByPlaceholderText("관측된 결과"), "보안 테스트 100% 통과");
+    await user.click(screen.getByTestId("event-save-edit-evt_repo_cm_core_1"));
+
+    expect(await screen.findByTestId("event-pao-evt_repo_cm_core_1")).toHaveTextContent(
+      "세션 위변조 취약점 제거"
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("event-detail-panel-evt_repo_cm_core_1")
+      ).not.toHaveTextContent("상세 정보를 불러오지 못했습니다.");
+    });
+
+    // 2. Search matches edited PAO text cleanly
+    const evSearch = screen.getByTestId("event-search-input");
+    await user.type(evSearch, "위변조 취약점");
+    expect(screen.getAllByTestId(/^work-event-card-/)).toHaveLength(1);
+    await user.clear(evSearch);
+
+    // 3. Exclude reduces "전체" count by 1 and increases "제외됨" count by 1, then Bulk Restore in "제외됨" tab restores both counts
+    const allCountBefore = screen.getByTestId("event-filter-all").textContent;
+    const matchBefore = allCountBefore?.match(/전체\s+(\d+)/);
+    const totalBefore = Number(matchBefore?.[1] ?? 0);
+    expect(totalBefore).toBeGreaterThanOrEqual(4);
+
+    await user.click(screen.getByTestId("event-exclude-btn-evt_repo_cm_core_1"));
+    expect(screen.getByTestId("event-filter-all")).toHaveTextContent(
+      `전체 ${totalBefore - 1}`
+    );
+    expect(screen.getByTestId("event-filter-excluded")).toHaveTextContent("제외됨 1");
+
+    await user.click(screen.getByTestId("event-filter-excluded"));
+    await user.click(screen.getByTestId("event-checkbox-evt_repo_cm_core_1"));
+    await user.click(await screen.findByTestId("event-bulk-restore-btn"));
+    expect(screen.getByTestId("event-filter-excluded")).toHaveTextContent("제외됨 0");
+    expect(screen.getByTestId("event-filter-all")).toHaveTextContent(
+      `전체 ${totalBefore}`
+    );
+    await user.click(screen.getByTestId("event-filter-all"));
+
+    // 4. Advance to Step 3 -> Search proposals + verify CLAIM-09 USER_CONFIRMED ack dialog
+    await user.click(screen.getByTestId("event-confirm-all-candidates-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("step-2-generate-claims-btn")).toBeEnabled();
+    });
+    await user.click(screen.getByTestId("step-2-generate-claims-btn"));
+    await screen.findByTestId("step-2-proposal-review");
+
+    const propSearch = screen.getByTestId("proposal-search-input");
+    await user.type(propSearch, "HMAC");
+    expect(screen.getAllByTestId(/^proposal-card-/).length).toBeGreaterThanOrEqual(1);
+    await user.clear(propSearch);
+
+    // Quick confirm all SOURCE_VERIFIED -> skips USER_CONFIRMED (prop_repo_cm_core_3)
+    await user.click(screen.getByTestId("quick-confirm-all-verified-btn"));
+    expect(
+      screen.getByTestId("proposal-confirmed-badge-prop_repo_cm_core_1")
+    ).toBeVisible();
+    expect(
+      screen.queryByTestId("proposal-confirmed-badge-prop_repo_cm_core_3")
+    ).not.toBeInTheDocument();
+
+    // Clicking confirm on USER_CONFIRMED item opens explicit CLAIM-09 acknowledgment dialog!
+    await user.click(screen.getByTestId("proposal-confirm-btn-prop_repo_cm_core_3"));
+    await screen.findByTestId("user-confirmed-ack-modal");
+    await user.click(screen.getByTestId("confirm-user-confirmed-ack-btn"));
+    expect(
+      await screen.findByTestId("proposal-confirmed-badge-prop_repo_cm_core_3")
+    ).toBeVisible();
+
+    // 5. Step 4: Policy selector toggles between SOURCE_VERIFIED_ONLY and ALLOW_USER_CONFIRMED
+    await user.click(screen.getByTestId("step-2-advance-btn"));
+    await screen.findByTestId("step-3-final-result");
+    const policySelect = screen.getByTestId(
+      "final-export-policy-select"
+    ) as HTMLSelectElement;
+    expect(policySelect.value).toBe("ALLOW_USER_CONFIRMED");
+    await user.selectOptions(policySelect, "SOURCE_VERIFIED_ONLY");
+    expect(policySelect.value).toBe("SOURCE_VERIFIED_ONLY");
+    await user.click(screen.getByTestId("final-export-md-btn"));
+    const receiptsCard = await screen.findByTestId("export-receipts-card");
+    expect(receiptsCard).toHaveTextContent("SOURCE_VERIFIED_ONLY");
   });
 });

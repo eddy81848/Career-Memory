@@ -56,7 +56,7 @@ export interface ProfileSettingsModalProps {
     model: string;
     apiKey: string;
   }) => Promise<SaveAiConfigResult>;
-  onDisconnectLlm: () => Promise<void>;
+  onDisconnectLlm: () => Promise<{ ok: boolean; error?: string } | void>;
   onSignOut: () => Promise<void>;
 }
 
@@ -111,9 +111,7 @@ export function ProfileSettingsModal({
     availableModels?: string[];
   } | null>(null);
 
-  // Sync internal modal form state with live hydrated LLM status whenever the modal opens or config changes
-  useEffect(() => {
-    if (!open) return;
+  const resetFormFromLlm = (nextShowEdit: boolean) => {
     const nextProvider = llm.provider ?? "gemini";
     const nextPreset =
       presets.find((p) => p.provider === nextProvider) ?? presets[0];
@@ -123,6 +121,33 @@ export function ProfileSettingsModal({
         ? llm.model
         : nextPreset.default_model
     );
+    setApiKeyInput("");
+    setShowKey(false);
+    setConsentPublicSend(llm.consentAcknowledged);
+    setConsentProviderPolicy(llm.consentAcknowledged);
+    setShowEditForm(nextShowEdit);
+    setErrorState(null);
+  };
+
+  // Security & sync: clear raw API key & showKey immediately on close, and sync with live status on open
+  useEffect(() => {
+    if (!open) {
+      setApiKeyInput("");
+      setShowKey(false);
+      setErrorState(null);
+      return;
+    }
+    const nextProvider = llm.provider ?? "gemini";
+    const nextPreset =
+      presets.find((p) => p.provider === nextProvider) ?? presets[0];
+    setSelectedProvider(nextProvider);
+    setModelInput(
+      llm.provider === nextProvider && llm.model
+        ? llm.model
+        : nextPreset.default_model
+    );
+    setApiKeyInput("");
+    setShowKey(false);
     setConsentPublicSend(llm.consentAcknowledged);
     setConsentProviderPolicy(llm.consentAcknowledged);
     setShowEditForm(!llm.configured);
@@ -133,6 +158,8 @@ export function ProfileSettingsModal({
     setSelectedProvider(providerId);
     const preset = presets.find((p) => p.provider === providerId);
     if (preset) setModelInput(preset.default_model);
+    setApiKeyInput("");
+    setShowKey(false);
     setErrorState(null);
   };
 
@@ -155,12 +182,25 @@ export function ProfileSettingsModal({
 
     setSubmitting(true);
     setErrorState(null);
-    const result = await onSaveLlm({
-      provider: selectedProvider,
-      model: modelInput.trim() || currentPreset.default_model,
-      apiKey: apiKeyInput.trim(),
-    });
-    setSubmitting(false);
+    let result: SaveAiConfigResult;
+    try {
+      result = await onSaveLlm({
+        provider: selectedProvider,
+        model: modelInput.trim() || currentPreset.default_model,
+        apiKey: apiKeyInput.trim(),
+      });
+    } catch (err) {
+      setErrorState({
+        code: "SAVE_FAILED",
+        message:
+          err instanceof Error
+            ? err.message
+            : "LLM 연결 검증 요청 중 오류가 발생했습니다.",
+      });
+      return;
+    } finally {
+      setSubmitting(false);
+    }
 
     if (!result.ok) {
       setErrorState({
@@ -171,8 +211,9 @@ export function ProfileSettingsModal({
       return;
     }
 
-    // Security: clear raw API key immediately from React memory
+    // Security: clear raw API key & visibility immediately from React memory
     setApiKeyInput("");
+    setShowKey(false);
     setShowEditForm(false);
   };
 
@@ -319,13 +360,27 @@ export function ProfileSettingsModal({
                         Key {llm.keyHint}
                       </Badge>
                     ) : null}
-                    {llm.latencyMs ? (
+                    {llm.latencyMs != null ? (
                       <Badge tone="neutral" className="mono">
                         응답 {llm.latencyMs}ms
                       </Badge>
                     ) : null}
                     <Badge tone="neutral">HttpOnly 암호화 쿠키 보호</Badge>
                   </div>
+
+                  {errorState ? (
+                    <div
+                      className="cm-error-callout"
+                      role="alert"
+                      data-testid="llm-error-callout"
+                    >
+                      <AlertCircle className="ui-icon-sm" aria-hidden="true" />
+                      <div className="cm-error-callout__body">
+                        <p className="cm-error-callout__title">{errorState.code}</p>
+                        <p className="cm-error-callout__msg">{errorState.message}</p>
+                      </div>
+                    </div>
+                  ) : null}
 
                   <div className="cm-settings-footer-row">
                     <Button
@@ -335,9 +390,29 @@ export function ProfileSettingsModal({
                       disabled={disconnecting}
                       onClick={async () => {
                         setDisconnecting(true);
-                        await onDisconnectLlm();
-                        setDisconnecting(false);
-                        setShowEditForm(true);
+                        setErrorState(null);
+                        try {
+                          const res = await onDisconnectLlm();
+                          if (res && !res.ok) {
+                            setErrorState({
+                              code: "DISCONNECT_FAILED",
+                              message:
+                                res.error ?? "AI 연결 해제 요청에 실패했습니다.",
+                            });
+                            return;
+                          }
+                          resetFormFromLlm(true);
+                        } catch (err) {
+                          setErrorState({
+                            code: "DISCONNECT_FAILED",
+                            message:
+                              err instanceof Error
+                                ? err.message
+                                : "AI 연결 해제 요청에 실패했습니다.",
+                          });
+                        } finally {
+                          setDisconnecting(false);
+                        }
                       }}
                       data-testid="llm-disconnect-btn"
                     >
@@ -349,7 +424,7 @@ export function ProfileSettingsModal({
                         type="button"
                         variant="outline"
                         size="sm"
-                        onClick={() => setShowEditForm(true)}
+                        onClick={() => resetFormFromLlm(true)}
                         data-testid="llm-change-key-btn"
                       >
                         키 · 모델 변경
@@ -415,7 +490,10 @@ export function ProfileSettingsModal({
                       type="text"
                       className="cm-input mono"
                       value={modelInput}
-                      onChange={(e) => setModelInput(e.target.value)}
+                      onChange={(e) => {
+                        setModelInput(e.target.value);
+                        if (errorState) setErrorState(null);
+                      }}
                       data-testid="llm-model-input"
                     />
                     <div className="cm-chip-row">
@@ -464,7 +542,10 @@ export function ProfileSettingsModal({
                         spellCheck={false}
                         className="cm-input cm-input--with-icon mono"
                         value={apiKeyInput}
-                        onChange={(e) => setApiKeyInput(e.target.value)}
+                        onChange={(e) => {
+                          setApiKeyInput(e.target.value);
+                          if (errorState) setErrorState(null);
+                        }}
                         placeholder="API 키 입력 (검증 후 입력란 즉시 비움)"
                         data-testid="llm-apikey-input"
                       />
@@ -499,7 +580,10 @@ export function ProfileSettingsModal({
                       <input
                         type="checkbox"
                         checked={consentPublicSend}
-                        onChange={(e) => setConsentPublicSend(e.target.checked)}
+                        onChange={(e) => {
+                          setConsentPublicSend(e.target.checked);
+                          if (errorState) setErrorState(null);
+                        }}
                         data-testid="llm-consent-transmission"
                       />
                       <span>
@@ -511,9 +595,10 @@ export function ProfileSettingsModal({
                       <input
                         type="checkbox"
                         checked={consentProviderPolicy}
-                        onChange={(e) =>
-                          setConsentProviderPolicy(e.target.checked)
-                        }
+                        onChange={(e) => {
+                          setConsentProviderPolicy(e.target.checked);
+                          if (errorState) setErrorState(null);
+                        }}
                         data-testid="llm-consent-policy"
                       />
                       <span>
@@ -577,7 +662,7 @@ export function ProfileSettingsModal({
                         type="button"
                         variant="outline"
                         size="sm"
-                        onClick={() => setShowEditForm(false)}
+                        onClick={() => resetFormFromLlm(false)}
                       >
                         취소
                       </Button>

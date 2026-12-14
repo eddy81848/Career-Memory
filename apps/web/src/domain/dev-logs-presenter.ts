@@ -260,17 +260,21 @@ export function computeWaterfallLayout(
     slowestSpan = null;
   }
 
+  const summaryLatencyMs = safeNonNegative(bottleneckSummary?.slowest_latency_ms);
+  const useSummaryFallback = !slowestSpan && summaryLatencyMs > 0;
   const slowestSpanId =
-    slowestSpan?.span_id ?? bottleneckSummary?.slowest_span_id ?? null;
+    slowestSpan?.span_id ??
+    (useSummaryFallback ? (bottleneckSummary?.slowest_span_id ?? null) : null);
   const slowestSpanName =
-    slowestSpan?.span_name ?? bottleneckSummary?.slowest_span_name ?? null;
+    slowestSpan?.span_name ??
+    (useSummaryFallback ? (bottleneckSummary?.slowest_span_name ?? null) : null);
   const slowestStageCategory =
     slowestSpan?.stage_category ??
-    bottleneckSummary?.slowest_stage_category ??
-    null;
+    (useSummaryFallback
+      ? (bottleneckSummary?.slowest_stage_category ?? null)
+      : null);
   const slowestLatencyMs =
-    slowestSpan?.latency_ms ??
-    safeNonNegative(bottleneckSummary?.slowest_latency_ms);
+    slowestSpan?.latency_ms ?? (useSummaryFallback ? summaryLatencyMs : 0);
   const slowestSharePercent =
     totalDurationMs > 0
       ? Math.min(100, (slowestLatencyMs / totalDurationMs) * 100)
@@ -381,14 +385,14 @@ export function sortWaterfallRows(
       (a, b) =>
         b.span.latency_ms - a.span.latency_ms ||
         a.span.offset_ms - b.span.offset_ms ||
-        a.span.span_name.localeCompare(b.span.span_name)
+        (a.span.span_name ?? "").localeCompare(b.span.span_name ?? "")
     );
   }
   return copy.sort(
     (a, b) =>
       a.span.offset_ms - b.span.offset_ms ||
-      a.span.started_at.localeCompare(b.span.started_at) ||
-      a.span.span_name.localeCompare(b.span.span_name)
+      (a.span.started_at ?? "").localeCompare(b.span.started_at ?? "") ||
+      (a.span.span_name ?? "").localeCompare(b.span.span_name ?? "")
   );
 }
 

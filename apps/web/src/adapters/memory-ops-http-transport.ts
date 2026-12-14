@@ -543,12 +543,15 @@ export class FetchMemoryOpsHttpTransport implements MemoryOpsAdapter {
     }
 
     let response: Response;
+    let rawBody: string;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${params.path}`, {
         method: params.method,
         headers,
         body: encodedBody,
+        cache: "no-store",
       });
+      rawBody = await response.text();
     } catch (err) {
       const detail =
         err instanceof Error ? err.message : "Network request failed";
@@ -564,7 +567,6 @@ export class FetchMemoryOpsHttpTransport implements MemoryOpsAdapter {
     }
 
     const meta = extractMeta(response);
-    const rawBody = await response.text();
 
     if (!response.ok) {
       return {
@@ -599,6 +601,21 @@ export class FetchMemoryOpsHttpTransport implements MemoryOpsAdapter {
   public async searchMemory(
     query: SearchQueryInput
   ): Promise<MemoryOpsResult<SearchResponse>> {
+    assertNoProjectIdInRecord(
+      query as unknown as Record<string, unknown>
+    );
+    if (typeof query.q !== "string" || !query.q.trim()) {
+      return {
+        ok: false,
+        error: {
+          kind: "request_rejected",
+          httpStatus: 422,
+          code: "INVALID_SEARCH_QUERY",
+          message: "검색어를 입력해 주세요.",
+          retryable: false,
+        },
+      };
+    }
     const searchParams = buildSafeSearchQueryParams(
       query as SearchQueryInput & Record<string, unknown>
     );

@@ -688,19 +688,32 @@ class ByokLlmPipelineService:
                 )
 
                 for idx, cand in enumerate(prepared_candidates):
-                    v_entry = val_map.get(idx, {})
-                    raw_stype = str(v_entry.get("support_type", "DIRECT")).strip().upper()
-                    raw_dec = str(
-                        v_entry.get("promotion_decision", FactPromotionDecision.PROMOTE_SUPPORTED.value)
-                    ).strip().upper()
-                    try:
-                        support_type = SupportType(raw_stype)
-                    except ValueError:
-                        support_type = SupportType.DIRECT
-                    try:
-                        decision = FactPromotionDecision(raw_dec)
-                    except ValueError:
-                        decision = FactPromotionDecision.PROMOTE_SUPPORTED
+                    v_entry = val_map.get(idx)
+                    if not isinstance(v_entry, Mapping):
+                        # Fail-closed: if Stage 2B omitted this candidate, never promote to SUPPORTED.
+                        support_type = SupportType.CONTEXT
+                        decision = FactPromotionDecision.DEFER_REVIEW
+                    else:
+                        raw_stype = str(v_entry.get("support_type", "CONTEXT")).strip().upper()
+                        raw_dec = str(
+                            v_entry.get(
+                                "promotion_decision", FactPromotionDecision.DEFER_REVIEW.value
+                            )
+                        ).strip().upper()
+                        try:
+                            support_type = SupportType(raw_stype)
+                        except ValueError:
+                            support_type = SupportType.CONTEXT
+                        try:
+                            decision = FactPromotionDecision(raw_dec)
+                        except ValueError:
+                            decision = FactPromotionDecision.DEFER_REVIEW
+                    # Never write a DIRECT fact_support when Stage 2B deferred review.
+                    if (
+                        decision is not FactPromotionDecision.PROMOTE_SUPPORTED
+                        and support_type is SupportType.DIRECT
+                    ):
+                        support_type = SupportType.CONTEXT
 
                     if (
                         decision is FactPromotionDecision.REJECT_UNSUPPORTED
@@ -782,7 +795,9 @@ class ByokLlmPipelineService:
                     persisted_fact_ids.append(fid)
 
                     support_meta: dict[str, Any] = {
+                        "locator": dict(cand["locator"]),
                         "verified_locator": dict(cand["locator"]),
+                        "revision_content_hash": str(uinfo["revision_hash"]),
                         "extractor_run_id": extractor_run_id,
                         "validator_run_id": validator_run_id,
                         "checked_at": format_utc_timestamp(ts),
@@ -2161,7 +2176,16 @@ class ByokLlmPipelineService:
         try:
             stype = SupportType(raw_stype)
         except ValueError:
-            stype = SupportType.DIRECT
+            return (
+                {
+                    "ordinal": atom.ordinal,
+                    "atom_type": atom.atom_type.value,
+                    "status": ClaimAtomStatus.UNSUPPORTED.value,
+                    "fact_bindings": [],
+                    "unsupported_reason": "INVALID_VALIDATOR_SUPPORT_TYPE",
+                },
+                [],
+            )
 
         raw_fids = llm_entry.get("fact_ids")
         matched_fids: list[str] = []

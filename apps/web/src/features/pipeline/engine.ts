@@ -203,6 +203,10 @@ export function hasUnsupportedAtoms(proposal: ProposalItem): boolean {
   return proposal.atoms.some((atom) => atom.status === "UNSUPPORTED");
 }
 
+export function hasStaleAtoms(proposal: ProposalItem): boolean {
+  return proposal.atoms.some((atom) => atom.status === "STALE");
+}
+
 export function isProposalGenerated(proposal: ProposalItem): boolean {
   if (
     proposal.claimGenerationState === "not_generated" ||
@@ -218,7 +222,10 @@ export function isProposalConfirmable(proposal: ProposalItem): boolean {
   return (
     proposal.status !== "excluded" &&
     isProposalGenerated(proposal) &&
-    !hasUnsupportedAtoms(proposal)
+    proposal.approvable !== false &&
+    proposal.verification !== "UNVERIFIED" &&
+    !hasUnsupportedAtoms(proposal) &&
+    !hasStaleAtoms(proposal)
   );
 }
 
@@ -250,7 +257,7 @@ export function computeProjectProgressPercent(project: PipelineProject): number 
   }
   if (project.currentStep === 2) {
     if (project.analysis.phase === "running" && project.analysis.stageMode === "generate") {
-      return Math.min(66, 45 + Math.round(project.analysis.percent * 0.21));
+      return Math.min(68, 60 + Math.round(project.analysis.percent * 0.08));
     }
     const activeEvents = project.workEvents.filter((e) => e.status !== "REJECTED");
     if (activeEvents.length === 0) return 35;
@@ -258,7 +265,7 @@ export function computeProjectProgressPercent(project: PipelineProject): number 
     return Math.min(60, 35 + Math.round((confirmedEvents / activeEvents.length) * 25));
   }
   if (project.analysis.phase === "running") {
-    return Math.min(32, 12 + Math.round(project.analysis.percent * 0.2));
+    return Math.min(34, 20 + Math.round(project.analysis.percent * 0.14));
   }
   return project.lockedRepository ? 20 : 8;
 }
@@ -340,6 +347,7 @@ export type PipelineAction =
         projects: PipelineProject[];
         activeProjectId: string | null;
         view?: "hub" | "pipeline" | "memory-ops";
+        routePath?: string;
       };
     }
   | {
@@ -398,6 +406,7 @@ export type PipelineAction =
     }
   | {
       type: "COMPLETE_IMPORT";
+      projectId?: string;
       payload: {
         phase: "succeeded" | "partial" | "partial_with_limit";
         syncRunId: string | null;
@@ -410,6 +419,7 @@ export type PipelineAction =
     }
   | {
       type: "SET_WORK_EVENTS";
+      projectId?: string;
       workEvents: WorkEventSummaryItem[];
       clearSelection?: boolean;
       bannerNotice?: WorkspaceBannerNotice | null;
@@ -433,7 +443,9 @@ export type PipelineAction =
     }
   | {
       type: "MERGE_GENERATED_PROPOSALS";
+      projectId?: string;
       proposals: ProposalItem[];
+      phase?: "succeeded" | "partial" | "partial_with_limit";
       warningMessage?: string | null;
       nowIso?: string;
     }
@@ -444,10 +456,12 @@ export type PipelineAction =
     }
   | {
       type: "UPDATE_ANALYSIS_PROGRESS";
+      projectId?: string;
       patch: Partial<AnalysisRunState>;
     }
   | {
       type: "COMPLETE_ANALYSIS";
+      projectId?: string;
       payload: {
         phase: "succeeded" | "partial" | "partial_with_limit";
         syncRunId: string | null;
@@ -460,6 +474,7 @@ export type PipelineAction =
     }
   | {
       type: "FAIL_ANALYSIS";
+      projectId?: string;
       payload: {
         phase: "failed" | "rate_limited";
         errorCode: string;
@@ -525,6 +540,7 @@ export type PipelineAction =
       claimVersion?: number;
       supportGraphEpoch?: string | number;
       atoms?: ProposalItem["atoms"];
+      approvable?: boolean;
       nowIso?: string;
       reason?: string;
     }
@@ -536,9 +552,11 @@ export type PipelineAction =
       supportGraphEpoch?: string | number;
       verification?: ProposalVerificationLevel;
       atoms?: ProposalItem["atoms"];
+      approvable?: boolean;
     }
   | {
       type: "APPLY_SERVER_PROPOSAL_UPDATES";
+      projectId?: string;
       updates: Array<{
         proposalId: string;
         claimId?: string | null;
@@ -547,6 +565,7 @@ export type PipelineAction =
         verification?: ProposalVerificationLevel;
         atoms?: ProposalItem["atoms"];
         status?: ProposalItem["status"];
+        approvable?: boolean;
       }>;
       clearSelectionIds?: string[];
       bannerNotice?: WorkspaceBannerNotice | null;
@@ -554,11 +573,13 @@ export type PipelineAction =
     }
   | {
       type: "SET_PROPOSAL_REGENERATING";
+      projectId?: string;
       proposalId: string;
       regenerating: boolean;
     }
   | {
       type: "APPLY_REGENERATED_PROPOSAL";
+      projectId?: string;
       proposalId: string;
       updated: Partial<ProposalItem> & { claimText: string };
       nowIso?: string;
@@ -581,6 +602,11 @@ export type PipelineAction =
       type: "ADD_EXPORT_RECEIPT";
       receipt: ExportReceipt;
       nowIso?: string;
+    }
+  | {
+      type: "REMOVE_EXPORT_RECEIPT";
+      exportId: string;
+      nowIso?: string;
     };
 
 function updateActiveProject(
@@ -593,6 +619,23 @@ function updateActiveProject(
   return {
     ...state,
     projects: state.projects.map((p) => (p.id === active.id ? updated : p)),
+  };
+}
+
+function updateProjectById(
+  state: PipelineWorkspaceState,
+  projectId: string | undefined,
+  updater: (project: PipelineProject) => PipelineProject
+): PipelineWorkspaceState {
+  if (!projectId) {
+    return updateActiveProject(state, updater);
+  }
+  const target = state.projects.find((p) => p.id === projectId);
+  if (!target) return state;
+  const updated = updater(target);
+  return {
+    ...state,
+    projects: state.projects.map((p) => (p.id === projectId ? updated : p)),
   };
 }
 
@@ -613,14 +656,15 @@ export function pipelineReducer(
         projects,
         activeProjectId,
         view,
+        routePath,
       } = action.payload;
 
+      let resolvedActiveId = activeProjectId;
       let resolvedProjects = projects.map((p) => ({
         ...p,
-        // Auto-Resume always opens directly at the project's actual progress step
+        // Auto-Resume opens directly at the project's actual progress step unless a deep-link route targets a completed step
         viewingStep: p.currentStep,
       }));
-      let resolvedActiveId = activeProjectId;
 
       if (resolvedProjects.length === 0) {
         const created = createNewPipelineProject({
@@ -634,6 +678,16 @@ export function pipelineReducer(
         !resolvedProjects.some((p) => p.id === resolvedActiveId)
       ) {
         resolvedActiveId = resolvedProjects[0].id;
+      }
+
+      if (routePath === "/event-review" || routePath === "/claim-review") {
+        const targetStep: PipelineStepId =
+          routePath === "/event-review" ? 2 : 3;
+        resolvedProjects = resolvedProjects.map((p) =>
+          p.id === resolvedActiveId && p.currentStep >= targetStep
+            ? { ...p, viewingStep: targetStep }
+            : p
+        );
       }
 
       return {
@@ -908,7 +962,7 @@ export function pipelineReducer(
 
     case "COMPLETE_IMPORT": {
       const now = action.payload.nowIso ?? new Date().toISOString();
-      const base = updateActiveProject(state, (project) => ({
+      const base = updateProjectById(state, action.projectId, (project) => ({
         ...project,
         currentStep: 2,
         viewingStep: 2,
@@ -954,8 +1008,9 @@ export function pipelineReducer(
 
     case "SET_WORK_EVENTS": {
       const now = action.nowIso ?? new Date().toISOString();
+      const targetId = action.projectId ?? state.activeProjectId ?? undefined;
       const validIds = new Set(action.workEvents.map((e) => e.event_id));
-      const base = updateActiveProject(state, (project) => ({
+      const base = updateProjectById(state, targetId, (project) => ({
         ...project,
         workEvents: action.workEvents,
         selectedWorkEventIds: action.clearSelection
@@ -1002,6 +1057,7 @@ export function pipelineReducer(
           bannerNotice: null,
         },
         (project) => {
+          if (!project.lockedRepository) return project;
           const logs = createDefaultGenerationLogs().map((log, idx) =>
             idx === 0
               ? { ...log, status: "running" as const, timestamp: now }
@@ -1010,7 +1066,7 @@ export function pipelineReducer(
           return {
             ...project,
             currentStep: Math.max(project.currentStep, 2) as PipelineStepId,
-            viewingStep: Math.max(project.currentStep, 2) as PipelineStepId,
+            viewingStep: 2,
             analysis: {
               ...project.analysis,
               stageMode: "generate",
@@ -1034,7 +1090,7 @@ export function pipelineReducer(
     case "MERGE_GENERATED_PROPOSALS": {
       const now = action.nowIso ?? new Date().toISOString();
       const byEventId = new Map(action.proposals.map((p) => [p.eventId, p]));
-      const base = updateActiveProject(state, (project) => {
+      const base = updateProjectById(state, action.projectId, (project) => {
         const existingEventIds = new Set<string>();
         const merged = project.proposals.map((existing) => {
           existingEventIds.add(existing.eventId);
@@ -1051,16 +1107,26 @@ export function pipelineReducer(
             merged.push(p);
           }
         }
+        const generatedCount = merged.filter(isProposalGenerated).length;
+        const stillHasUngenerated = merged.some(
+          (p) => p.status !== "excluded" && !isProposalGenerated(p)
+        );
+        const resolvedPhase =
+          action.phase ??
+          (action.warningMessage || stillHasUngenerated
+            ? "partial"
+            : "succeeded");
         return {
           ...project,
           proposals: merged,
           analysis: {
             ...project.analysis,
-            phase: "succeeded",
-            processingStatus: "COMPLETED",
+            phase: resolvedPhase,
+            processingStatus:
+              resolvedPhase === "succeeded" ? "COMPLETED" : "PARTIAL",
             percent: 100,
             finishedAt: now,
-            generatedProposalCount: merged.filter(isProposalGenerated).length,
+            generatedProposalCount: generatedCount,
           },
           updatedAt: now,
         };
@@ -1074,7 +1140,13 @@ export function pipelineReducer(
           },
         };
       }
-      return base;
+      return {
+        ...base,
+        bannerNotice: {
+          tone: "success",
+          message: `${action.proposals.filter(isProposalGenerated).length}건의 AI 성과 문장을 생성했습니다.`,
+        },
+      };
     }
 
     case "START_ANALYSIS": {
@@ -1119,7 +1191,7 @@ export function pipelineReducer(
     }
 
     case "UPDATE_ANALYSIS_PROGRESS": {
-      return updateActiveProject(state, (project) => ({
+      return updateProjectById(state, action.projectId, (project) => ({
         ...project,
         analysis: {
           ...project.analysis,
@@ -1131,7 +1203,7 @@ export function pipelineReducer(
     case "COMPLETE_ANALYSIS": {
       const now = action.payload.nowIso ?? new Date().toISOString();
       const generatedCount = action.payload.proposals.filter(isProposalGenerated).length;
-      const base = updateActiveProject(state, (project) => ({
+      const base = updateProjectById(state, action.projectId, (project) => ({
         ...project,
         currentStep: 3,
         viewingStep: 3,
@@ -1182,14 +1254,19 @@ export function pipelineReducer(
 
     case "FAIL_ANALYSIS": {
       const now = action.payload.nowIso ?? new Date().toISOString();
-      return updateActiveProject(state, (project) => {
+      return updateProjectById(state, action.projectId, (project) => {
         const failStep: PipelineStepId =
           project.analysis.stageMode === "generate" && project.workEvents.length > 0
             ? 2
             : 1;
+        const nextCurrentStep = (
+          project.currentStep > failStep && project.proposals.length > 0
+            ? project.currentStep
+            : failStep
+        ) as PipelineStepId;
         return {
           ...project,
-          currentStep: failStep,
+          currentStep: nextCurrentStep,
           viewingStep: failStep,
           analysis: {
             ...project.analysis,
@@ -1207,10 +1284,35 @@ export function pipelineReducer(
     }
 
     case "CANCEL_ANALYSIS": {
-      return updateActiveProject(state, (project) => ({
-        ...project,
-        analysis: createIdleAnalysisState(),
-      }));
+      return updateActiveProject(state, (project) => {
+        if (
+          project.analysis.stageMode === "generate" &&
+          project.workEvents.length > 0
+        ) {
+          return {
+            ...project,
+            viewingStep: Math.max(project.currentStep, 2) as PipelineStepId,
+            analysis: {
+              ...project.analysis,
+              stageMode: "import",
+              phase: "succeeded",
+              processingStatus: "COMPLETED",
+              percent: 100,
+              currentMessage: `${project.workEvents.length}건의 작업 단위(Work Event) 수집이 완료되었습니다.`,
+              importedEventCount: project.workEvents.length,
+              generatedProposalCount:
+                project.proposals.filter(isProposalGenerated).length,
+              errorCode: null,
+              errorMessage: null,
+              retryable: false,
+            },
+          };
+        }
+        return {
+          ...project,
+          analysis: createIdleAnalysisState(),
+        };
+      });
     }
 
     case "REQUEST_ROLLBACK": {
@@ -1268,6 +1370,28 @@ export function pipelineReducer(
               currentStep: 2,
               viewingStep: 2,
               highestCompletedStep: 1,
+              analysis: {
+                ...project.analysis,
+                stageMode: "import",
+                phase: project.workEvents.length > 0 ? "succeeded" : "idle",
+                processingStatus:
+                  project.workEvents.length > 0 ? "COMPLETED" : "PENDING",
+                percent: project.workEvents.length > 0 ? 100 : 0,
+                currentMessage:
+                  project.workEvents.length > 0
+                    ? `${project.workEvents.length}건의 작업 단위(Work Event) 수집이 완료되었습니다.`
+                    : "레포지토리를 선택하고 수집을 시작해 주세요.",
+                logs: createDefaultImportLogs().map((l) =>
+                  project.workEvents.length > 0
+                    ? { ...l, status: "completed" as const }
+                    : l
+                ),
+                importedEventCount: project.workEvents.length,
+                generatedProposalCount: 0,
+                errorCode: null,
+                errorMessage: null,
+                retryable: false,
+              },
               proposals: [],
               selectedProposalIds: [],
               finalizedAt: null,
@@ -1282,6 +1406,7 @@ export function pipelineReducer(
             currentStep: 3,
             viewingStep: 3,
             highestCompletedStep: 2,
+            selectedProposalIds: [],
             finalizedAt: null,
             exportReceipts: [],
             updatedAt: now,
@@ -1347,14 +1472,26 @@ export function pipelineReducer(
         };
       }
 
-      if (hasUnsupportedAtoms(target)) {
+      if (hasStaleAtoms(target)) {
+        return {
+          ...state,
+          bannerNotice: {
+            tone: "warning",
+            code: "STALE_CLAIM_BLOCKED",
+            message:
+              "연결된 사실(Fact) 또는 작업 범위가 변경되어 만료(STALE)된 항목입니다. 'AI 재생성' 또는 문구 수정 후 다시 컨펌해 주세요.",
+          },
+        };
+      }
+
+      if (!isProposalConfirmable(target)) {
         return {
           ...state,
           bannerNotice: {
             tone: "warning",
             code: "UNSUPPORTED_ATOM_BLOCKED",
             message:
-              "근거가 확인되지 않은(UNSUPPORTED) 주장이 포함되어 있어 바로 컨펌할 수 없습니다. 문구를 수정하거나 AI 재생성으로 다듬어 주세요.",
+              "근거가 확인되지 않은(UNSUPPORTED/UNVERIFIED) 주장이 포함되어 있어 바로 컨펌할 수 없습니다. 문구를 수정하거나 AI 재생성으로 다듬어 주세요.",
           },
         };
       }
@@ -1379,7 +1516,8 @@ export function pipelineReducer(
       const active = getActiveProject(state);
       if (!active) return state;
       let confirmedCount = 0;
-      let skippedUnsupported = 0;
+      let skippedBlocked = 0;
+      let skippedUserConfirmed = 0;
       let skippedUngenerated = 0;
 
       const nextProposals = active.proposals.map((p) => {
@@ -1388,8 +1526,14 @@ export function pipelineReducer(
           skippedUngenerated += 1;
           return p;
         }
-        if (hasUnsupportedAtoms(p)) {
-          skippedUnsupported += 1;
+        if (!isProposalConfirmable(p)) {
+          skippedBlocked += 1;
+          return p;
+        }
+        // CLAIM-09: 1-click "원문 검증됨 모두 컨펌" strictly approves SOURCE_VERIFIED claims only;
+        // USER_CONFIRMED / MIXED claims require explicit individual/bulk acknowledgment.
+        if (p.verification !== "SOURCE_VERIFIED") {
+          skippedUserConfirmed += 1;
           return p;
         }
         confirmedCount += 1;
@@ -1404,9 +1548,11 @@ export function pipelineReducer(
             message:
               skippedUngenerated > 0
                 ? `AI 미생성 항목 ${skippedUngenerated}건은 먼저 '미생성 항목 AI 생성'을 실행해 주세요.`
-                : skippedUnsupported > 0
-                  ? `근거 미확인 항목 ${skippedUnsupported}건은 문구 수정 후 컨펌할 수 있습니다.`
-                  : "이미 모든 검증된 항목이 컨펌되었습니다.",
+                : skippedUserConfirmed > 0
+                  ? `사용자 확인(USER_CONFIRMED) 항목 ${skippedUserConfirmed}건은 개별 확인 후 승인해 주세요.`
+                  : skippedBlocked > 0
+                    ? `근거 미확인·재검증 필요 항목 ${skippedBlocked}건은 문구 수정 또는 AI 재생성 후 컨펌할 수 있습니다.`
+                    : "이미 모든 원문 검증 항목이 컨펌되었습니다.",
           },
         };
       }
@@ -1414,7 +1560,12 @@ export function pipelineReducer(
       const now = new Date().toISOString();
       const skipNotes: string[] = [];
       if (skippedUngenerated > 0) skipNotes.push(`AI 미생성 ${skippedUngenerated}건 제외`);
-      if (skippedUnsupported > 0) skipNotes.push(`근거 미확인 ${skippedUnsupported}건 확인 필요`);
+      if (skippedUserConfirmed > 0) {
+        skipNotes.push(`사용자 확인 필요 ${skippedUserConfirmed}건 별도 승인 필요`);
+      }
+      if (skippedBlocked > 0) {
+        skipNotes.push(`근거 미확인·만료 ${skippedBlocked}건 확인 필요`);
+      }
       return {
         ...updateActiveProject(state, (project) => ({
           ...project,
@@ -1426,8 +1577,8 @@ export function pipelineReducer(
           tone: skipNotes.length > 0 ? "warning" : "success",
           message:
             skipNotes.length > 0
-              ? `검증된 ${confirmedCount}건 일괄 컨펌 완료 · ${skipNotes.join(", ")}.`
-              : `검증된 ${confirmedCount}건을 한 번에 컨펌했습니다.`,
+              ? `원문 검증 ${confirmedCount}건 일괄 컨펌 완료 · ${skipNotes.join(", ")}.`
+              : `원문 검증된 ${confirmedCount}건을 한 번에 컨펌했습니다.`,
         },
       };
     }
@@ -1442,7 +1593,8 @@ export function pipelineReducer(
 
       const nextProposals = active.proposals.map((p) => {
         if (!selectedSet.has(p.id)) return p;
-        if (!isProposalGenerated(p) || hasUnsupportedAtoms(p)) {
+        if (p.status === "confirmed" || p.status === "excluded") return p;
+        if (!isProposalConfirmable(p)) {
           blockedCount += 1;
           return p;
         }
@@ -1452,16 +1604,27 @@ export function pipelineReducer(
 
       const now = new Date().toISOString();
       const notice: WorkspaceBannerNotice =
-        blockedCount > 0
+        confirmedCount === 0 && blockedCount > 0
           ? {
               tone: "warning",
               code: "BULK_CONFIRM_PARTIAL_BLOCKED",
-              message: `${confirmedCount}건 일괄 컨펌 완료 · AI 미생성 또는 근거 미확인(UNSUPPORTED) 항목 ${blockedCount}건은 과장 방지 정책에 따라 제외되었습니다.`,
+              message: `선택한 항목 중 AI 미생성·근거 미확인·재검증 필요 항목 ${blockedCount}건은 과장 방지 정책에 따라 컨펌할 수 없습니다.`,
             }
-          : {
-              tone: "success",
-              message: `선택한 ${confirmedCount}건의 AI 제안을 일괄 컨펌했습니다.`,
-            };
+          : confirmedCount === 0
+            ? {
+                tone: "info",
+                message: "새로 컨펌할 대기 항목이 없습니다.",
+              }
+            : blockedCount > 0
+              ? {
+                  tone: "warning",
+                  code: "BULK_CONFIRM_PARTIAL_BLOCKED",
+                  message: `${confirmedCount}건 일괄 컨펌 완료 · AI 미생성·근거 미확인 항목 ${blockedCount}건은 과장 방지 정책에 따라 제외되었습니다.`,
+                }
+              : {
+                  tone: "success",
+                  message: `선택한 ${confirmedCount}건의 AI 제안을 일괄 컨펌했습니다.`,
+                };
 
       return {
         ...updateActiveProject(state, (project) => ({
@@ -1531,20 +1694,33 @@ export function pipelineReducer(
         ...project,
         proposals: project.proposals.map((p) => {
           if (p.id !== action.proposalId) return p;
-          if (p.claimText === trimmed) return p;
+          const textUnchanged = p.claimText === trimmed;
+          const serverMetadataChanged =
+            (action.claimId !== undefined && action.claimId !== p.claimId) ||
+            (action.claimVersion !== undefined &&
+              action.claimVersion !== p.claimVersion) ||
+            (action.supportGraphEpoch !== undefined &&
+              action.supportGraphEpoch !== p.supportGraphEpoch) ||
+            action.atoms !== undefined ||
+            action.approvable !== undefined;
+          if (textUnchanged && !serverMetadataChanged) return p;
 
+          const serverMarkedUnverified =
+            action.verification === "UNVERIFIED" || action.approvable === false;
           const resolvedAtoms =
             action.atoms !== undefined
               ? action.atoms
-              : p.atoms.map((a) =>
-                  a.status === "UNSUPPORTED"
-                    ? {
-                        ...a,
-                        status: "USER_CONFIRMED" as const,
-                        blockReason: null,
-                      }
-                    : a
-                );
+              : serverMarkedUnverified
+                ? p.atoms
+                : p.atoms.map((a) =>
+                    a.status === "UNSUPPORTED"
+                      ? {
+                          ...a,
+                          status: "USER_CONFIRMED" as const,
+                          blockReason: null,
+                        }
+                      : a
+                  );
           const resolvedVerification: ProposalVerificationLevel =
             action.verification ??
             (p.verification === "UNVERIFIED"
@@ -1552,6 +1728,21 @@ export function pipelineReducer(
               : p.verification === "SOURCE_VERIFIED"
                 ? "MIXED"
                 : p.verification);
+
+          const nextEditHistory =
+            !textUnchanged && p.claimText.trim().length > 0
+              ? [
+                  ...p.editHistory,
+                  {
+                    text: p.claimText,
+                    verification: p.verification,
+                    atoms: p.atoms,
+                    approvable: p.approvable,
+                    editedAt: now,
+                    reason: action.reason,
+                  },
+                ].slice(-10)
+              : p.editHistory;
 
           return {
             ...p,
@@ -1567,15 +1758,14 @@ export function pipelineReducer(
             userEdited: true,
             verification: resolvedVerification,
             atoms: resolvedAtoms,
-            editHistory: [
-              ...p.editHistory,
-              {
-                text: p.claimText,
-                verification: p.verification,
-                editedAt: now,
-                reason: action.reason,
-              },
-            ].slice(-10),
+            approvable:
+              action.approvable !== undefined
+                ? action.approvable
+                : resolvedVerification !== "UNVERIFIED" &&
+                  !resolvedAtoms.some(
+                    (a) => a.status === "UNSUPPORTED" || a.status === "STALE"
+                  ),
+            editHistory: nextEditHistory,
           };
         }),
         updatedAt: now,
@@ -1592,6 +1782,14 @@ export function pipelineReducer(
           }
           const lastSnapshot = p.editHistory[p.editHistory.length - 1];
           const remainingHistory = p.editHistory.slice(0, -1);
+          const restoredAtoms =
+            action.atoms !== undefined
+              ? action.atoms
+              : lastSnapshot.atoms !== undefined
+                ? lastSnapshot.atoms
+                : p.atoms;
+          const restoredVerification =
+            action.verification ?? lastSnapshot.verification;
           return {
             ...p,
             claimId: action.claimId !== undefined ? action.claimId : p.claimId,
@@ -1603,9 +1801,18 @@ export function pipelineReducer(
               action.supportGraphEpoch !== undefined
                 ? action.supportGraphEpoch
                 : p.supportGraphEpoch,
-            atoms: action.atoms !== undefined ? action.atoms : p.atoms,
+            atoms: restoredAtoms,
             claimText: lastSnapshot.text,
-            verification: action.verification ?? lastSnapshot.verification,
+            verification: restoredVerification,
+            approvable:
+              action.approvable !== undefined
+                ? action.approvable
+                : lastSnapshot.approvable !== undefined
+                  ? lastSnapshot.approvable
+                  : restoredVerification !== "UNVERIFIED" &&
+                    !restoredAtoms.some(
+                      (a) => a.status === "UNSUPPORTED" || a.status === "STALE"
+                    ),
             editHistory: remainingHistory,
             userEdited:
               remainingHistory.length > 0 ||
@@ -1622,7 +1829,7 @@ export function pipelineReducer(
         action.updates.map((u) => [u.proposalId, u])
       );
       const clearSet = new Set(action.clearSelectionIds ?? []);
-      const base = updateActiveProject(state, (project) => ({
+      const base = updateProjectById(state, action.projectId, (project) => ({
         ...project,
         proposals: project.proposals.map((p) => {
           const patch = updateMap.get(p.id);
@@ -1644,6 +1851,8 @@ export function pipelineReducer(
                 : p.verification,
             atoms: patch.atoms !== undefined ? patch.atoms : p.atoms,
             status: patch.status !== undefined ? patch.status : p.status,
+            approvable:
+              patch.approvable !== undefined ? patch.approvable : p.approvable,
           };
         }),
         selectedProposalIds:
@@ -1658,7 +1867,7 @@ export function pipelineReducer(
     }
 
     case "SET_PROPOSAL_REGENERATING": {
-      return updateActiveProject(state, (project) => ({
+      return updateProjectById(state, action.projectId, (project) => ({
         ...project,
         proposals: project.proposals.map((p) =>
           p.id === action.proposalId
@@ -1670,7 +1879,7 @@ export function pipelineReducer(
 
     case "APPLY_REGENERATED_PROPOSAL": {
       const now = action.nowIso ?? new Date().toISOString();
-      return updateActiveProject(state, (project) => ({
+      return updateProjectById(state, action.projectId, (project) => ({
         ...project,
         proposals: project.proposals.map((p) => {
           if (p.id !== action.proposalId) return p;
@@ -1680,6 +1889,8 @@ export function pipelineReducer(
                 {
                   text: p.claimText,
                   verification: p.verification,
+                  atoms: p.atoms,
+                  approvable: p.approvable,
                   editedAt: now,
                   reason: "AI 재생성 이전 버전",
                 },
@@ -1688,6 +1899,7 @@ export function pipelineReducer(
           return {
             ...p,
             ...action.updated,
+            userEdited: false,
             claimGenerationState: "generated",
             generationError: null,
             regenerating: false,
@@ -1745,6 +1957,17 @@ export function pipelineReducer(
       return updateActiveProject(state, (project) => ({
         ...project,
         exportReceipts: [action.receipt, ...project.exportReceipts].slice(0, 10),
+        updatedAt: now,
+      }));
+    }
+
+    case "REMOVE_EXPORT_RECEIPT": {
+      const now = action.nowIso ?? new Date().toISOString();
+      return updateActiveProject(state, (project) => ({
+        ...project,
+        exportReceipts: project.exportReceipts.filter(
+          (r) => r.exportId !== action.exportId
+        ),
         updatedAt: now,
       }));
     }

@@ -6,6 +6,7 @@ import { Button } from "@/components/ui";
 
 export interface FloatingBulkActionBarProps {
   selectedCount: number;
+  eligibleConfirmCount?: number;
   unsupportedSelectedCount: number;
   onBulkConfirm: () => void;
   onBulkExclude: () => void;
@@ -15,6 +16,7 @@ export interface FloatingBulkActionBarProps {
 
 export function FloatingBulkActionBar({
   selectedCount,
+  eligibleConfirmCount,
   unsupportedSelectedCount,
   onBulkConfirm,
   onBulkExclude,
@@ -22,6 +24,11 @@ export function FloatingBulkActionBar({
   busy = false,
 }: FloatingBulkActionBarProps) {
   if (selectedCount <= 0) return null;
+
+  const effectiveEligible =
+    eligibleConfirmCount !== undefined
+      ? eligibleConfirmCount
+      : Math.max(0, selectedCount - unsupportedSelectedCount);
 
   return (
     <div
@@ -36,7 +43,7 @@ export function FloatingBulkActionBar({
         </span>
         {unsupportedSelectedCount > 0 ? (
           <span className="cm-floating-bar__warn">
-            근거 미확인 {unsupportedSelectedCount}건은 컨펌 제외
+            미생성·근거 미확인 {unsupportedSelectedCount}건은 컨펌 제외
           </span>
         ) : null}
       </div>
@@ -46,9 +53,14 @@ export function FloatingBulkActionBar({
           type="button"
           variant="primary"
           size="sm"
-          disabled={busy}
+          disabled={busy || effectiveEligible <= 0}
           onClick={onBulkConfirm}
           data-testid="bulk-confirm-btn"
+          title={
+            effectiveEligible <= 0
+              ? "새로 컨펌할 수 있는 검증된 대기 항목이 없습니다."
+              : undefined
+          }
         >
           <CheckCheck className="ui-icon-xs" aria-hidden="true" />
           선택 항목 일괄 컨펌

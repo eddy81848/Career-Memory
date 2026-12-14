@@ -97,6 +97,7 @@ _ANCHOR_SCOPE_LIST_KEYS: tuple[str, ...] = (
     "hunk_ranges",
     "review_thread_ids",
     "content_unit_ids",
+    "source_object_ids",
 )
 
 
@@ -729,6 +730,16 @@ class RejectWorkEventRequest(BaseModel):
     idempotency_key: str | None = None
 
 
+class ReopenWorkEventRequest(BaseModel):
+    """POST /v1/work-events/{id}/actions/reopen request payload (UI Restore Excluded)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(..., ge=1)
+    reason: str | None = None
+    idempotency_key: str | None = None
+
+
 class SplitAnchorScopeInput(BaseModel):
     """Non-raw scope boundaries for a single SPLIT partition (accepts diff_hunks & hunk_ranges)."""
 
@@ -1012,6 +1023,7 @@ __all__ = [
     "PairwiseEventConstraintItem",
     "PairwiseEventConstraintRecord",
     "RejectWorkEventRequest",
+    "ReopenWorkEventRequest",
     "RelationSemanticsError",
     "ReviewActionHistoryItem",
     "SplitAnchorScopeInput",

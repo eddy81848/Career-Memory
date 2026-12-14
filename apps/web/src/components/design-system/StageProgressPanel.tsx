@@ -46,13 +46,22 @@ export function StageProgressPanel({
   const isError =
     analysis.phase === "failed" || analysis.phase === "rate_limited";
   const isRunning = analysis.phase === "running";
+  const isPartial =
+    analysis.phase === "partial" || analysis.phase === "partial_with_limit";
   const isImportStage = analysis.stageMode === "import";
+  const displayPercent = Math.max(
+    0,
+    Math.min(
+      100,
+      Math.round(Number.isFinite(analysis.percent) ? analysis.percent : 0)
+    )
+  );
 
   const progressTone = isError
     ? "danger"
-    : analysis.phase === "partial" || analysis.phase === "partial_with_limit"
+    : isPartial
       ? "warning"
-      : analysis.percent >= 100
+      : displayPercent >= 100
         ? "success"
         : "default";
 
@@ -63,7 +72,17 @@ export function StageProgressPanel({
           <div className="cm-progress-stage__header">
             <div className="cm-progress-stage__title-group">
               <div className="cm-progress-stage__badges">
-                <Badge tone={isError ? "danger" : isRunning ? "info" : "success"}>
+                <Badge
+                  tone={
+                    isError
+                      ? "danger"
+                      : isRunning
+                        ? "info"
+                        : isPartial
+                          ? "warning"
+                          : "success"
+                  }
+                >
                   {isRunning
                     ? isImportStage
                       ? "수집 진행 중"
@@ -72,7 +91,9 @@ export function StageProgressPanel({
                       ? "RATE_LIMITED"
                       : analysis.phase === "failed"
                         ? "실패"
-                        : "완료"}
+                        : isPartial
+                          ? "부분 완료"
+                          : "완료"}
                 </Badge>
                 <Badge tone="neutral">
                   후속 처리: {analysis.processingStatus}
@@ -87,9 +108,13 @@ export function StageProgressPanel({
                   ? isImportStage
                     ? "레포지토리 스냅샷 수집이 중단되었습니다"
                     : "AI 성과 문장 생성이 중단되었습니다"
-                  : isImportStage
-                    ? "GitHub 공개 활동 수집 및 작업 단위(Work Event) 구성 중"
-                    : "확정된 작업 단위에서 사실(Fact) 추출 및 AI 성과 초안 생성 중"}
+                  : isRunning
+                    ? isImportStage
+                      ? "GitHub 공개 활동 수집 및 작업 단위(Work Event) 구성 중"
+                      : "확정된 작업 단위에서 사실(Fact) 추출 및 AI 성과 초안 생성 중"
+                    : isImportStage
+                      ? "GitHub 공개 활동 수집이 완료되었습니다"
+                      : "AI 성과 초안 생성이 완료되었습니다"}
               </h2>
               <p
                 className="cm-progress-stage__status-text"
@@ -105,18 +130,29 @@ export function StageProgressPanel({
                 className="cm-progress-stage__percent mono"
                 data-testid="analysis-percent"
               >
-                {analysis.percent}%
+                {displayPercent}%
               </span>
               {isRunning ? (
                 <span className="cm-progress-stage__elapsed mono">
                   경과 {elapsedSec}초
                 </span>
               ) : null}
+              {isRunning && onCancel ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={onCancel}
+                  data-testid="analysis-cancel-btn"
+                >
+                  중단
+                </Button>
+              ) : null}
             </div>
           </div>
 
           <Progress
-            value={analysis.percent}
+            value={displayPercent}
             tone={progressTone}
             aria-label="레포지토리 분석 및 AI 초안 생성 진행률"
           />

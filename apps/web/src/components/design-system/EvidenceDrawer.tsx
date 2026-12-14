@@ -21,6 +21,7 @@ import {
   DialogTitle,
   Skeleton,
 } from "@/components/ui";
+import { sanitizeGithubActivityUrl } from "@/domain/event-review-presenter";
 import type {
   EphemeralEvidenceView,
   ProposalItem,
@@ -43,6 +44,14 @@ const RESOLUTION_LABELS: Record<
   REVISION_MISMATCH: {
     label: "원문 변경 감지 (REVISION_MISMATCH)",
     tone: "warning",
+  },
+  INVALID_LOCATOR: {
+    label: "위치 불일치 (INVALID_LOCATOR)",
+    tone: "danger",
+  },
+  DELETED: {
+    label: "원문 삭제됨 (DELETED)",
+    tone: "danger",
   },
   UNAVAILABLE: { label: "일시 조회 불가 (UNAVAILABLE)", tone: "warning" },
   POLICY_BLOCKED: { label: "정책 차단 (POLICY_BLOCKED)", tone: "danger" },
@@ -123,8 +132,11 @@ export function EvidenceDrawer({
                 </p>
               </div>
               <div>
-                <span className="cm-evidence-meta__label">확인 시각</span>
+                <span className="cm-evidence-meta__label">관측 / 확인 시각</span>
                 <p className="cm-evidence-meta__val mono">
+                  {evidence.observedAt
+                    ? `${new Date(evidence.observedAt).toLocaleDateString("ko-KR")} → `
+                    : ""}
                   {new Date(evidence.checkedAt).toLocaleTimeString("ko-KR")}
                 </p>
               </div>
@@ -250,9 +262,9 @@ export function EvidenceDrawer({
         ) : null}
 
         <DialogFooter>
-          {evidence?.sourceUrl ? (
+          {sanitizeGithubActivityUrl(evidence?.sourceUrl) ? (
             <a
-              href={evidence.sourceUrl}
+              href={sanitizeGithubActivityUrl(evidence?.sourceUrl)!}
               target="_blank"
               rel="noreferrer"
               className="ui-btn ui-btn--outline ui-btn--sm"

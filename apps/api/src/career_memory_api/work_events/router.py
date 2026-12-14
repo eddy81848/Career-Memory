@@ -37,6 +37,7 @@ from career_memory_api.work_events.models import (
     MergeWorkEventsRequest,
     MergeWorkEventsResponse,
     RejectWorkEventRequest,
+    ReopenWorkEventRequest,
     SplitWorkEventRequest,
     SplitWorkEventResponse,
     WorkEventCounts,
@@ -114,6 +115,16 @@ class WorkEventsMutationPort(Protocol):
         *,
         event_id: str,
         request: RejectWorkEventRequest,
+        idempotency_key_header: str | None = None,
+        if_match_header: str | None = None,
+    ) -> WorkEventDetailResponse: ...
+
+    def reopen_work_event(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        event_id: str,
+        request: ReopenWorkEventRequest,
         idempotency_key_header: str | None = None,
         if_match_header: str | None = None,
     ) -> WorkEventDetailResponse: ...
@@ -269,6 +280,28 @@ class InMemoryWorkEventsMutationService:
         *,
         event_id: str,
         request: RejectWorkEventRequest,
+        idempotency_key_header: str | None = None,
+        if_match_header: str | None = None,
+    ) -> WorkEventDetailResponse:
+        del access, event_id
+        resolve_idempotency_key(
+            header_key=idempotency_key_header, body_key=request.idempotency_key
+        )
+        if_match_ver = parse_if_match_version(if_match_header)
+        if if_match_ver is not None and if_match_ver != request.expected_version:
+            raise WorkEventError(
+                status_code=422,
+                code="VERSION_EXPECTATION_MISMATCH",
+                message="If-Match version does not match expected_version.",
+            )
+        raise WorkspaceResourceNotFoundError()
+
+    def reopen_work_event(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        event_id: str,
+        request: ReopenWorkEventRequest,
         idempotency_key_header: str | None = None,
         if_match_header: str | None = None,
     ) -> WorkEventDetailResponse:
@@ -851,6 +884,45 @@ def create_work_events_router(
         request_id = _resolve_request_id(request)
         detail = await run_in_threadpool(
             bound_mutation_service.reject_work_event,
+            access,
+            event_id=id,
+            request=parsed,
+            idempotency_key_header=idempotency_key,
+            if_match_header=if_match,
+        )
+        response.headers["Cache-Control"] = WORK_EVENTS_NO_STORE_HEADER
+        response.headers["X-Request-ID"] = request_id
+        response.headers["ETag"] = detail.etag
+        return detail
+
+    @router.post(
+        "/v1/work-events/{id}/actions/reopen",
+        status_code=200,
+        response_model=WorkEventDetailResponse,
+        include_in_schema=False,
+    )
+    async def reopen_work_event_route(
+        id: str,
+        request: Request,
+        response: Response,
+        idempotency_key: Annotated[
+            str | None,
+            Header(alias="Idempotency-Key"),
+        ] = None,
+        if_match: Annotated[
+            str | None,
+            Header(alias="If-Match"),
+        ] = None,
+        access: WorkspaceAccessContext = Depends(_get_access),
+    ) -> WorkEventDetailResponse:
+        assert_no_prohibited_project_id(dict(request.query_params))
+        raw = await _parse_json_object(request)
+        parsed: ReopenWorkEventRequest = _validate_mutation_body(
+            raw, ReopenWorkEventRequest, error_code="INVALID_REOPEN_REQUEST"
+        )
+        request_id = _resolve_request_id(request)
+        detail = await run_in_threadpool(
+            bound_mutation_service.reopen_work_event,
             access,
             event_id=id,
             request=parsed,

@@ -217,21 +217,33 @@ export function DevLogsApp({
         setLoadError(res.error);
         setJobs([]);
         setTotalCount(0);
+        setSelectedJobId(null);
+        setJobDetail(null);
         return;
       }
 
       setWorkspaceAuthError(null);
       setAccessDeniedError(null);
-      const filteredItems = filterDevJobs(res.data.items, currentFilter, now);
-      setJobs(filteredItems);
-      setTotalCount(filteredItems.length);
+      // In hosted/live modes trust server-side filtering & total_count (avoid client timestamp mismatch dropping jobs)
+      const isMockMode = adapter.mode === "mock";
+      const displayItems = isMockMode
+        ? filterDevJobs(res.data.items, currentFilter, now)
+        : res.data.items;
+      setJobs(displayItems);
+      setTotalCount(
+        isMockMode
+          ? displayItems.length
+          : typeof res.data.total_count === "number"
+            ? res.data.total_count
+            : displayItems.length
+      );
       setGeneratedAt(res.data.generated_at);
 
       setSelectedJobId((prev) => {
-        if (prev && filteredItems.some((item) => item.job_id === prev)) {
+        if (prev && displayItems.some((item) => item.job_id === prev)) {
           return prev;
         }
-        return filteredItems[0]?.job_id ?? null;
+        return displayItems[0]?.job_id ?? null;
       });
     },
     [adapter, resolveNow]
@@ -274,9 +286,11 @@ export function DevLogsApp({
 
   const handleCopyJson = useCallback(async (logId: string, jsonText: string) => {
     try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(jsonText);
+      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+        setCopiedStepId(null);
+        return;
       }
+      await navigator.clipboard.writeText(jsonText);
       setCopiedStepId(logId);
       setTimeout(() => {
         setCopiedStepId((current) => (current === logId ? null : current));

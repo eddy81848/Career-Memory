@@ -81,11 +81,16 @@ export function Step1RepoSelect({
     return Array.from(set);
   }, [repositories]);
 
+  const effectiveLang =
+    selectedLang !== "ALL" && languages.includes(selectedLang)
+      ? selectedLang
+      : "ALL";
+
   const filteredRepos = useMemo(() => {
     const q = query.trim().toLowerCase();
     return repositories.filter((repo) => {
       if (publicOnly && repo.visibility !== "public") return false;
-      if (selectedLang !== "ALL" && repo.primaryLanguage !== selectedLang) {
+      if (effectiveLang !== "ALL" && repo.primaryLanguage !== effectiveLang) {
         return false;
       }
       if (!q) return true;
@@ -95,16 +100,17 @@ export function Step1RepoSelect({
         repo.primaryLanguage.toLowerCase().includes(q)
       );
     });
-  }, [repositories, query, selectedLang, publicOnly]);
+  }, [repositories, query, effectiveLang, publicOnly]);
 
+  // Only allow locking a visible public repository from the currently filtered list
   const selectedRepo = useMemo(
     () =>
-      repositories.find(
+      filteredRepos.find(
         (r) => r.repoId === selectedRepoId && r.visibility === "public"
       ) ??
-      repositories.find((r) => r.visibility === "public") ??
+      filteredRepos.find((r) => r.visibility === "public") ??
       null,
-    [repositories, selectedRepoId]
+    [filteredRepos, selectedRepoId]
   );
 
   // =========================================================================
@@ -322,8 +328,11 @@ export function Step1RepoSelect({
           disabled={refreshing}
           onClick={async () => {
             setRefreshing(true);
-            await onRefreshRepos();
-            setRefreshing(false);
+            try {
+              await onRefreshRepos();
+            } finally {
+              setRefreshing(false);
+            }
           }}
         >
           <RefreshCw
@@ -377,7 +386,7 @@ export function Step1RepoSelect({
         <div className="cm-chip-row">
           <button
             type="button"
-            className={`cm-chip ${selectedLang === "ALL" ? "cm-chip--active" : ""}`}
+            className={`cm-chip ${effectiveLang === "ALL" ? "cm-chip--active" : ""}`}
             onClick={() => setSelectedLang("ALL")}
           >
             전체 언어
@@ -386,7 +395,7 @@ export function Step1RepoSelect({
             <button
               key={lang}
               type="button"
-              className={`cm-chip ${selectedLang === lang ? "cm-chip--active" : ""}`}
+              className={`cm-chip ${effectiveLang === lang ? "cm-chip--active" : ""}`}
               onClick={() => setSelectedLang(lang)}
             >
               {lang}
@@ -403,7 +412,35 @@ export function Step1RepoSelect({
       </div>
 
       {/* Repository List */}
-      {filteredRepos.length === 0 ? (
+      {repositories.length === 0 ? (
+        <Card>
+          <CardContent>
+            <div className="cm-empty-state">
+              <p>연결된 GitHub 저장소가 없습니다. 목록을 새로고침해 주세요.</p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={refreshing}
+                onClick={async () => {
+                  setRefreshing(true);
+                  try {
+                    await onRefreshRepos();
+                  } finally {
+                    setRefreshing(false);
+                  }
+                }}
+              >
+                <RefreshCw
+                  className={`ui-icon-xs ${refreshing ? "ui-spin" : ""}`}
+                  aria-hidden="true"
+                />
+                목록 새로고침
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      ) : filteredRepos.length === 0 ? (
         <Card>
           <CardContent>
             <div className="cm-empty-state">

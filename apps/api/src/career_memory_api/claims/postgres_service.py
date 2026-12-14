@@ -1016,6 +1016,49 @@ class PostgresClaimService:
                                 ts,
                             ),
                         )
+                    # Preserve claim_atom_support lineage for USER_CONFIRMED facts without
+                    # content_unit fact_support rows so EvidenceDrawer & STALE cascades stay intact.
+                    if outcome.status is ClaimAtomStatus.USER_CONFIRMED and not seen_fact_ids:
+                        atom_tokens = {
+                            t for t in outcome.atom_text.lower().replace(",", " ").split() if len(t) >= 2
+                        }
+                        best_uc_fid: str | None = None
+                        best_uc_score = 0.0
+                        for fsnap in fact_snapshots.values():
+                            if fsnap.event_id != event_id or fsnap.status is not FactStatus.USER_CONFIRMED:
+                                continue
+                            ftokens = {
+                                t
+                                for t in f"{fsnap.predicate} {fsnap.object_text}".lower().replace(",", " ").split()
+                                if len(t) >= 2
+                            }
+                            if not atom_tokens or not ftokens:
+                                continue
+                            overlap = len(atom_tokens & ftokens) / max(1, len(atom_tokens))
+                            if overlap > best_uc_score:
+                                best_uc_score = overlap
+                                best_uc_fid = fsnap.fact_id
+                        if best_uc_fid is not None and best_uc_score >= 0.35:
+                            seen_fact_ids.add(best_uc_fid)
+                            cur.execute(
+                                """
+                                INSERT INTO public.claim_atom_support (
+                                    id, workspace_id, claim_atom_id, fact_id,
+                                    support_type, validation_run_id, status, created_at
+                                ) VALUES (
+                                    %s::uuid, %s::uuid, %s::uuid, %s::uuid,
+                                    'DIRECT', %s::uuid, 'ACTIVE', %s
+                                )
+                                """,
+                                (
+                                    str(uuid.uuid4()),
+                                    access.workspace_id,
+                                    aid,
+                                    best_uc_fid,
+                                    val_res.validation_run_id,
+                                    ts,
+                                ),
+                            )
 
                 cur.execute(
                     f"""

@@ -1,22 +1,26 @@
 import type { AiConnectionStatus, AiProviderId, AiProviderPreset } from "@/domain/ai-connection-models";
+import type { WorkEventSummaryItem } from "@/domain/event-review-models";
 
 /**
- * Career Memory v2.1 — Focused 3-Step Project Pipeline & Global Profile/LLM Settings
+ * Career Memory v2.2 — Notion-Aligned 4-Step Project Pipeline, Global Profile/LLM Settings & Memory Ops
  *
  * Architectural separation:
  * - Global Account/GitHub Auth & BYOK LLM API configuration live in the Profile &
  *   Settings modal (outside per-project pipelines) so changing LLM models/keys NEVER
  *   destroys project work.
- * - Per-project pipeline focuses exclusively on the 3 core creation stages:
- *   Step 1: 레포지토리 선택 · 분석 (with immutable Repository Lock)
- *   Step 2: AI 제안 검토 · 수정 · 일괄 컨펌
- *   Step 3: 최종 결과물 · 문구 편집 · Zero-Quote 내보내기
+ * - Workspace Memory Search (UC-07 / OD-008) & Source Deletion (UC-09 / OD-003) live
+ *   in the global "검색 · 삭제 관리" view (/search).
+ * - Per-project pipeline implements the complete Notion MVP review sequence:
+ *   Step 1: 레포지토리 수집 (Public allowlist, immutable Repository Lock, one-time snapshot)
+ *   Step 2: 작업 단위 정리 (Event Inbox: Keep/Edit/Split/Merge -> USER_COMPOSITE/Dissolve/Exclude)
+ *   Step 3: 사실 · AI 제안 검토 (Fact Review + Grounded Claim generation/edit/bulk confirm)
+ *   Step 4: 최종 결과물 (Final inline edit & Zero-Quote Markdown/JSON export)
  * - Non-destructive step inspection: `viewingStep` can freely inspect any step
  *   `<= currentStep` without triggering a reset; explicit re-run actions inside
  *   that step open the destructive confirmation guard.
  */
 
-export type PipelineStepId = 1 | 2 | 3;
+export type PipelineStepId = 1 | 2 | 3 | 4;
 
 export type PipelineStepStatus =
   | "completed"
@@ -124,6 +128,7 @@ export interface AnalysisStageLog {
 }
 
 export interface AnalysisRunState {
+  stageMode?: "import" | "generate";
   phase: AnalysisPhase;
   syncRunId: string | null;
   processingStatus: ProcessingStatus;
@@ -140,7 +145,17 @@ export interface AnalysisRunState {
   retryable: boolean;
 }
 
-export type ProposalAnchorType = "PR" | "DIRECT_COMMIT" | "USER_COMPOSITE";
+export type ProposalAnchorType =
+  | "PR"
+  | "PR_SEGMENT"
+  | "DIRECT_COMMIT"
+  | "USER_COMPOSITE";
+
+export type ProposalClaimGenerationState =
+  | "generated"
+  | "not_generated"
+  | "rate_limited"
+  | "failed";
 
 export type ProposalVerificationLevel =
   | "SOURCE_VERIFIED"
@@ -206,6 +221,17 @@ export interface ProposalItem {
   tags: string[];
   category: string;
   regenerating?: boolean;
+  claimGenerationState?: ProposalClaimGenerationState;
+  generationError?: string | null;
+  compositeMemberCount?: number | null;
+}
+
+export interface EvidenceFactSummary {
+  factId: string;
+  factType: string;
+  predicate: string;
+  objectText: string;
+  status: string;
 }
 
 export type EvidenceResolutionStatus =
@@ -230,6 +256,7 @@ export interface EphemeralEvidenceView {
   excerptLines: string[];
   notice: string;
   retryable: boolean;
+  linkedFacts?: EvidenceFactSummary[];
 }
 
 export type FinalViewFormat = "resume" | "portfolio" | "markdown" | "json";
@@ -251,13 +278,15 @@ export interface PipelineProject {
   title: string;
   createdAt: string;
   updatedAt: string;
-  /** Actual progressed stage (1..3); restored automatically on Auto-Resume. */
+  /** Actual progressed stage (1..4); restored automatically on Auto-Resume. */
   currentStep: PipelineStepId;
   /** Currently viewed stage in canvas (`<= currentStep`); allows non-destructive inspection. */
   viewingStep: PipelineStepId;
-  highestCompletedStep: 0 | 1 | 2 | 3;
+  highestCompletedStep: 0 | 1 | 2 | 3 | 4;
   lockedRepository: LockedRepository | null;
   analysis: AnalysisRunState;
+  workEvents: WorkEventSummaryItem[];
+  selectedWorkEventIds: string[];
   proposals: ProposalItem[];
   selectedProposalIds: string[];
   finalizedAt: string | null;
@@ -287,7 +316,7 @@ export interface WorkspaceBannerNotice {
 export interface PipelineWorkspaceState {
   mode: PipelineRuntimeMode;
   routePath: string;
-  view: "hub" | "pipeline";
+  view: "hub" | "pipeline" | "memory-ops";
   authStatus: AuthStatus;
   authError: string | null;
   csrfToken: string | null;
@@ -311,21 +340,27 @@ export interface StepDefinition {
 export const PIPELINE_STEPS: readonly StepDefinition[] = [
   {
     id: 1,
-    shortTitle: "레포지토리 분석",
-    title: "GitHub 레포지토리 선택 및 분석",
-    description: "최근 12개월 공개 활동을 분석할 저장소 1개를 선택·고정합니다.",
+    shortTitle: "레포지토리 수집",
+    title: "GitHub 레포지토리 선택 및 12개월 스냅샷 수집",
+    description: "공개 저장소 1개를 고정하고 PR·직접 커밋 작업 후보를 수집합니다.",
   },
   {
     id: 2,
-    shortTitle: "AI 제안 검토",
-    title: "AI 제안 수정 및 일괄 컨펌",
-    description: "원문 근거를 확인하고 개별 수정 또는 다중 선택으로 일괄 확정합니다.",
+    shortTitle: "작업 단위 정리",
+    title: "작업 단위(Work Event) 확정 · 병합 · 분할",
+    description: "관련 PR·커밋을 하나로 병합하거나 분리하고 AI 분석 대상을 선택합니다.",
   },
   {
     id: 3,
+    shortTitle: "사실 · AI 제안 검토",
+    title: "추출 사실(Fact) 및 AI 성과 문장 검토 · 컨펌",
+    description: "원문 근거·추출 사실을 확인하고 성과 문장을 수정하거나 일괄 확정합니다.",
+  },
+  {
+    id: 4,
     shortTitle: "최종 결과물",
     title: "최종 Career Memory 편집 및 내보내기",
-    description: "완성된 경력 서술을 직접 다듬고 이력서·Markdown·JSON으로 활용합니다.",
+    description: "완성된 경력 서술을 다듬고 Zero-Quote Markdown·JSON으로 내보냅니다.",
   },
 ] as const;
 

@@ -94,9 +94,9 @@ export function ProjectHubView({
                   <div className="cm-hub-card__top">
                     <div className="cm-hub-card__badges">
                       <Badge
-                        tone={project.currentStep === 3 ? "success" : "info"}
+                        tone={project.currentStep === 4 ? "success" : "info"}
                       >
-                        Step {project.currentStep} · {stepMeta?.shortTitle}
+                        Step {project.currentStep}/4 · {stepMeta?.shortTitle}
                       </Badge>
                       {project.lockedRepository ? (
                         <span className="cm-hub-card__lock mono">
@@ -132,14 +132,15 @@ export function ProjectHubView({
                     <Progress
                       value={pct}
                       size="sm"
-                      tone={project.currentStep === 3 ? "success" : "default"}
+                      tone={project.currentStep === 4 ? "success" : "default"}
                       aria-label={`${project.title} 진행률`}
                     />
                   </div>
 
                   <div className="cm-hub-card__meta">
                     <span>
-                      컨펌된 성과 {confirmedCount} / {project.proposals.length}건
+                      작업 단위 {project.workEvents.length}건 · 컨펌된 성과{" "}
+                      {confirmedCount} / {project.proposals.length}건
                     </span>
                     <span className="mono">
                       {new Date(project.updatedAt).toLocaleDateString("ko-KR")}

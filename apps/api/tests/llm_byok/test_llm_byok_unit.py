@@ -489,3 +489,50 @@ def test_test_connection_thinking_model_budget_and_503_retry_and_upstream_detail
     assert "HTTP 400" in bad_400.message
     assert "unsupported param" in bad_400.message
     assert secret_key not in bad_400.message
+
+
+def test_client_bounded_429_retry_on_complete_json_and_fast_fail_on_test_connection() -> None:
+    attempts = {"count": 0}
+
+    def _flaky_429_transport(
+        url: str, headers: dict[str, str], body: bytes, timeout: float
+    ) -> ByokWireResponse:
+        del url, headers, body, timeout
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            return ByokWireResponse(
+                429,
+                b'{"error":{"message":"Quota exceeded, retry later"}}',
+                headers={"Retry-After": "1"},
+            )
+        return ByokWireResponse(200, _openai_envelope('{"facts": []}'))
+
+    cfg = ByokLlmConfig(
+        provider=ByokProvider.GEMINI,
+        model="gemini-2.5-flash-lite",
+        api_key="AIzaSy429RetrySecret12345",
+        consent_acknowledged=True,
+    )
+    client = ByokOpenAiCompatibleClient(wire_transport=_flaky_429_transport)
+    res = client.complete_json(cfg, system_prompt="sys", user_prompt="usr")
+    assert res.parsed_json == {"facts": []}
+    assert attempts["count"] == 3
+
+    # test_connection must NOT sleep/loop on 429 (max_429_retries=0)
+    test_attempts = {"count": 0}
+
+    def _always_429(
+        url: str, headers: dict[str, str], body: bytes, timeout: float
+    ) -> ByokWireResponse:
+        del url, headers, body, timeout
+        test_attempts["count"] += 1
+        return ByokWireResponse(
+            429,
+            b'{"error":{"message":"Too many requests"}}',
+            headers={"Retry-After": "3"},
+        )
+
+    test_res = ByokOpenAiCompatibleClient(wire_transport=_always_429).test_connection(cfg)
+    assert test_res.ok is False
+    assert test_res.error_code == ByokErrorCode.AI_RATE_LIMITED.value
+    assert test_attempts["count"] == 1

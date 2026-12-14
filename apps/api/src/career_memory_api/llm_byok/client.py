@@ -309,6 +309,23 @@ def _extract_token_usage(envelope: Mapping[str, Any]) -> tuple[int | None, int |
     )
 
 
+def _parse_retry_after_seconds(
+    headers: Mapping[str, str] | None, *, default_seconds: float
+) -> float:
+    if not headers:
+        return default_seconds
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if not raw:
+        return default_seconds
+    try:
+        parsed = float(str(raw).strip())
+        if parsed > 0:
+            return min(10.0, max(1.0, parsed))
+    except ValueError:
+        pass
+    return default_seconds
+
+
 def _classify_http_error(
     status_code: int,
     body_bytes: bytes,
@@ -455,6 +472,7 @@ class ByokOpenAiCompatibleClient:
         max_tokens: int = 1024,
         temperature: float = 0.1,
         timeout_seconds: float | None = None,
+        max_429_retries: int = 2,
     ) -> ByokChatResult:
         """Execute 1 OpenAI-compatible Chat Completions call expecting a JSON object."""
         if not config.consent_acknowledged:
@@ -521,6 +539,28 @@ class ByokOpenAiCompatibleClient:
         if resp.status_code == 503 and (time.perf_counter() - t0) < max(1.0, effective_timeout - 2.0):
             if self._wire_transport is None:
                 time.sleep(0.5)
+            resp = self._send(
+                url=endpoint_url,
+                headers=headers,
+                body_bytes=body_bytes,
+                timeout_seconds=max(2.0, effective_timeout - (time.perf_counter() - t0)),
+                api_key=config.api_key,
+            )
+
+        # Bounded auto-retry on HTTP 429 (free-tier RPM bursts) honoring Retry-After
+        retry_429_attempt = 0
+        while resp.status_code == 429 and retry_429_attempt < max(0, max_429_retries):
+            elapsed = time.perf_counter() - t0
+            remaining = effective_timeout - elapsed
+            wait_seconds = _parse_retry_after_seconds(
+                resp.headers,
+                default_seconds=2.5 * (2**retry_429_attempt),
+            )
+            if remaining < (wait_seconds + 2.5):
+                break
+            retry_429_attempt += 1
+            if self._wire_transport is None:
+                time.sleep(wait_seconds)
             resp = self._send(
                 url=endpoint_url,
                 headers=headers,
@@ -671,6 +711,7 @@ class ByokOpenAiCompatibleClient:
                 max_tokens=256,
                 temperature=0.0,
                 timeout_seconds=timeout_seconds,
+                max_429_retries=0,
             )
             return AiConnectionTestResponse(
                 ok=True,

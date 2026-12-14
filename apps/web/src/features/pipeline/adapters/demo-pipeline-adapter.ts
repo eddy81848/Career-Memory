@@ -1,10 +1,30 @@
 import {
+  DEMO_PRIMARY_REPO_ID,
+  DEMO_SECONDARY_REPO_ID,
+  MockMemoryOpsAdapter,
+} from "@/adapters/mock-memory-ops-adapter";
+import type { MemoryOpsAdapter } from "@/adapters/memory-ops-adapter";
+import {
   DEFAULT_AI_PROVIDER_PRESETS,
   type AiProviderId,
   type SaveAiConfigResult,
 } from "@/domain/ai-connection-models";
+import type {
+  FactSummaryItem,
+  FactSupportsResponse,
+} from "@/domain/claim-review-models";
+import type {
+  DissolveWorkEventResponse,
+  MergeWorkEventsResponse,
+  SplitPartitionInput,
+  SplitWorkEventResponse,
+  WorkEventDetailResponse,
+  WorkEventSummaryItem,
+} from "@/domain/event-review-models";
 import {
   createDefaultAnalysisLogs,
+  createDefaultGenerationLogs,
+  createDefaultImportLogs,
   createInitialWorkspaceState,
   createNewPipelineProject,
   deserializeLocalWorkspace,
@@ -30,6 +50,9 @@ import type {
 import type {
   AnalysisExecutionOptions,
   AnalysisExecutionResult,
+  ClaimGenerationExecutionOptions,
+  ImportExecutionOptions,
+  ImportExecutionResult,
   PipelineAdapter,
   RuntimeHydrationResult,
   Step1AuthResult,
@@ -564,6 +587,818 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     return DEMO_REPOSITORIES;
   }
 
+  private readonly demoEventsByRepo = new Map<string, WorkEventSummaryItem[]>();
+  private readonly demoCompositeMembers = new Map<string, WorkEventSummaryItem[]>();
+  private readonly demoFactsByEvent = new Map<string, FactSummaryItem[]>();
+  private readonly demoMemoryOps = new MockMemoryOpsAdapter({ latencyMs: 5 });
+
+  private mapDemoRepoToMockMemoryId(repoId: string | null | undefined): string | null {
+    if (!repoId) return null;
+    if (repoId === "repo_cm_core") return DEMO_PRIMARY_REPO_ID;
+    if (repoId === "repo_pay_ledger" || repoId === "repo_edge_telemetry") {
+      return DEMO_SECONDARY_REPO_ID;
+    }
+    return repoId;
+  }
+
+  public getMemoryOpsAdapter(): MemoryOpsAdapter {
+    const inner = this.demoMemoryOps;
+    const mapId = (id: string | null | undefined) =>
+      this.mapDemoRepoToMockMemoryId(id);
+    return {
+      searchMemory: (query) =>
+        inner.searchMemory({
+          ...query,
+          source_resource_id: mapId(query.source_resource_id),
+        }),
+      previewSourceDeletion: async (sourceResourceId) => {
+        const res = await inner.previewSourceDeletion(
+          mapId(sourceResourceId) ?? DEMO_PRIMARY_REPO_ID
+        );
+        if (!res.ok) return res;
+        return {
+          ok: true,
+          data: {
+            ...res.data,
+            source_resource_id: sourceResourceId,
+          },
+        };
+      },
+      confirmSourceDeletion: (input) =>
+        inner.confirmSourceDeletion({
+          ...input,
+          source_resource_id:
+            mapId(input.source_resource_id) ?? DEMO_PRIMARY_REPO_ID,
+        }),
+      getDeletionJobStatus: (jobId) => inner.getDeletionJobStatus(jobId),
+      getQuotaStatus: (query) =>
+        inner.getQuotaStatus({
+          source_resource_id: mapId(query?.source_resource_id),
+        }),
+    };
+  }
+
+  private ensureDemoWorkEvents(repo: LockedRepository): WorkEventSummaryItem[] {
+    const existing = this.demoEventsByRepo.get(repo.repoId);
+    if (existing) return existing;
+    const baseProposals = buildProposalsForRepo(repo);
+    const created: WorkEventSummaryItem[] = baseProposals.map((p, idx) => {
+      const isDirect = p.anchorType === "DIRECT_COMMIT";
+      const prNum = isDirect ? null : 142 + idx * 8;
+      return {
+        event_id: p.eventId,
+        workspace_id: DEMO_ACCOUNT.workspaceId,
+        source_resource_id: repo.repoId,
+        anchor_mode: isDirect ? "DIRECT_COMMIT" : "PR",
+        status: "CANDIDATE",
+        version: 1,
+        etag: '"v1"',
+        is_active_top_level: true,
+        title: p.title,
+        problem: null,
+        action: null,
+        outcome: null,
+        created_by: "RULE",
+        occurred_start_at: `2026-${String(10 + Math.min(2, idx)).padStart(2, "0")}-05T09:00:00Z`,
+        occurred_end_at: `2026-${String(10 + Math.min(2, idx)).padStart(2, "0")}-12T18:00:00Z`,
+        reviewed_at: null,
+        updated_at: "2026-12-13T09:00:00Z",
+        review_flags: isDirect
+          ? ["DIRECT_COMMIT_ASSOCIATION_CONFIRMATION_NEEDED"]
+          : idx === 1
+            ? ["MIXED_PURPOSE_SIGNALS", "MULTIPLE_LINKED_ISSUES"]
+            : [],
+        allowed_actions: ["CONFIRM", "EDIT", "REJECT", "SPLIT", "MERGE"],
+        evidence_count: isDirect ? 2 : 4 + idx,
+        context_count: p.contextRefs.length,
+        direct_commit_badge: isDirect
+          ? {
+              badge_code: "DIRECT_DEFAULT_BRANCH_NO_PR",
+              label: "PR 없음 · default branch 직접 반영",
+              default_branch: repo.defaultBranch || "main",
+              abbreviated_sha: "7a4b9e1",
+              committed_at: "2026-12-02T11:30:00Z",
+              pr_association_state: "NO_MATCH_OBSERVED",
+              no_match_observed_means_definitely_no_pr: false,
+              requires_user_confirmation: true,
+            }
+          : null,
+        composite_summary: null,
+        activity_summary: {
+          activity_kind: isDirect ? "DIRECT_COMMIT" : "PULL_REQUEST",
+          pr_number: prNum,
+          pr_state: isDirect ? null : "MERGED",
+          commit_count: isDirect ? 1 : 3 + idx,
+          changed_files: isDirect ? 2 : 6 + idx * 2,
+          additions: isDirect ? 84 : 240 + idx * 80,
+          deletions: isDirect ? 12 : 45 + idx * 15,
+          top_paths: ["apps/web/src", "apps/api/src"],
+          labels: p.tags,
+          html_url: p.sourceUrl,
+          summary_line: p.summaryLine,
+        },
+        policy_state: { status: "ACTIVE" },
+      };
+    });
+    this.demoEventsByRepo.set(repo.repoId, created);
+    return created;
+  }
+
+  private findRepoEvents(eventId: string): {
+    repoId: string;
+    list: WorkEventSummaryItem[];
+  } | null {
+    for (const [repoId, list] of this.demoEventsByRepo.entries()) {
+      if (list.some((e) => e.event_id === eventId)) {
+        return { repoId, list };
+      }
+    }
+    return null;
+  }
+
+  public async refreshWorkEvents(repoId: string): Promise<WorkEventSummaryItem[]> {
+    return [...(this.demoEventsByRepo.get(repoId) ?? [])];
+  }
+
+  public async getWorkEventDetail(
+    eventId: string
+  ): Promise<{ ok: boolean; detail?: WorkEventDetailResponse; error?: string }> {
+    const found = this.findRepoEvents(eventId);
+    const ev = found?.list.find((e) => e.event_id === eventId);
+    if (!ev) return { ok: false, error: "작업 단위를 찾을 수 없습니다." };
+    const members = this.demoCompositeMembers.get(eventId) ?? [];
+    const detail: WorkEventDetailResponse = {
+      ...ev,
+      primary_anchor_source_object_id:
+        ev.anchor_mode === "USER_COMPOSITE" ? null : `so_${ev.event_id}`,
+      anchor_scope: { kind: ev.anchor_mode },
+      evidence_memberships: [
+        {
+          membership_id: `em_${ev.event_id}_1`,
+          source_object_id: `so_${ev.event_id}_1`,
+          object_type: ev.anchor_mode === "DIRECT_COMMIT" ? "COMMIT" : "PULL_REQUEST",
+          provider_object_id: `prov_${ev.event_id}_1`,
+          relation_class: "MUST_LINK",
+          relation_type: "ANCHOR_PRIMARY",
+          origin: "SOURCE",
+          title: `${ev.title} (핵심 구현 변경)`,
+          subtitle: "apps/api/src · 핵심 도메인 로직",
+          file_paths: ["apps/api/src/core.py"],
+          occurred_at: ev.occurred_start_at,
+        },
+        {
+          membership_id: `em_${ev.event_id}_2`,
+          source_object_id: `so_${ev.event_id}_2`,
+          object_type: "COMMIT",
+          provider_object_id: `prov_${ev.event_id}_2`,
+          relation_class: "MUST_LINK",
+          relation_type: "PR_COMMIT",
+          origin: "SOURCE",
+          title: "테스트 케이스 및 BFF 연동 보강",
+          subtitle: "apps/web/src · 통합 테스트",
+          file_paths: ["apps/web/src/adapter.ts"],
+          occurred_at: ev.occurred_end_at,
+        },
+      ],
+      context_relations:
+        ev.context_count > 0
+          ? [
+              {
+                membership_id: `ctx_${ev.event_id}_1`,
+                source_object_id: `so_issue_${ev.event_id}`,
+                object_type: "ISSUE",
+                provider_object_id: "issue_88",
+                relation_class: "CONTEXT_ONLY",
+                relation_type: "REFERENCED_ISSUE",
+                origin: "SOURCE",
+                title: "관련 이슈 참조 (배경 문맥 전용 · 자동 병합 제외)",
+                rationale: "Issue reference는 CONTEXT_ONLY로만 기록됩니다.",
+              },
+            ]
+          : [],
+      cannot_link_constraints: {
+        source_object_ids: [],
+        peer_event_ids: [],
+        constraints: [],
+      },
+      composite_details:
+        ev.anchor_mode === "USER_COMPOSITE"
+          ? {
+              member_count: members.length,
+              merge_reason: ev.composite_summary?.merge_reason ?? "사용자 병합",
+              regeneration_status: "COMPLETE",
+              superseded_by_composite_id: null,
+              members: members.map((m) => ({
+                member_event_id: m.event_id,
+                member_version: m.version,
+                anchor_mode:
+                  m.anchor_mode === "USER_COMPOSITE" ? "PR" : m.anchor_mode,
+                title: m.title,
+                status_at_merge: m.status,
+                current_status: "SUPERSEDED",
+                evidence_count: m.evidence_count,
+                occurred_start_at: m.occurred_start_at,
+                occurred_end_at: m.occurred_end_at,
+                direct_commit_badge: m.direct_commit_badge,
+              })),
+            }
+          : null,
+      downstream_impact: {
+        fact_count: 2,
+        claim_count: 1,
+        export_count: 0,
+        stale_fact_count: 0,
+        stale_claim_count: 0,
+        processing_status: "COMPLETE",
+      },
+      version_history: [
+        {
+          version: ev.version,
+          status: ev.status,
+          action: "CREATED",
+          actor: ev.created_by,
+          reason: null,
+          created_at: ev.updated_at,
+        },
+      ],
+      review_actions: [],
+    };
+    return { ok: true, detail };
+  }
+
+  public async confirmWorkEvents(
+    events: WorkEventSummaryItem[]
+  ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
+    const repoId = events[0]?.source_resource_id;
+    if (!repoId) return { ok: true, workEvents: [] };
+    const ids = new Set(events.map((e) => e.event_id));
+    const list = (this.demoEventsByRepo.get(repoId) ?? []).map((e) =>
+      ids.has(e.event_id) && (e.status === "CANDIDATE" || e.status === "STALE")
+        ? { ...e, status: "CONFIRMED" as const, version: e.version + 1, etag: `"v${e.version + 1}"` }
+        : e
+    );
+    this.demoEventsByRepo.set(repoId, list);
+    return { ok: true, workEvents: [...list] };
+  }
+
+  public async editWorkEvent(input: {
+    event: WorkEventSummaryItem;
+    title: string;
+    problem: string | null;
+    action: string | null;
+    outcome: string | null;
+  }): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
+    const repoId = input.event.source_resource_id;
+    const list = (this.demoEventsByRepo.get(repoId) ?? []).map((e) =>
+      e.event_id === input.event.event_id
+        ? {
+            ...e,
+            title: input.title,
+            problem: input.problem,
+            action: input.action,
+            outcome: input.outcome,
+            created_by: "USER" as const,
+            version: e.version + 1,
+            etag: `"v${e.version + 1}"`,
+          }
+        : e
+    );
+    this.demoEventsByRepo.set(repoId, list);
+    return { ok: true, workEvents: [...list] };
+  }
+
+  public async excludeWorkEvents(
+    events: WorkEventSummaryItem[]
+  ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
+    const repoId = events[0]?.source_resource_id;
+    if (!repoId) return { ok: true, workEvents: [] };
+    const ids = new Set(events.map((e) => e.event_id));
+    const list = (this.demoEventsByRepo.get(repoId) ?? []).map((e) =>
+      ids.has(e.event_id)
+        ? { ...e, status: "REJECTED" as const, version: e.version + 1, etag: `"v${e.version + 1}"` }
+        : e
+    );
+    this.demoEventsByRepo.set(repoId, list);
+    return { ok: true, workEvents: [...list] };
+  }
+
+  public async splitWorkEvent(input: {
+    event: WorkEventSummaryItem;
+    partitions: SplitPartitionInput[];
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    result?: SplitWorkEventResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }> {
+    if (input.partitions.length < 2) {
+      return { ok: false, error: "분할하려면 최소 2개 이상의 범위를 지정해야 합니다." };
+    }
+    const repoId = input.event.source_resource_id;
+    const now = new Date().toISOString();
+    const created: WorkEventSummaryItem[] = input.partitions.map((part, idx) => ({
+      ...input.event,
+      event_id: `${input.event.event_id}_seg_${idx + 1}_${Date.now().toString(36)}`,
+      anchor_mode:
+        input.event.anchor_mode === "DIRECT_COMMIT" ? "DIRECT_COMMIT" : "PR_SEGMENT",
+      status: "CANDIDATE",
+      version: 1,
+      etag: '"v1"',
+      title: part.title.trim() || `${input.event.title} (분할 #${idx + 1})`,
+      created_by: "USER",
+      evidence_count: Math.max(1, part.source_object_ids.length),
+      review_flags: [],
+      allowed_actions: ["CONFIRM", "EDIT", "REJECT", "MERGE"],
+      updated_at: now,
+    }));
+    const current = this.demoEventsByRepo.get(repoId) ?? [];
+    const next = current.flatMap((e) =>
+      e.event_id === input.event.event_id ? created : [e]
+    );
+    this.demoEventsByRepo.set(repoId, next);
+    return { ok: true, workEvents: [...next] };
+  }
+
+  public async mergeWorkEvents(input: {
+    members: WorkEventSummaryItem[];
+    title: string;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    result?: MergeWorkEventsResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }> {
+    if (input.members.length < 2) {
+      return { ok: false, error: "병합하려면 최소 2개 이상의 활성 작업이 필요합니다." };
+    }
+    if (input.members.some((m) => m.anchor_mode === "USER_COMPOSITE")) {
+      return {
+        ok: false,
+        error: "이미 병합된 USER_COMPOSITE 작업은 중첩 병합할 수 없습니다.",
+      };
+    }
+    const repoId = input.members[0].source_resource_id;
+    const now = new Date().toISOString();
+    const compId = `evt_comp_${Date.now().toString(36)}`;
+    const memberIds = new Set(input.members.map((m) => m.event_id));
+    const composite: WorkEventSummaryItem = {
+      event_id: compId,
+      workspace_id: DEMO_ACCOUNT.workspaceId,
+      source_resource_id: repoId,
+      anchor_mode: "USER_COMPOSITE",
+      status: "CONFIRMED",
+      version: 1,
+      etag: '"v1"',
+      is_active_top_level: true,
+      title: input.title.trim(),
+      problem: null,
+      action: null,
+      outcome: null,
+      created_by: "USER",
+      occurred_start_at: input.members[0].occurred_start_at,
+      occurred_end_at: input.members[input.members.length - 1].occurred_end_at,
+      reviewed_at: now,
+      updated_at: now,
+      review_flags: [],
+      allowed_actions: ["CONFIRM", "EDIT", "REJECT", "DISSOLVE"],
+      evidence_count: input.members.reduce((sum, m) => sum + m.evidence_count, 0),
+      context_count: input.members.reduce((sum, m) => sum + m.context_count, 0),
+      direct_commit_badge: null,
+      composite_summary: {
+        member_count: input.members.length,
+        badge_label: `${input.members.length}개 Event를 사용자가 병합`,
+        merge_reason: input.reason ?? "사용자 수동 병합",
+        regeneration_status: "COMPLETE",
+      },
+      activity_summary: {
+        summary_line: `${input.members.length}개 작업을 하나의 논리적 Work Event로 병합 · 근거 ${input.members.reduce((s, m) => s + m.evidence_count, 0)}건`,
+      },
+      policy_state: { status: "ACTIVE" },
+    };
+    this.demoCompositeMembers.set(compId, [...input.members]);
+    const current = this.demoEventsByRepo.get(repoId) ?? [];
+    const next = [composite, ...current.filter((e) => !memberIds.has(e.event_id))];
+    this.demoEventsByRepo.set(repoId, next);
+    return { ok: true, workEvents: [...next] };
+  }
+
+  public async dissolveWorkEvent(input: {
+    event: WorkEventSummaryItem;
+  }): Promise<{
+    ok: boolean;
+    result?: DissolveWorkEventResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }> {
+    const repoId = input.event.source_resource_id;
+    const restored = (this.demoCompositeMembers.get(input.event.event_id) ?? []).map(
+      (m) => ({ ...m, status: "CANDIDATE" as const, version: m.version + 1 })
+    );
+    this.demoCompositeMembers.delete(input.event.event_id);
+    const current = this.demoEventsByRepo.get(repoId) ?? [];
+    const next = [
+      ...restored,
+      ...current.filter((e) => e.event_id !== input.event.event_id),
+    ];
+    this.demoEventsByRepo.set(repoId, next);
+    return { ok: true, workEvents: [...next] };
+  }
+
+  public async runRepositoryImport(
+    options: ImportExecutionOptions
+  ): Promise<ImportExecutionResult> {
+    const logs: AnalysisStageLog[] = createDefaultImportLogs();
+    const syncRunId = `sync_${Date.now().toString(36)}`;
+
+    const stageMessages = [
+      `${options.repository.fullName} 최근 12개월 머지 PR 및 기본 브랜치 커밋 수집 중...`,
+      "PR 앵커와 DIRECT_COMMIT 작업 단위(Work Event) 경계 구성 중...",
+    ];
+    const stagePercents = [42, 90];
+
+    try {
+      for (let idx = 0; idx < logs.length; idx++) {
+        const now = new Date().toISOString();
+        const updatedLogs = logs.map((l, i) => {
+          if (i < idx) return { ...l, status: "completed" as const, timestamp: l.timestamp ?? now };
+          if (i === idx) return { ...l, status: "running" as const, timestamp: now };
+          return l;
+        });
+
+        options.onProgress({
+          stageMode: "import",
+          syncRunId,
+          percent: stagePercents[idx],
+          currentMessage: stageMessages[idx],
+          logs: updatedLogs,
+        });
+
+        await sleep(this.stepDelayMs, options.signal);
+
+        if (options.simulateError === "rate_limit" && idx === 1) {
+          const failedLogs = updatedLogs.map((l, i) =>
+            i === idx
+              ? {
+                  ...l,
+                  status: "failed" as const,
+                  detail:
+                    "GitHub API 보조 레이트 리밋(429)에 도달했습니다. 잠시 후 이어서 재시도할 수 있습니다.",
+                }
+              : l
+          );
+          return {
+            ok: false,
+            phase: "rate_limited",
+            syncRunId,
+            workEvents: [],
+            logs: failedLogs,
+            errorCode: "RATE_LIMITED",
+            errorMessage:
+              "GitHub API 요청 한도에 도달했습니다(HTTP 429). 기존 고정 레포지토리와 설정은 유지되며 바로 재시도할 수 있습니다.",
+            retryable: true,
+          };
+        }
+
+        logs[idx] = {
+          ...logs[idx],
+          status: "completed",
+          timestamp: new Date().toISOString(),
+        };
+      }
+
+      // Reset cached events for fresh re-import on this repo
+      this.demoEventsByRepo.delete(options.repository.repoId);
+      const workEvents = this.ensureDemoWorkEvents(options.repository);
+      return {
+        ok: true,
+        phase: "succeeded",
+        syncRunId,
+        workEvents: [...workEvents],
+        prAssociationUnknownCount: 0,
+        logs: logs.map((l) => ({
+          ...l,
+          status: "completed",
+          timestamp: l.timestamp ?? new Date().toISOString(),
+        })),
+      };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return {
+          ok: false,
+          phase: "failed",
+          syncRunId,
+          workEvents: [],
+          errorCode: "ANALYSIS_CANCELLED",
+          errorMessage: "사용자가 수집을 취소했습니다.",
+          retryable: true,
+        };
+      }
+      return {
+        ok: false,
+        phase: "failed",
+        syncRunId,
+        workEvents: [],
+        errorCode: "ANALYSIS_UNEXPECTED_ERROR",
+        errorMessage: "수집 처리 중 예상치 못한 오류가 발생했습니다.",
+        retryable: true,
+      };
+    }
+  }
+
+  public async generateClaimsForEvents(
+    options: ClaimGenerationExecutionOptions
+  ): Promise<AnalysisExecutionResult> {
+    const logs: AnalysisStageLog[] = createDefaultGenerationLogs();
+    const stageMessages = [
+      `확정된 작업 ${options.events.length}건에서 핵심 기여 사실(Fact) 추출 및 해시 고정 중...`,
+      `${options.llm.model ?? "LLM"} 모델로 근거 기반 성과 문장 초안 생성 중...`,
+      "원자(Atom) 단위 근거 대조 및 과장 표현 자동 검증 중...",
+    ];
+    const stagePercents = [32, 72, 95];
+
+    for (let idx = 0; idx < logs.length; idx++) {
+      const now = new Date().toISOString();
+      const updatedLogs = logs.map((l, i) => {
+        if (i < idx) return { ...l, status: "completed" as const, timestamp: l.timestamp ?? now };
+        if (i === idx) return { ...l, status: "running" as const, timestamp: now };
+        return l;
+      });
+      options.onProgress({
+        stageMode: "generate",
+        percent: stagePercents[idx],
+        currentMessage: stageMessages[idx],
+        logs: updatedLogs,
+      });
+      await sleep(this.stepDelayMs, options.signal);
+      logs[idx] = { ...logs[idx], status: "completed", timestamp: new Date().toISOString() };
+    }
+
+    const templateByEvent = new Map(
+      buildProposalsForRepo(options.repository).map((p) => [p.eventId, p])
+    );
+
+    const proposals: ProposalItem[] = options.events
+      .filter((e) => e.status !== "REJECTED")
+      .map((ev) => {
+        const tmpl = templateByEvent.get(ev.event_id);
+        if (tmpl) {
+          return {
+            ...tmpl,
+            title: ev.title,
+            claimGenerationState: "generated",
+            generationError: null,
+          };
+        }
+        const isComp = ev.anchor_mode === "USER_COMPOSITE";
+        const claimText = isComp
+          ? `${ev.title} 작업을 통해 ${ev.composite_summary?.member_count ?? 2}개 PR·커밋에 걸친 변경 사항을 하나의 안정적인 프로덕션 기능으로 통합 구현했습니다.`
+          : `${ev.title} 범위의 변경 사항을 구현하고 원문 리비전 스팬 기준으로 동작 검증을 완료했습니다.`;
+        return {
+          id: `prop_${ev.event_id}`,
+          eventId: ev.event_id,
+          claimId: `clm_${ev.event_id}`,
+          eventVersion: ev.version,
+          claimVersion: 1,
+          title: ev.title,
+          anchorType:
+            ev.anchor_mode === "USER_COMPOSITE"
+              ? "USER_COMPOSITE"
+              : ev.anchor_mode === "PR_SEGMENT"
+                ? "PR_SEGMENT"
+                : ev.anchor_mode === "DIRECT_COMMIT"
+                  ? "DIRECT_COMMIT"
+                  : "PR",
+          anchorRef: isComp
+            ? `병합된 작업 (${ev.composite_summary?.member_count ?? 2}건)`
+            : ev.anchor_mode === "PR_SEGMENT"
+              ? "분할된 PR"
+              : "Direct Commit",
+          periodLabel: "2026.11 — 2026.12",
+          contextRefs: ev.context_count > 0 ? [`Context ${ev.context_count}건`] : [],
+          summaryLine:
+            ev.activity_summary?.summary_line ?? `근거 ${ev.evidence_count}건`,
+          claimText,
+          originalClaimText: claimText,
+          editHistory: [],
+          userEdited: ev.created_by === "USER",
+          status: "pending",
+          verification: "SOURCE_VERIFIED",
+          atoms: [
+            {
+              atomId: `atom_${ev.event_id}_1`,
+              atomType: "ACTION",
+              text: ev.title,
+              status: "SUPPORTED",
+              blockReason: null,
+              contentUnitId: `cu_${ev.event_id}`,
+              sourceRef: isComp ? "USER_COMPOSITE" : ev.anchor_mode,
+            },
+          ],
+          supportGraphEpoch: `sha256:${ev.event_id.slice(0, 16)}`,
+          primaryContentUnitId: `cu_${ev.event_id}`,
+          sourceUrl: ev.activity_summary?.html_url ?? options.repository.canonicalUrl,
+          tags: ev.activity_summary?.labels ?? [],
+          category: isComp ? "사용자 병합 작업" : "작업 기여",
+          claimGenerationState: "generated",
+          generationError: null,
+          compositeMemberCount: ev.composite_summary?.member_count ?? null,
+        };
+      });
+
+    return {
+      ok: true,
+      phase: "succeeded",
+      syncRunId: null,
+      proposals,
+      logs: logs.map((l) => ({
+        ...l,
+        status: "completed",
+        timestamp: l.timestamp ?? new Date().toISOString(),
+      })),
+    };
+  }
+
+  public async listEventFacts(
+    eventId: string
+  ): Promise<{ ok: boolean; facts: FactSummaryItem[]; error?: string }> {
+    const existing = this.demoFactsByEvent.get(eventId);
+    if (existing) return { ok: true, facts: [...existing] };
+    const now = "2026-12-13T09:10:00Z";
+    const facts: FactSummaryItem[] = [
+      {
+        fact_id: `fact_${eventId}_1`,
+        workspace_id: DEMO_ACCOUNT.workspaceId,
+        event_id: eventId,
+        version: 1,
+        supersedes_fact_id: null,
+        fact_type: "ACTION",
+        subject_identity_id: "id_demo_1",
+        predicate: "구현 및 검증",
+        object_text: "AES-256-GCM HttpOnly 세션 쿠키 및 PKCE S256 BFF 프록시 계층 구축",
+        normalized_value: { completion_state: "COMPLETED", scope: "INDIVIDUAL" },
+        fact_metadata: {},
+        status: "SUPPORTED",
+        extractor_version: "fact-extractor.v1",
+        direct_support_count: 1,
+        context_support_count: 0,
+        contradicts_support_count: 0,
+        etag: '"v1"',
+        created_at: now,
+        updated_at: now,
+      },
+      {
+        fact_id: `fact_${eventId}_2`,
+        workspace_id: DEMO_ACCOUNT.workspaceId,
+        event_id: eventId,
+        version: 1,
+        supersedes_fact_id: null,
+        fact_type: "RESULT",
+        subject_identity_id: "id_demo_1",
+        predicate: "보안 격리 달성",
+        object_text: "브라우저 localStorage 및 sessionStorage 토큰 노출 0건 달성",
+        normalized_value: { completion_state: "COMPLETED", environment_scope: "PRODUCTION" },
+        fact_metadata: {},
+        status: "SUPPORTED",
+        extractor_version: "fact-extractor.v1",
+        direct_support_count: 1,
+        context_support_count: 1,
+        contradicts_support_count: 0,
+        etag: '"v1"',
+        created_at: now,
+        updated_at: now,
+      },
+    ];
+    this.demoFactsByEvent.set(eventId, facts);
+    return { ok: true, facts: [...facts] };
+  }
+
+  public async extractEventFacts(
+    eventId: string
+  ): Promise<{ ok: boolean; facts: FactSummaryItem[]; error?: string }> {
+    await sleep(Math.min(this.stepDelayMs, 120));
+    return this.listEventFacts(eventId);
+  }
+
+  public async getFactSupports(
+    factId: string
+  ): Promise<{ ok: boolean; supports?: FactSupportsResponse; error?: string }> {
+    const now = new Date().toISOString();
+    let matchedFact: FactSummaryItem | undefined;
+    for (const facts of this.demoFactsByEvent.values()) {
+      const found = facts.find((f) => f.fact_id === factId);
+      if (found) {
+        matchedFact = found;
+        break;
+      }
+    }
+    const fact: FactSummaryItem = matchedFact ?? {
+      fact_id: factId,
+      workspace_id: "ws_demo",
+      event_id: "ev_demo",
+      version: 1,
+      supersedes_fact_id: null,
+      fact_type: "ACTION",
+      subject_identity_id: null,
+      predicate: "implemented",
+      object_text: "데모 핵심 사실",
+      normalized_value: null,
+      fact_metadata: {},
+      status: "SUPPORTED",
+      extractor_version: "demo-fact-v1",
+      direct_support_count: 1,
+      context_support_count: 0,
+      contradicts_support_count: 0,
+      etag: `"demo-${factId}-v1"`,
+      created_at: now,
+      updated_at: now,
+    };
+    return {
+      ok: true,
+      supports: {
+        fact,
+        items: [
+          {
+            support_id: `fs_${factId}`,
+            content_unit_id: `cu_${factId}`,
+            source_object_revision_id: `rev_${factId}`,
+            unit_type: "PR_BODY_SECTION",
+            support_type: "DIRECT",
+            status: "ACTIVE",
+            validator: "RULE",
+            validator_version: "fact-validator.v1",
+            locator: {
+              schema: "cm-locator-v1",
+              file_path: "apps/web/src/server/bff/crypto.ts",
+              start_line: 42,
+              end_line: 68,
+            },
+            revision_content_hash: "sha256:9f3c2a1d4b7e8123",
+            revision_observed_at: "2026-12-12T10:15:00Z",
+            revision_is_tombstone: false,
+            last_checked_at: now,
+            last_resolution_status: "MATCHED",
+            support_metadata: {},
+            created_at: now,
+          },
+        ],
+      },
+    };
+  }
+
+  public async approveFact(input: {
+    fact: FactSummaryItem;
+  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }> {
+    const updated: FactSummaryItem = {
+      ...input.fact,
+      status: "USER_CONFIRMED",
+      version: input.fact.version + 1,
+      etag: `"v${input.fact.version + 1}"`,
+    };
+    const list = (this.demoFactsByEvent.get(input.fact.event_id) ?? []).map((f) =>
+      f.fact_id === input.fact.fact_id ? updated : f
+    );
+    this.demoFactsByEvent.set(input.fact.event_id, list);
+    return { ok: true, fact: updated };
+  }
+
+  public async editFact(input: {
+    fact: FactSummaryItem;
+    predicate: string;
+    objectText: string;
+  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }> {
+    const updated: FactSummaryItem = {
+      ...input.fact,
+      predicate: input.predicate,
+      object_text: input.objectText,
+      status: "USER_CONFIRMED",
+      version: input.fact.version + 1,
+      etag: `"v${input.fact.version + 1}"`,
+    };
+    const list = (this.demoFactsByEvent.get(input.fact.event_id) ?? []).map((f) =>
+      f.fact_id === input.fact.fact_id ? updated : f
+    );
+    this.demoFactsByEvent.set(input.fact.event_id, list);
+    return { ok: true, fact: updated };
+  }
+
+  public async rejectFact(input: {
+    fact: FactSummaryItem;
+  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }> {
+    const updated: FactSummaryItem = {
+      ...input.fact,
+      status: "REJECTED",
+      version: input.fact.version + 1,
+      etag: `"v${input.fact.version + 1}"`,
+    };
+    const list = (this.demoFactsByEvent.get(input.fact.event_id) ?? []).map((f) =>
+      f.fact_id === input.fact.fact_id ? updated : f
+    );
+    this.demoFactsByEvent.set(input.fact.event_id, list);
+    return { ok: true, fact: updated };
+  }
+
   public async runRepositoryAnalysis(
     options: AnalysisExecutionOptions
   ): Promise<AnalysisExecutionResult> {
@@ -769,6 +1604,15 @@ export class DemoPipelineAdapter implements PipelineAdapter {
         ? "현재 PR 본문에서 수치 근거('85% 단축')가 관측된 리비전 스팬과 일치하지 않습니다. 원문 확인 후 문구에서 미확인 수치를 제거해 주세요."
         : "SHA-256 리비전 해시와 스팬 로케이터가 실시간 검증되었습니다. 이 내용은 검토 창을 닫으면 즉시 메모리에서 폐기됩니다.",
       retryable: isUnsupported,
+      linkedFacts: [
+        {
+          factId: `fact_${proposal.eventId}_1`,
+          factType: "ACTION",
+          predicate: "구현 및 검증",
+          objectText: proposal.title,
+          status: isUnsupported ? "CONFLICTED" : "SUPPORTED",
+        },
+      ],
     };
   }
 

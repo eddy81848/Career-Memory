@@ -3,6 +3,19 @@ import type {
   SaveAiConfigResult,
 } from "@/domain/ai-connection-models";
 import type {
+  FactSummaryItem,
+  FactSupportsResponse,
+} from "@/domain/claim-review-models";
+import type {
+  DissolveWorkEventResponse,
+  MergeWorkEventsResponse,
+  SplitPartitionInput,
+  SplitWorkEventResponse,
+  WorkEventDetailResponse,
+  WorkEventSummaryItem,
+} from "@/domain/event-review-models";
+import type { MemoryOpsAdapter } from "@/adapters/memory-ops-adapter";
+import type {
   AnalysisRunState,
   AnalysisStageLog,
   AuthAccount,
@@ -38,6 +51,35 @@ export interface Step1AuthResult {
   github: GitHubConnectionState;
   repositories: RepositoryCandidate[];
   csrfToken?: string | null;
+}
+
+export interface ImportExecutionOptions {
+  repository: LockedRepository;
+  simulateError?: "rate_limit" | "timeout" | null;
+  onProgress: (patch: Partial<AnalysisRunState>) => void;
+  signal?: AbortSignal;
+}
+
+export interface ImportExecutionResult {
+  ok: boolean;
+  phase: "succeeded" | "partial" | "partial_with_limit" | "rate_limited" | "failed";
+  syncRunId: string | null;
+  workEvents: WorkEventSummaryItem[];
+  prAssociationUnknownCount?: number;
+  logs?: AnalysisStageLog[];
+  warningMessage?: string | null;
+  errorCode?: string;
+  errorMessage?: string;
+  retryable?: boolean;
+}
+
+export interface ClaimGenerationExecutionOptions {
+  repository: LockedRepository;
+  events: WorkEventSummaryItem[];
+  llm: LlmConnectionConfig;
+  forceRegenerate?: boolean;
+  onProgress: (patch: Partial<AnalysisRunState>) => void;
+  signal?: AbortSignal;
 }
 
 export interface AnalysisExecutionOptions {
@@ -114,9 +156,96 @@ export interface PipelineAdapter {
 
   refreshRepositories(): Promise<RepositoryCandidate[]>;
 
+  /** Step 1: One-time snapshot import + WorkEvent discovery (no premature LLM calls). */
+  runRepositoryImport(
+    options: ImportExecutionOptions
+  ): Promise<ImportExecutionResult>;
+
+  /** Step 2 (Notion Event Inbox): Refresh & inspect WorkEvents. */
+  refreshWorkEvents(repoId: string): Promise<WorkEventSummaryItem[]>;
+  getWorkEventDetail(
+    eventId: string
+  ): Promise<{ ok: boolean; detail?: WorkEventDetailResponse; error?: string }>;
+  confirmWorkEvents(
+    events: WorkEventSummaryItem[]
+  ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }>;
+  editWorkEvent(input: {
+    event: WorkEventSummaryItem;
+    title: string;
+    problem: string | null;
+    action: string | null;
+    outcome: string | null;
+  }): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }>;
+  excludeWorkEvents(
+    events: WorkEventSummaryItem[]
+  ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }>;
+  splitWorkEvent(input: {
+    event: WorkEventSummaryItem;
+    partitions: SplitPartitionInput[];
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    result?: SplitWorkEventResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }>;
+  mergeWorkEvents(input: {
+    members: WorkEventSummaryItem[];
+    title: string;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    result?: MergeWorkEventsResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }>;
+  dissolveWorkEvent(input: {
+    event: WorkEventSummaryItem;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    result?: DissolveWorkEventResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }>;
+
+  /** Step 2 -> Step 3 & Batch Ungenerated Retry: Paced BYOK Fact/Claim generation on confirmed events. */
+  generateClaimsForEvents(
+    options: ClaimGenerationExecutionOptions
+  ): Promise<AnalysisExecutionResult>;
+
+  /** Step 3 (Notion Fact Review UC-04): Inspect & review Canonical Facts per WorkEvent. */
+  listEventFacts(
+    eventId: string
+  ): Promise<{ ok: boolean; facts: FactSummaryItem[]; error?: string }>;
+  extractEventFacts(
+    eventId: string
+  ): Promise<{ ok: boolean; facts: FactSummaryItem[]; error?: string }>;
+  getFactSupports(
+    factId: string
+  ): Promise<{ ok: boolean; supports?: FactSupportsResponse; error?: string }>;
+  approveFact(input: {
+    fact: FactSummaryItem;
+    reason?: string;
+  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }>;
+  editFact(input: {
+    fact: FactSummaryItem;
+    predicate: string;
+    objectText: string;
+    reason?: string;
+  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }>;
+  rejectFact(input: {
+    fact: FactSummaryItem;
+    reason: string;
+  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }>;
+
+  /** Legacy combined entry kept for backwards test compatibility. */
   runRepositoryAnalysis(
     options: AnalysisExecutionOptions
   ): Promise<AnalysisExecutionResult>;
+
+  /** Global Memory Search (UC-07 / OD-008) & Source Deletion (UC-09 / OD-003). */
+  getMemoryOpsAdapter(): MemoryOpsAdapter | null;
 
   confirmProposals(
     proposals: ProposalItem[]

@@ -8,6 +8,7 @@ import type { EventReviewAdapter } from "@/adapters/event-review-adapter";
 import {
   createHostedClaimReviewTransport,
   createHostedEventReviewTransport,
+  createHostedMemoryOpsTransport,
   fetchHostedAuthSession,
   HostedAuthUnavailableError,
   HostedImportServiceAdapter,
@@ -18,11 +19,13 @@ import type { ImportServiceAdapter } from "@/adapters/import-service-adapter";
 import {
   createLiveClaimReviewTransport,
   createLiveEventReviewTransport,
+  createLiveMemoryOpsTransport,
   fetchLocalDevBootstrap,
   LiveImportServiceAdapter,
   mapBootstrapResourceToPublicOption,
   type LocalDevBootstrapResponse,
 } from "@/adapters/live-runtime-client";
+import type { MemoryOpsAdapter } from "@/adapters/memory-ops-adapter";
 import {
   DEFAULT_AI_PROVIDER_PRESETS,
   type AiProviderId,
@@ -32,14 +35,25 @@ import type {
   ClaimAtomDetailItem,
   ClaimDetailResponse,
   ClaimSummaryItem,
+  FactSummaryItem,
+  FactSupportsResponse,
 } from "@/domain/claim-review-models";
-import type { WorkEventSummaryItem } from "@/domain/event-review-models";
+import type {
+  DissolveWorkEventResponse,
+  MergeWorkEventsResponse,
+  SplitPartitionInput,
+  SplitWorkEventResponse,
+  WorkEventDetailResponse,
+  WorkEventSummaryItem,
+} from "@/domain/event-review-models";
 import type { PublicRepositoryOption } from "@/domain/view-models";
 import {
-  createDefaultAnalysisLogs,
+  createDefaultGenerationLogs,
+  createDefaultImportLogs,
   createIdleAnalysisState,
   createNewPipelineProject,
   hasUnsupportedAtoms,
+  isProposalGenerated,
   renderCareerMemoryJson,
   renderCareerMemoryMarkdown,
 } from "../engine";
@@ -48,6 +62,7 @@ import {
   type AnalysisStageLog,
   type AuthAccount,
   type EphemeralEvidenceView,
+  type EvidenceFactSummary,
   type ExportFileFormat,
   type ExportPolicyMode,
   type ExportReceipt,
@@ -57,6 +72,7 @@ import {
   type PipelineStepId,
   type ProposalAnchorType,
   type ProposalAtom,
+  type ProposalClaimGenerationState,
   type ProposalItem,
   type ProposalVerificationLevel,
   type RepositoryCandidate,
@@ -65,8 +81,11 @@ import type {
   AnalysisExecutionOptions,
   AnalysisExecutionResult,
   BulkProposalMutationResult,
+  ClaimGenerationExecutionOptions,
   EditProposalOptions,
   EditProposalResult,
+  ImportExecutionOptions,
+  ImportExecutionResult,
   PipelineAdapter,
   ProposalMutationPatch,
   RuntimeHydrationResult,
@@ -122,6 +141,7 @@ function mapRepoOptionToCandidate(repo: PublicRepositoryOption): RepositoryCandi
 function mapAnchorType(raw: string): ProposalAnchorType {
   if (raw === "DIRECT_COMMIT") return "DIRECT_COMMIT";
   if (raw === "USER_COMPOSITE") return "USER_COMPOSITE";
+  if (raw === "PR_SEGMENT") return "PR_SEGMENT";
   return "PR";
 }
 
@@ -247,19 +267,47 @@ async function runWithConcurrency<T, R>(
   return results;
 }
 
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = globalThis.setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      globalThis.clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function buildProposalFromBackend(
   event: WorkEventSummaryItem,
-  claim: ClaimSummaryItem | ClaimDetailResponse | null
+  claim: ClaimSummaryItem | ClaimDetailResponse | null,
+  genMeta?: {
+    state?: ProposalClaimGenerationState;
+    error?: string | null;
+  }
 ): ProposalItem {
   const meta = event.activity_summary ?? null;
   const anchorType = mapAnchorType(event.anchor_mode);
-  const anchorRef = meta?.pr_number
-    ? `PR #${meta.pr_number}`
-    : anchorType === "DIRECT_COMMIT"
-      ? event.direct_commit_badge?.abbreviated_sha
-        ? `commit ${event.direct_commit_badge.abbreviated_sha}`
-        : "Direct Commit"
-      : event.event_id.slice(0, 12);
+  const anchorRef =
+    anchorType === "USER_COMPOSITE"
+      ? event.composite_summary?.badge_label ||
+        `병합된 작업 (${event.composite_summary?.member_count ?? 2}건)`
+      : meta?.pr_number
+        ? anchorType === "PR_SEGMENT"
+          ? `PR #${meta.pr_number} (분할)`
+          : `PR #${meta.pr_number}`
+        : anchorType === "DIRECT_COMMIT"
+          ? event.direct_commit_badge?.abbreviated_sha
+            ? `commit ${event.direct_commit_badge.abbreviated_sha}`
+            : "Direct Commit"
+          : event.event_id.slice(0, 12);
 
   let detailAtoms: ProposalAtom[] = [];
   if (claim && "atoms" in claim && Array.isArray(claim.atoms)) {
@@ -288,12 +336,12 @@ function buildProposalFromBackend(
     ];
   }
 
-  const claimText =
-    claim?.claim_text?.trim() ||
-    event.outcome?.trim() ||
-    event.action?.trim() ||
-    meta?.summary_line?.trim() ||
-    event.title;
+  // Honest claim generation state: NEVER fabricate USER_CONFIRMED or duplicate summaryLine when claim === null!
+  const hasRealClaim = Boolean(claim && claim.claim_text?.trim());
+  const claimText = hasRealClaim ? claim!.claim_text.trim() : "";
+  const claimGenerationState: ProposalClaimGenerationState = hasRealClaim
+    ? "generated"
+    : genMeta?.state ?? "not_generated";
 
   const status: ProposalItem["status"] =
     claim?.status === "APPROVED"
@@ -301,6 +349,13 @@ function buildProposalFromBackend(
       : event.status === "REJECTED" || claim?.status === "REJECTED"
         ? "excluded"
         : "pending";
+
+  const summaryLine =
+    anchorType === "USER_COMPOSITE"
+      ? event.composite_summary?.merge_reason?.trim() ||
+        `${event.composite_summary?.member_count ?? 2}개 작업을 하나로 병합 · 근거 ${event.evidence_count}건`
+      : meta?.summary_line ??
+        `${anchorRef} · 활동 근거 ${event.evidence_count}건`;
 
   return {
     // Stable event-scoped UI ID so claimId version rotation (v1 -> v2) never breaks keys or editHistory
@@ -314,23 +369,31 @@ function buildProposalFromBackend(
     anchorRef,
     periodLabel: formatPeriod(event.occurred_start_at, event.occurred_end_at),
     contextRefs: event.context_count > 0 ? [`Context ${event.context_count}건`] : [],
-    summaryLine:
-      meta?.summary_line ??
-      `${anchorRef} · 활동 근거 ${event.evidence_count}건`,
+    summaryLine,
     claimText,
     originalClaimText: claimText,
     editHistory: [],
     userEdited: Boolean(claim?.supersedes_claim_id) || event.created_by === "USER",
     status,
-    verification: claim
-      ? mapVerification(claim.computed_verification)
-      : "USER_CONFIRMED",
+    verification: hasRealClaim
+      ? mapVerification(claim!.computed_verification)
+      : "UNVERIFIED",
     atoms: detailAtoms,
     supportGraphEpoch: claim?.support_graph_epoch ?? 1,
     primaryContentUnitId: null,
     sourceUrl: meta?.html_url ?? null,
     tags: (meta?.labels ?? []).slice(0, 3),
-    category: anchorType === "PR" ? "Pull Request 기여" : "커밋 기여",
+    category:
+      anchorType === "USER_COMPOSITE"
+        ? "사용자 병합 작업"
+        : anchorType === "PR_SEGMENT"
+          ? "분할된 PR 작업"
+          : anchorType === "PR"
+            ? "Pull Request 기여"
+            : "직접 커밋 기여",
+    claimGenerationState,
+    generationError: hasRealClaim ? null : (genMeta?.error ?? null),
+    compositeMemberCount: event.composite_summary?.member_count ?? null,
   };
 }
 
@@ -344,6 +407,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   private importAdapter: ImportServiceAdapter | null = null;
   private eventAdapter: EventReviewAdapter | null = null;
   private claimAdapter: ClaimReviewAdapter | null = null;
+  private memoryOpsAdapter: MemoryOpsAdapter | null = null;
 
   constructor(options: { mode: "hosted" | "live"; fetchImpl?: typeof fetch }) {
     this.mode = options.mode;
@@ -471,6 +535,11 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       authRes.csrf_token,
       this.fetchImpl
     );
+    this.memoryOpsAdapter = createHostedMemoryOpsTransport(
+      authRes.session,
+      authRes.csrf_token,
+      this.fetchImpl
+    );
 
     const account: AuthAccount = {
       userId: authRes.session.user_id,
@@ -535,6 +604,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     });
     this.eventAdapter = createLiveEventReviewTransport(bootstrap, this.fetchImpl);
     this.claimAdapter = createLiveClaimReviewTransport(bootstrap, this.fetchImpl);
+    this.memoryOpsAdapter = createLiveMemoryOpsTransport(bootstrap, this.fetchImpl);
 
     const account: AuthAccount = {
       userId: bootstrap.user_id,
@@ -681,12 +751,25 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     const projects: PipelineProject[] = importedRepos.map((repo, idx) => {
       const eventsRes = eventResponses[idx];
       const events = eventsRes?.ok ? eventsRes.data.items : [];
-      const proposals = events.map((ev) =>
+      // Only include CONFIRMED events or events that already have a Claim in Step 3 proposals
+      const proposalEvents = events.filter(
+        (ev) => ev.status === "CONFIRMED" || claimsByEvent.has(ev.event_id)
+      );
+      const proposals = proposalEvents.map((ev) =>
         buildProposalFromBackend(ev, claimsByEvent.get(ev.event_id) ?? null)
       );
-      const anyApproved = proposals.some((p) => p.status === "confirmed");
+      const generatedCount = proposals.filter(isProposalGenerated).length;
+      const anyApproved = proposals.some(
+        (p) => p.status === "confirmed" && isProposalGenerated(p)
+      );
       const currentStep: PipelineStepId =
-        proposals.length === 0 ? 1 : anyApproved ? 3 : 2;
+        events.length === 0
+          ? 1
+          : anyApproved
+            ? 4
+            : generatedCount > 0
+              ? 3
+              : 2;
 
       const latestClaimUpdated = events.reduce((acc, ev) => {
         const c = claimsByEvent.get(ev.event_id);
@@ -702,7 +785,13 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         updatedAt: now,
         currentStep,
         viewingStep: currentStep,
-        highestCompletedStep: anyApproved ? 3 : proposals.length > 0 ? 1 : 0,
+        highestCompletedStep: (anyApproved
+          ? 4
+          : generatedCount > 0
+            ? 2
+            : events.length > 0
+              ? 1
+              : 0) as 0 | 1 | 2 | 3 | 4,
         lockedRepository: {
           repoId: repo.repoId,
           fullName: repo.fullName,
@@ -715,13 +804,15 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         },
         analysis: {
           ...createIdleAnalysisState(),
-          phase: proposals.length > 0 ? "succeeded" : "idle",
+          phase: events.length > 0 ? "succeeded" : "idle",
           syncRunId: repo.latestSyncRunId ?? null,
-          processingStatus: proposals.length > 0 ? "COMPLETED" : "PENDING",
-          percent: proposals.length > 0 ? 100 : 0,
-          importedEventCount: proposals.length,
-          generatedProposalCount: proposals.filter((p) => Boolean(p.claimId)).length,
+          processingStatus: events.length > 0 ? "COMPLETED" : "PENDING",
+          percent: events.length > 0 ? 100 : 0,
+          importedEventCount: events.length,
+          generatedProposalCount: generatedCount,
         },
+        workEvents: events,
+        selectedWorkEventIds: [],
         proposals,
         selectedProposalIds: [],
         finalizedAt: anyApproved ? now : null,
@@ -811,22 +902,300 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     return boot.ok ? boot.data.repositories.map(mapRepoOptionToCandidate) : [];
   }
 
-  public async runRepositoryAnalysis(
-    options: AnalysisExecutionOptions
-  ): Promise<AnalysisExecutionResult> {
-    if (!this.importAdapter || !this.eventAdapter || !this.claimAdapter) {
+  public getMemoryOpsAdapter(): MemoryOpsAdapter | null {
+    return this.memoryOpsAdapter;
+  }
+
+  public async refreshWorkEvents(repoId: string): Promise<WorkEventSummaryItem[]> {
+    if (!this.eventAdapter) return [];
+    const res = await this.eventAdapter.listWorkEvents({
+      source_resource_id: repoId,
+      status: "ALL",
+      limit: 50,
+    });
+    return res.ok ? res.data.items : [];
+  }
+
+  public async getWorkEventDetail(
+    eventId: string
+  ): Promise<{ ok: boolean; detail?: WorkEventDetailResponse; error?: string }> {
+    if (!this.eventAdapter) {
+      return { ok: false, error: "작업 이벤트 서비스에 연결되지 않았습니다." };
+    }
+    const res = await this.eventAdapter.getWorkEventDetail(eventId);
+    if (!res.ok) return { ok: false, error: res.error.message };
+    return { ok: true, detail: res.data };
+  }
+
+  public async confirmWorkEvents(
+    events: WorkEventSummaryItem[]
+  ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
+    if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
+    const candidates = events.filter(
+      (e) => e.status === "CANDIDATE" || e.status === "STALE"
+    );
+    const repoId = events[0]?.source_resource_id;
+    if (candidates.length === 0) {
+      return {
+        ok: true,
+        workEvents: repoId ? await this.refreshWorkEvents(repoId) : undefined,
+      };
+    }
+    const res = await this.eventAdapter.bulkConfirmWorkEvents({
+      items: candidates.map((e) => ({
+        event_id: e.event_id,
+        expected_version: e.version,
+      })),
+    });
+    const refreshed = repoId ? await this.refreshWorkEvents(repoId) : undefined;
+    if (!res.ok) {
+      return { ok: false, workEvents: refreshed, error: res.error.message };
+    }
+    if (res.data.failed_count > 0 && res.data.confirmed_count === 0) {
+      return {
+        ok: false,
+        workEvents: refreshed,
+        error: "일부 작업 단위의 버전이 변경되어 확정하지 못했습니다. 목록을 새로고침했습니다.",
+      };
+    }
+    return { ok: true, workEvents: refreshed };
+  }
+
+  public async editWorkEvent(input: {
+    event: WorkEventSummaryItem;
+    title: string;
+    problem: string | null;
+    action: string | null;
+    outcome: string | null;
+  }): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
+    if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
+    const res = await this.eventAdapter.editWorkEvent({
+      event_id: input.event.event_id,
+      expected_version: input.event.version,
+      title: input.title,
+      problem: input.problem,
+      action: input.action,
+      outcome: input.outcome,
+    });
+    const refreshed = await this.refreshWorkEvents(input.event.source_resource_id);
+    if (!res.ok) {
+      return { ok: false, workEvents: refreshed, error: res.error.message };
+    }
+    return { ok: true, workEvents: refreshed };
+  }
+
+  public async excludeWorkEvents(
+    events: WorkEventSummaryItem[]
+  ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
+    if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
+    const targets = events.filter((e) => e.status !== "REJECTED");
+    const repoId = events[0]?.source_resource_id;
+    let firstError: string | undefined;
+    await runWithConcurrency(targets, 3, async (ev) => {
+      const res = await this.eventAdapter!.rejectWorkEvent({
+        event_id: ev.event_id,
+        expected_version: ev.version,
+        reason: "USER_EXCLUDED_IN_EVENT_INBOX",
+      });
+      if (!res.ok && !firstError) {
+        firstError = res.error.message;
+      }
+    });
+    const refreshed = repoId ? await this.refreshWorkEvents(repoId) : undefined;
+    return firstError
+      ? { ok: false, workEvents: refreshed, error: firstError }
+      : { ok: true, workEvents: refreshed };
+  }
+
+  public async splitWorkEvent(input: {
+    event: WorkEventSummaryItem;
+    partitions: SplitPartitionInput[];
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    result?: SplitWorkEventResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }> {
+    if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
+    const res = await this.eventAdapter.splitWorkEvent({
+      event_id: input.event.event_id,
+      expected_version: input.event.version,
+      partitions: input.partitions,
+      reason: input.reason ?? "User split mixed-purpose event into focused scopes",
+    });
+    const refreshed = await this.refreshWorkEvents(input.event.source_resource_id);
+    if (!res.ok) {
+      return { ok: false, workEvents: refreshed, error: res.error.message };
+    }
+    return { ok: true, result: res.data, workEvents: refreshed };
+  }
+
+  public async mergeWorkEvents(input: {
+    members: WorkEventSummaryItem[];
+    title: string;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    result?: MergeWorkEventsResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }> {
+    if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
+    if (input.members.length < 2) {
+      return {
+        ok: false,
+        error: "병합(USER_COMPOSITE)하려면 활성 작업 단위 2개 이상을 선택해야 합니다.",
+      };
+    }
+    const repoId = input.members[0].source_resource_id;
+    const res = await this.eventAdapter.mergeWorkEvents({
+      members: input.members.map((m) => ({
+        event_id: m.event_id,
+        expected_version: m.version,
+      })),
+      title: input.title,
+      reason: input.reason ?? "User merged related work events into one deliverable",
+    });
+    const refreshed = await this.refreshWorkEvents(repoId);
+    if (!res.ok) {
+      return { ok: false, workEvents: refreshed, error: res.error.message };
+    }
+    return { ok: true, result: res.data, workEvents: refreshed };
+  }
+
+  public async dissolveWorkEvent(input: {
+    event: WorkEventSummaryItem;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    result?: DissolveWorkEventResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }> {
+    if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
+    const res = await this.eventAdapter.dissolveWorkEvent({
+      event_id: input.event.event_id,
+      expected_version: input.event.version,
+      reason: input.reason ?? "User dissolved USER_COMPOSITE event",
+    });
+    const refreshed = await this.refreshWorkEvents(input.event.source_resource_id);
+    if (!res.ok) {
+      return { ok: false, workEvents: refreshed, error: res.error.message };
+    }
+    return { ok: true, result: res.data, workEvents: refreshed };
+  }
+
+  public async listEventFacts(
+    eventId: string
+  ): Promise<{ ok: boolean; facts: FactSummaryItem[]; error?: string }> {
+    if (!this.claimAdapter) return { ok: false, facts: [], error: "연결되지 않음" };
+    const res = await this.claimAdapter.listFacts({
+      event_id: eventId,
+      include_superseded: false,
+      limit: 50,
+    });
+    if (!res.ok) return { ok: false, facts: [], error: res.error.message };
+    return { ok: true, facts: res.data.items };
+  }
+
+  public async extractEventFacts(
+    eventId: string
+  ): Promise<{ ok: boolean; facts: FactSummaryItem[]; error?: string }> {
+    if (!this.claimAdapter?.extractEventFacts) {
+      return { ok: false, facts: [], error: "연결되지 않음" };
+    }
+    await this.ensureWorkEventConfirmed(eventId);
+    const res = await this.claimAdapter.extractEventFacts({ event_id: eventId });
+    if (!res.ok) return { ok: false, facts: [], error: res.error.message };
+    if (res.data.extraction_status !== "SUCCEEDED" && res.data.facts.length === 0) {
+      return {
+        ok: false,
+        facts: [],
+        error:
+          res.data.reason_message ??
+          localizeGenerationReason(res.data.reason_code),
+      };
+    }
+    return { ok: true, facts: res.data.facts };
+  }
+
+  public async getFactSupports(
+    factId: string
+  ): Promise<{ ok: boolean; supports?: FactSupportsResponse; error?: string }> {
+    if (!this.claimAdapter) return { ok: false, error: "연결되지 않음" };
+    const res = await this.claimAdapter.getFactSupports(factId);
+    if (!res.ok) return { ok: false, error: res.error.message };
+    return { ok: true, supports: res.data };
+  }
+
+  public async approveFact(input: {
+    fact: FactSummaryItem;
+    reason?: string;
+  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }> {
+    if (!this.claimAdapter) return { ok: false, error: "연결되지 않음" };
+    const res = await this.claimAdapter.approveFact({
+      fact_id: input.fact.fact_id,
+      expected_version: input.fact.version,
+      reason: input.reason ?? "User verified fact against source evidence",
+    });
+    if (!res.ok) return { ok: false, error: res.error.message };
+    return { ok: true, fact: res.data.fact };
+  }
+
+  public async editFact(input: {
+    fact: FactSummaryItem;
+    predicate: string;
+    objectText: string;
+    reason?: string;
+  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }> {
+    if (!this.claimAdapter) return { ok: false, error: "연결되지 않음" };
+    const res = await this.claimAdapter.editFact({
+      fact_id: input.fact.fact_id,
+      expected_version: input.fact.version,
+      predicate: input.predicate,
+      object_text: input.objectText,
+      reason: input.reason ?? "User refined canonical fact wording",
+    });
+    if (!res.ok) return { ok: false, error: res.error.message };
+    return { ok: true, fact: res.data.fact };
+  }
+
+  public async rejectFact(input: {
+    fact: FactSummaryItem;
+    reason: string;
+  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }> {
+    if (!this.claimAdapter) return { ok: false, error: "연결되지 않음" };
+    const res = await this.claimAdapter.rejectFact({
+      fact_id: input.fact.fact_id,
+      expected_version: input.fact.version,
+      reason: input.reason || "USER_REJECTED_IN_FACT_REVIEW",
+    });
+    if (!res.ok) return { ok: false, error: res.error.message };
+    return { ok: true, fact: res.data.fact };
+  }
+
+  /**
+   * Step 1: One-time snapshot import + WorkEvent discovery (Notion UC-02 -> UC-03).
+   * Intentionally runs ZERO LLM calls so users can inspect, merge, split, and exclude
+   * WorkEvents BEFORE spending LLM quota.
+   */
+  public async runRepositoryImport(
+    options: ImportExecutionOptions
+  ): Promise<ImportExecutionResult> {
+    if (!this.importAdapter || !this.eventAdapter) {
       return {
         ok: false,
         phase: "failed",
         syncRunId: null,
-        proposals: [],
+        workEvents: [],
         errorCode: "ADAPTER_NOT_READY",
         errorMessage: "백엔드 세션이 초기화되지 않았습니다.",
         retryable: true,
       };
     }
 
-    const logs: AnalysisStageLog[] = createDefaultAnalysisLogs();
+    const logs: AnalysisStageLog[] = createDefaultImportLogs();
     const markLog = (
       index: number,
       status: AnalysisStageLog["status"],
@@ -843,8 +1212,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     };
 
     options.onProgress({
-      percent: 12,
-      currentMessage: `${options.repository.fullName} 스냅샷 가져오기를 시작하고 있습니다...`,
+      stageMode: "import",
+      percent: 15,
+      currentMessage: `${options.repository.fullName} 12개월 공개 스냅샷 수집을 시작하고 있습니다...`,
       logs: markLog(0, "running"),
     });
 
@@ -856,7 +1226,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         ok: false,
         phase: "failed",
         syncRunId: null,
-        proposals: [],
+        workEvents: [],
         logs: markLog(0, "failed", startRes.fault.message),
         errorCode: startRes.kind.toUpperCase(),
         errorMessage: startRes.fault.message,
@@ -866,7 +1236,6 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
     let activeRun = startRes.data.run;
 
-    // If re-analyzing a repo whose attached run had previously failed/canceled and retry is allowed, retry it cleanly
     if (
       (activeRun.status === "failed" || activeRun.status === "canceled") &&
       activeRun.retryPolicy.allowed
@@ -889,9 +1258,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           ok: false,
           phase: "failed",
           syncRunId: activeRun.runId,
-          proposals: [],
+          workEvents: [],
           errorCode: "CANCELLED",
-          errorMessage: "분석이 취소되었습니다.",
+          errorMessage: "수집이 취소되었습니다.",
           retryable: true,
         };
       }
@@ -899,16 +1268,18 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         break;
       }
 
-      // Throttle /progress to every 2nd poll to halve HTTP rate while keeping stage feedback live
       let snap = null;
       if (pollCount === 0 || pollCount % 2 === 0) {
-        snap = (await this.importAdapter.getImportRunProgress?.(activeRun.runId)) ?? null;
+        snap =
+          (await this.importAdapter.getImportRunProgress?.(activeRun.runId)) ??
+          null;
       }
       const pct = Math.max(
-        18,
-        Math.min(58, Math.round((snap?.overallPercent ?? 25 + pollCount * 2) * 0.6))
+        20,
+        Math.min(82, Math.round((snap?.overallPercent ?? 25 + pollCount * 3) * 0.82))
       );
       options.onProgress({
+        stageMode: "import",
         syncRunId: activeRun.runId,
         percent: pct,
         currentMessage:
@@ -916,17 +1287,16 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         logs: markLog(0, "running"),
       });
 
-      const delayMs =
-        pollCount < 3 ? 1400 : pollCount < 10 ? 2200 : 3000;
-      await new Promise((r) => window.setTimeout(r, delayMs));
+      const delayMs = pollCount < 3 ? 1400 : pollCount < 10 ? 2200 : 3000;
+      await sleepAbortable(delayMs, options.signal);
       if (options.signal?.aborted) {
         return {
           ok: false,
           phase: "failed",
           syncRunId: activeRun.runId,
-          proposals: [],
+          workEvents: [],
           errorCode: "CANCELLED",
-          errorMessage: "분석이 취소되었습니다.",
+          errorMessage: "수집이 취소되었습니다.",
           retryable: true,
         };
       }
@@ -941,7 +1311,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
             ok: false,
             phase: "rate_limited",
             syncRunId: activeRun.runId,
-            proposals: [],
+            workEvents: [],
             logs: markLog(0, "failed", polled.fault.message),
             errorCode: "RATE_LIMIT_EXCEEDED",
             errorMessage:
@@ -955,7 +1325,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
             ok: false,
             phase: "failed",
             syncRunId: activeRun.runId,
-            proposals: [],
+            workEvents: [],
             logs: markLog(0, "failed", polled.fault.message),
             errorCode: polled.fault.errorCode ?? "POLL_FAILED",
             errorMessage: polled.fault.message,
@@ -970,12 +1340,8 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         ok: false,
         phase: "failed",
         syncRunId: activeRun.runId,
-        proposals: [],
-        logs: markLog(
-          0,
-          "failed",
-          "백그라운드 스냅샷 수집이 계속 진행 중입니다."
-        ),
+        workEvents: [],
+        logs: markLog(0, "failed", "백그라운드 스냅샷 수집이 계속 진행 중입니다."),
         errorCode: "IMPORT_TIMEOUT",
         errorMessage:
           "저장소 스냅샷 수집이 백그라운드에서 계속 진행 중입니다. 잠시 후 '다시 시도'를 누르면 완료된 데이터를 바로 불러옵니다.",
@@ -997,7 +1363,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         ok: false,
         phase: isRateLimited ? "rate_limited" : "failed",
         syncRunId: activeRun.runId,
-        proposals: [],
+        workEvents: [],
         logs: markLog(0, "failed", errMsg),
         errorCode: activeRun.error?.code ?? "IMPORT_FAILED",
         errorMessage: errMsg,
@@ -1007,8 +1373,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
     markLog(0, "completed", "공개 PR · 커밋 스냅샷 수집을 완료했습니다.");
     options.onProgress({
+      stageMode: "import",
       syncRunId: activeRun.runId,
-      percent: 62,
+      percent: 88,
       currentMessage: "작업 단위(Work Event) 목록을 불러오고 있습니다...",
       logs: markLog(1, "running"),
     });
@@ -1021,10 +1388,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     if (!eventsRes.ok) {
       return {
         ok: false,
-        phase:
-          eventsRes.error.httpStatus === 429 ? "rate_limited" : "failed",
+        phase: eventsRes.error.httpStatus === 429 ? "rate_limited" : "failed",
         syncRunId: activeRun.runId,
-        proposals: [],
+        workEvents: [],
         logs: markLog(1, "failed", eventsRes.error.message),
         errorCode: eventsRes.error.code,
         errorMessage: eventsRes.error.message,
@@ -1032,134 +1398,11 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       };
     }
 
-    const events = eventsRes.data.items;
-    markLog(1, "completed", `${events.length}건의 작업 이벤트를 식별했습니다.`);
-
-    const claimsByEvent = new Map<string, ClaimDetailResponse | ClaimSummaryItem>();
-    if (!options.forceRegenerate) {
-      const { claimsByEvent: existingMap } =
-        await this.fetchAllWorkspaceClaims(3);
-      for (const [evId, c] of existingMap.entries()) {
-        claimsByEvent.set(evId, c);
-      }
-    }
-
-    const targetsToGenerate = events
-      .filter(
-        (e) =>
-          e.status !== "REJECTED" &&
-          (options.forceRegenerate || !claimsByEvent.has(e.event_id))
-      )
-      .slice(0, 10);
-
-    let warningMessage: string | null = null;
-    const isHostedUnconfigured =
-      this.mode === "hosted" && !options.llm.configured;
-
-    if (targetsToGenerate.length > 0 && isHostedUnconfigured) {
-      markLog(
-        2,
-        "warning",
-        "LLM API 키 미연결 상태로 메타데이터 요약만 구성했습니다."
-      );
-      markLog(
-        3,
-        "warning",
-        "우측 상단 'AI 키 연결'에서 키를 설정하면 성과 문장을 자동 생성합니다."
-      );
-      markLog(4, "completed");
-      warningMessage =
-        "LLM API 키가 연결되지 않아 저장소 활동 요약만 먼저 불러왔습니다. 우측 상단에서 API 키를 연결한 뒤 'AI 재생성' 또는 다시 분석을 실행해 주세요.";
-    } else if (targetsToGenerate.length > 0) {
-      options.onProgress({
-        percent: 68,
-        currentMessage: `작업 이벤트 ${targetsToGenerate.length}건 확정 및 사실 추출 준비 중...`,
-        logs: markLog(2, "running"),
-      });
-
-      // Batch-confirm all CANDIDATE events in one bounded parallel batch
-      const candidateTargets = targetsToGenerate.filter(
-        (ev) => ev.status === "CANDIDATE"
-      );
-      if (candidateTargets.length > 0) {
-        await this.eventAdapter.bulkConfirmWorkEvents({
-          items: candidateTargets.map((ev) => ({
-            event_id: ev.event_id,
-            expected_version: ev.version,
-          })),
-        });
-      }
-      markLog(2, "completed", `${targetsToGenerate.length}건의 핵심 작업 이벤트를 확정했습니다.`);
-
-      options.onProgress({
-        percent: 72,
-        currentMessage: `AI 성과 문장 초안 생성 중 (0/${targetsToGenerate.length})...`,
-        logs: markLog(3, "running"),
-      });
-
-      let completedGen = 0;
-      let failedGen = 0;
-      let firstReasonCode: string | null = null;
-      let firstErrorMessage: string | null = null;
-
-      await runWithConcurrency(targetsToGenerate, 3, async (ev) => {
-        if (options.signal?.aborted) return;
-        const genRes = await this.claimAdapter!.generateClaims({
-          confirmed_event_id: ev.event_id,
-        });
-        completedGen += 1;
-        if (genRes.ok && genRes.data.claims.length > 0) {
-          claimsByEvent.set(ev.event_id, genRes.data.claims[0]);
-        } else {
-          failedGen += 1;
-          if (!firstReasonCode) {
-            if (genRes.ok) {
-              firstReasonCode =
-                genRes.data.reason_code ?? genRes.data.generation_status;
-            } else {
-              firstReasonCode = genRes.error.code;
-              firstErrorMessage = genRes.error.message;
-            }
-          }
-        }
-        const genPct =
-          72 + Math.round((completedGen / targetsToGenerate.length) * 24);
-        options.onProgress({
-          percent: Math.min(96, genPct),
-          currentMessage: `AI 성과 문장 초안 생성 중 (${completedGen}/${targetsToGenerate.length})...`,
-          logs: markLog(
-            3,
-            "running",
-            `${completedGen}/${targetsToGenerate.length}건 처리 완료${failedGen > 0 ? ` (미생성 ${failedGen}건)` : ""}`
-          ),
-        });
-      });
-
-      if (failedGen > 0) {
-        markLog(
-          3,
-          failedGen === targetsToGenerate.length ? "warning" : "completed",
-          `${targetsToGenerate.length - failedGen}/${targetsToGenerate.length}건 AI 초안 생성 완료`
-        );
-        warningMessage =
-          firstErrorMessage ??
-          `${localizeGenerationReason(firstReasonCode)} (미생성 ${failedGen}/${targetsToGenerate.length}건)`;
-      } else {
-        markLog(
-          3,
-          "completed",
-          `${targetsToGenerate.length}건의 AI 성과 문장 초안을 생성했습니다.`
-        );
-      }
-      markLog(4, "completed", "원자(Atom) 단위 근거 대조를 완료했습니다.");
-    } else {
-      markLog(2, "completed");
-      markLog(3, "completed");
-      markLog(4, "completed");
-    }
-
-    const proposals = events.map((ev) =>
-      buildProposalFromBackend(ev, claimsByEvent.get(ev.event_id) ?? null)
+    const workEvents = eventsRes.data.items;
+    markLog(
+      1,
+      "completed",
+      `${workEvents.length}건의 작업 단위(Work Event) 후보를 식별했습니다.`
     );
 
     return {
@@ -1171,9 +1414,329 @@ export class HostedPipelineAdapter implements PipelineAdapter {
             ? "partial"
             : "succeeded",
       syncRunId: activeRun.runId,
+      workEvents,
+      logs: [...logs],
+      warningMessage:
+        activeRun.status === "limit_reached"
+          ? "설정된 수집 상한에 도달하여 일부 기간만 포함되었습니다."
+          : null,
+    };
+  }
+
+  /**
+   * Step 2 -> Step 3 & Batch Ungenerated Retry:
+   * Generates grounded Facts + Claims ONLY for user-selected/confirmed WorkEvents,
+   * using Notion §7 concurrency=1 with adaptive 429 cooldown & retry, and NEVER
+   * fabricating USER_CONFIRMED or duplicating summaryLine for ungenerated items.
+   */
+  public async generateClaimsForEvents(
+    options: ClaimGenerationExecutionOptions
+  ): Promise<AnalysisExecutionResult> {
+    if (!this.eventAdapter || !this.claimAdapter) {
+      return {
+        ok: false,
+        phase: "failed",
+        syncRunId: null,
+        proposals: [],
+        errorCode: "ADAPTER_NOT_READY",
+        errorMessage: "백엔드 클레임 서비스에 연결되지 않았습니다.",
+        retryable: true,
+      };
+    }
+
+    const logs: AnalysisStageLog[] = createDefaultGenerationLogs();
+    const markLog = (
+      index: number,
+      status: AnalysisStageLog["status"],
+      detail?: string
+    ) => {
+      const now = new Date().toISOString();
+      logs[index] = {
+        ...logs[index],
+        status,
+        detail: detail ?? logs[index].detail,
+        timestamp: now,
+      };
+      return [...logs];
+    };
+
+    const activeEvents = options.events.filter(
+      (e) => e.status !== "REJECTED" && e.status !== "SUPERSEDED"
+    );
+    if (activeEvents.length === 0) {
+      return {
+        ok: false,
+        phase: "failed",
+        syncRunId: null,
+        proposals: [],
+        errorCode: "NO_CONFIRMED_EVENTS",
+        errorMessage:
+          "AI 성과 문장을 생성할 확정된 작업 단위가 없습니다. Step 2에서 작업을 확정해 주세요.",
+        retryable: false,
+      };
+    }
+
+    const claimsByEvent = new Map<string, ClaimDetailResponse | ClaimSummaryItem>();
+    const failureMetaByEvent = new Map<
+      string,
+      { state: ProposalClaimGenerationState; error: string }
+    >();
+
+    if (!options.forceRegenerate) {
+      const { claimsByEvent: existingMap } =
+        await this.fetchAllWorkspaceClaims(3);
+      for (const [evId, c] of existingMap.entries()) {
+        claimsByEvent.set(evId, c);
+      }
+    }
+
+    const targetsToGenerate = activeEvents.filter(
+      (e) => options.forceRegenerate || !claimsByEvent.has(e.event_id)
+    );
+
+    let warningMessage: string | null = null;
+    const isHostedUnconfigured =
+      this.mode === "hosted" && !options.llm.configured;
+
+    if (targetsToGenerate.length > 0 && isHostedUnconfigured) {
+      markLog(
+        0,
+        "warning",
+        "LLM API 키 미연결 상태로 AI 생성을 건너뛰었습니다."
+      );
+      markLog(
+        1,
+        "warning",
+        "우측 상단 'AI 키 연결'에서 키를 설정한 뒤 '미생성 항목 이어서 AI 생성'을 실행해 주세요."
+      );
+      markLog(2, "warning", "AI 미생성 항목은 컨펌 대상에서 자동 제외됩니다.");
+      warningMessage =
+        "LLM API 키가 연결되지 않아 AI 성과 문장을 생성하지 않았습니다. 우측 상단에서 API 키를 연결한 뒤 '미생성 항목 이어서 AI 생성'을 눌러 주세요.";
+      for (const ev of targetsToGenerate) {
+        failureMetaByEvent.set(ev.event_id, {
+          state: "not_generated",
+          error: "LLM API 키를 연결하면 AI 성과 문장을 생성할 수 있습니다.",
+        });
+      }
+    } else if (targetsToGenerate.length > 0) {
+      options.onProgress({
+        stageMode: "generate",
+        percent: 14,
+        currentMessage: `선택한 작업 단위 ${targetsToGenerate.length}건 확정 상태 확인 및 사실 추출 준비 중...`,
+        logs: markLog(0, "running"),
+      });
+
+      const candidateTargets = targetsToGenerate.filter(
+        (ev) => ev.status === "CANDIDATE"
+      );
+      if (candidateTargets.length > 0) {
+        await this.eventAdapter.bulkConfirmWorkEvents({
+          items: candidateTargets.map((ev) => ({
+            event_id: ev.event_id,
+            expected_version: ev.version,
+          })),
+        });
+      }
+      markLog(
+        0,
+        "completed",
+        `${targetsToGenerate.length}건의 작업 단위를 확인하고 사실(Fact) 추출을 준비했습니다.`
+      );
+
+      options.onProgress({
+        stageMode: "generate",
+        percent: 22,
+        currentMessage: `AI 성과 문장 생성 중 (0/${targetsToGenerate.length}) — 한도 안전 순차 처리`,
+        logs: markLog(1, "running"),
+      });
+
+      let completedGen = 0;
+      let succeededGen = 0;
+      let failedGen = 0;
+      let rateLimitedCount = 0;
+      let consecutiveRateLimits = 0;
+      let pacingDelayMs = 350;
+      let firstReasonCode: string | null = null;
+      let firstErrorMessage: string | null = null;
+
+      // Notion AI / Career Memory Design §7: AI concurrency = 1/user with adaptive 429 pacing
+      for (let i = 0; i < targetsToGenerate.length; i++) {
+        const ev = targetsToGenerate[i];
+        if (options.signal?.aborted) break;
+
+        // If 2 consecutive events hit 429 even after backoff retry, pause cleanly and mark remaining as rate_limited
+        if (consecutiveRateLimits >= 2) {
+          rateLimitedCount += 1;
+          failedGen += 1;
+          failureMetaByEvent.set(ev.event_id, {
+            state: "rate_limited",
+            error:
+              "LLM 공급자 분당 요청 한도(429)로 대기 중입니다. 잠시 후 '미생성 항목 이어서 AI 생성'으로 재시도해 주세요.",
+          });
+          continue;
+        }
+
+        if (i > 0 && pacingDelayMs > 0) {
+          await sleepAbortable(pacingDelayMs, options.signal);
+          if (options.signal?.aborted) break;
+        }
+
+        const attemptGenerate = async () =>
+          this.claimAdapter!.generateClaims({
+            confirmed_event_id: ev.event_id,
+          });
+
+        let genRes = await attemptGenerate();
+        const is429 = (r: typeof genRes) =>
+          (r.ok && r.data.reason_code === "AI_RATE_LIMITED") ||
+          (!r.ok &&
+            (r.error.code === "AI_RATE_LIMITED" ||
+              r.error.httpStatus === 429));
+
+        // Automatic single cooldown retry on 429 before giving up on this event
+        if (is429(genRes) && !options.signal?.aborted) {
+          options.onProgress({
+            stageMode: "generate",
+            percent: Math.min(
+              92,
+              22 + Math.round((completedGen / targetsToGenerate.length) * 68)
+            ),
+            currentMessage: `LLM 분당 한도(429) 감지 — 6초 대기 후 자동 재시도 중 (${completedGen}/${targetsToGenerate.length})...`,
+            logs: markLog(
+              1,
+              "running",
+              `요청 한도(429) 완화를 위해 자동 대기 후 재시도 중...`
+            ),
+          });
+          await sleepAbortable(6000, options.signal);
+          pacingDelayMs = 3000;
+          if (!options.signal?.aborted) {
+            genRes = await attemptGenerate();
+          }
+        }
+
+        completedGen += 1;
+        if (genRes.ok && genRes.data.claims.length > 0) {
+          claimsByEvent.set(ev.event_id, genRes.data.claims[0]);
+          succeededGen += 1;
+          consecutiveRateLimits = 0;
+        } else {
+          failedGen += 1;
+          const hitRateLimit = is429(genRes);
+          if (hitRateLimit) {
+            rateLimitedCount += 1;
+            consecutiveRateLimits += 1;
+          } else {
+            consecutiveRateLimits = 0;
+          }
+          const code = genRes.ok
+            ? genRes.data.reason_code ?? genRes.data.generation_status
+            : genRes.error.code;
+          const msg = genRes.ok
+            ? genRes.data.reason_message ?? localizeGenerationReason(code)
+            : genRes.error.message;
+          if (!firstReasonCode) {
+            firstReasonCode = code;
+            firstErrorMessage = msg;
+          }
+          failureMetaByEvent.set(ev.event_id, {
+            state: hitRateLimit ? "rate_limited" : "failed",
+            error: msg,
+          });
+        }
+
+        const genPct =
+          22 + Math.round((completedGen / targetsToGenerate.length) * 70);
+        options.onProgress({
+          stageMode: "generate",
+          percent: Math.min(94, genPct),
+          currentMessage: `AI 성과 문장 생성 중 (${completedGen}/${targetsToGenerate.length} · 완료 ${succeededGen}건${failedGen > 0 ? ` · 미생성 ${failedGen}건` : ""})`,
+          logs: markLog(
+            1,
+            "running",
+            `${succeededGen}건 생성 완료${failedGen > 0 ? ` · 미생성 ${failedGen}건` : ""}`
+          ),
+        });
+      }
+
+      if (failedGen > 0) {
+        markLog(
+          1,
+          succeededGen === 0 ? "warning" : "completed",
+          `${succeededGen}/${targetsToGenerate.length}건 AI 성과 문장 생성 완료 (미생성 ${failedGen}건)`
+        );
+        warningMessage =
+          rateLimitedCount > 0
+            ? `LLM 공급자 요청 한도(429)에 도달해 ${succeededGen}건 생성 후 ${failedGen}건이 대기 상태입니다. 잠시 후 상단의 '미생성 ${failedGen}건 이어서 AI 생성' 버튼을 눌러 나머지를 이어서 생성해 주세요.`
+            : `${firstErrorMessage ?? localizeGenerationReason(firstReasonCode)} (미생성 ${failedGen}/${targetsToGenerate.length}건)`;
+      } else {
+        markLog(
+          1,
+          "completed",
+          `${succeededGen}건의 AI 성과 문장 초안을 모두 생성했습니다.`
+        );
+      }
+      markLog(
+        2,
+        "completed",
+        "원자(Atom) 단위 근거 대조 및 서버 검증 등급 계산을 완료했습니다."
+      );
+    } else {
+      markLog(0, "completed", "기존 확정 작업 및 추출 사실을 재사용합니다.");
+      markLog(1, "completed", "기존 생성된 AI 성과 문장을 불러왔습니다.");
+      markLog(2, "completed", "근거 검증 상태를 확인했습니다.");
+    }
+
+    const proposals = activeEvents.map((ev) =>
+      buildProposalFromBackend(
+        ev,
+        claimsByEvent.get(ev.event_id) ?? null,
+        failureMetaByEvent.get(ev.event_id)
+      )
+    );
+
+    return {
+      ok: true,
+      phase: warningMessage ? "partial" : "succeeded",
+      syncRunId: null,
       proposals,
       logs: [...logs],
       warningMessage,
+    };
+  }
+
+  public async runRepositoryAnalysis(
+    options: AnalysisExecutionOptions
+  ): Promise<AnalysisExecutionResult> {
+    const imp = await this.runRepositoryImport({
+      repository: options.repository,
+      simulateError: options.simulateError,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    });
+    if (!imp.ok) {
+      return {
+        ok: false,
+        phase: imp.phase,
+        syncRunId: imp.syncRunId,
+        proposals: [],
+        logs: imp.logs,
+        errorCode: imp.errorCode,
+        errorMessage: imp.errorMessage,
+        retryable: imp.retryable,
+      };
+    }
+    const gen = await this.generateClaimsForEvents({
+      repository: options.repository,
+      events: imp.workEvents,
+      llm: options.llm,
+      forceRegenerate: options.forceRegenerate,
+      onProgress: options.onProgress,
+      signal: options.signal,
+    });
+    return {
+      ...gen,
+      syncRunId: imp.syncRunId,
     };
   }
 
@@ -1589,6 +2152,25 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     }
 
     const supportsRes = await this.claimAdapter.getClaimSupports(proposal.claimId);
+    const linkedFacts: EvidenceFactSummary[] = [];
+    if (supportsRes.ok) {
+      const seenFacts = new Set<string>();
+      for (const atom of supportsRes.data.atoms) {
+        for (const sup of atom.supports) {
+          const f = sup.fact;
+          if (f && f.fact_id && !seenFacts.has(f.fact_id)) {
+            seenFacts.add(f.fact_id);
+            linkedFacts.push({
+              factId: f.fact_id,
+              factType: f.fact_type,
+              predicate: f.predicate,
+              objectText: f.object_text,
+              status: f.status,
+            });
+          }
+        }
+      }
+    }
     const firstNode = supportsRes.ok
       ? supportsRes.data.atoms[0]?.supports[0]?.fact_supports[0] ?? null
       : null;
@@ -1609,6 +2191,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         excerptLines: [],
         notice: "연결된 원문 스팬(Content Unit)이 없습니다.",
         retryable: false,
+        linkedFacts,
       };
     }
 
@@ -1643,6 +2226,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         excerptLines: [],
         notice: contentRes.error.message,
         retryable: Boolean(contentRes.error.retryable),
+        linkedFacts,
       };
     }
 
@@ -1670,6 +2254,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       excerptLines: contentRes.data.content.split("\n"),
       notice: "실시간 리비전 해시 검증에 성공했습니다. 창을 닫으면 즉시 폐기됩니다.",
       retryable: false,
+      linkedFacts,
     };
   }
 
@@ -1722,7 +2307,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       return {
         ok: false,
         error:
-          "서버에 승인된 AI 성과 문장이 없습니다. Step 2에서 AI 초안을 생성하고 컨펌한 뒤 내보내기를 진행해 주세요.",
+          "서버에 승인된 AI 성과 문장이 없습니다. Step 3에서 AI 초안을 생성하고 컨펌한 뒤 내보내기를 진행해 주세요.",
       };
     }
 

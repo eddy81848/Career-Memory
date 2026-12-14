@@ -46,6 +46,7 @@ export function StageProgressPanel({
   const isError =
     analysis.phase === "failed" || analysis.phase === "rate_limited";
   const isRunning = analysis.phase === "running";
+  const isImportStage = analysis.stageMode === "import";
 
   const progressTone = isError
     ? "danger"
@@ -64,7 +65,9 @@ export function StageProgressPanel({
               <div className="cm-progress-stage__badges">
                 <Badge tone={isError ? "danger" : isRunning ? "info" : "success"}>
                   {isRunning
-                    ? "분석 진행 중"
+                    ? isImportStage
+                      ? "수집 진행 중"
+                      : "AI 생성 중"
                     : analysis.phase === "rate_limited"
                       ? "RATE_LIMITED"
                       : analysis.phase === "failed"
@@ -75,13 +78,18 @@ export function StageProgressPanel({
                   후속 처리: {analysis.processingStatus}
                 </Badge>
                 <span className="cm-progress-stage__meta mono">
-                  {repository.fullName} · {llmModelLabel}
+                  {repository.fullName}
+                  {isImportStage ? " · GitHub Snapshot" : ` · ${llmModelLabel}`}
                 </span>
               </div>
               <h2 className="cm-progress-stage__title">
                 {isError
-                  ? "레포지토리 분석 또는 AI 생성이 중단되었습니다"
-                  : "레포지토리 활동 분석 및 AI 성과 초안 생성 중"}
+                  ? isImportStage
+                    ? "레포지토리 스냅샷 수집이 중단되었습니다"
+                    : "AI 성과 문장 생성이 중단되었습니다"
+                  : isImportStage
+                    ? "GitHub 공개 활동 수집 및 작업 단위(Work Event) 구성 중"
+                    : "확정된 작업 단위에서 사실(Fact) 추출 및 AI 성과 초안 생성 중"}
               </h2>
               <p
                 className="cm-progress-stage__status-text"
@@ -199,7 +207,9 @@ export function StageProgressPanel({
               data-testid="analysis-skeleton-preview"
             >
               <p className="cm-skeleton-preview__label">
-                생성 예정 AI 성과 제안 미리보기 (스트리밍 준비 중)
+                {isImportStage
+                  ? "수집된 PR · 직접 커밋 기반 작업 단위 목록 구성 중"
+                  : "확정된 작업 단위별 AI 성과 제안 생성 중 (공급자 요청 한도 준수)"}
               </p>
               <div className="cm-skeleton-preview__grid">
                 {[0, 1].map((idx) => (

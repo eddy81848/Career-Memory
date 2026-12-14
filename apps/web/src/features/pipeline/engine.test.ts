@@ -5,6 +5,8 @@ import {
   createNewPipelineProject,
   deserializeLocalWorkspace,
   getActiveProject,
+  isProposalConfirmable,
+  isProposalGenerated,
   pipelineReducer,
   renderCareerMemoryJson,
   renderCareerMemoryMarkdown,
@@ -159,7 +161,7 @@ function buildStateAtStep2() {
   return state;
 }
 
-describe("Career Memory v2.1 3-Step Pipeline Engine", () => {
+describe("Career Memory v2.2 4-Step Notion Pipeline Engine", () => {
   it("blocks private repositories and enforces write-once Repository Lock immutability", () => {
     let state = createInitialWorkspaceState({ mode: "demo", routePath: "/" });
     const proj = createNewPipelineProject({ id: "p1", initialStep: 1 });
@@ -203,14 +205,14 @@ describe("Career Memory v2.1 3-Step Pipeline Engine", () => {
     let state = buildStateAtStep2();
     state = pipelineReducer(state, { type: "CONFIRM_PROPOSAL", proposalId: "prop_1" });
     state = pipelineReducer(state, { type: "ADVANCE_TO_FINAL" });
-    expect(getActiveProject(state)?.currentStep).toBe(3);
-    expect(getActiveProject(state)?.viewingStep).toBe(3);
+    expect(getActiveProject(state)?.currentStep).toBe(4);
+    expect(getActiveProject(state)?.viewingStep).toBe(4);
     expect(computeProjectProgressPercent(getActiveProject(state)!)).toBe(100);
 
     // Non-destructive inspection of Step 1 -> viewingStep changes, proposals & currentStep stay 100% intact!
     state = pipelineReducer(state, { type: "VIEW_STEP", stepId: 1 });
     expect(getActiveProject(state)?.viewingStep).toBe(1);
-    expect(getActiveProject(state)?.currentStep).toBe(3);
+    expect(getActiveProject(state)?.currentStep).toBe(4);
     expect(getActiveProject(state)?.proposals).toHaveLength(3);
     expect(state.pendingRollback).toBeNull();
 
@@ -219,17 +221,17 @@ describe("Career Memory v2.1 3-Step Pipeline Engine", () => {
       type: "SET_LLM_CONFIG",
       llm: { ...state.llm, model: "gemini-2.5-flash" },
     });
-    expect(getActiveProject(state)?.currentStep).toBe(3);
+    expect(getActiveProject(state)?.currentStep).toBe(4);
     expect(getActiveProject(state)?.proposals).toHaveLength(3);
 
-    // Explicit re-run request from Step 1 -> confirmation modal -> wipes Step 2/3 while keeping Repo Lock
+    // Explicit re-run request from Step 1 -> confirmation modal -> wipes Step 2/3/4 while keeping Repo Lock
     state = pipelineReducer(state, {
       type: "REQUEST_ROLLBACK",
       targetStep: 1,
       autoStartReanalysis: true,
     });
     expect(state.pendingRollback?.targetStep).toBe(1);
-    expect(state.pendingRollback?.affectedSteps).toEqual([2, 3]);
+    expect(state.pendingRollback?.affectedSteps).toEqual([2, 3, 4]);
     expect(state.pendingRollback?.willPreserveRepoLock).toBe(true);
 
     state = pipelineReducer(state, { type: "CONFIRM_ROLLBACK" });
@@ -292,8 +294,8 @@ describe("Career Memory v2.1 3-Step Pipeline Engine", () => {
     expect(serialized).not.toContain("AIza");
 
     const parsed = deserializeLocalWorkspace(serialized);
-    expect(parsed?.projects[0].currentStep).toBe(3);
-    expect(parsed?.projects[0].viewingStep).toBe(3);
+    expect(parsed?.projects[0].currentStep).toBe(4);
+    expect(parsed?.projects[0].viewingStep).toBe(4);
 
     const md = renderCareerMemoryMarkdown(parsed!.projects[0]);
     expect(md).toContain("Raw Code Quotes Included");
@@ -357,5 +359,65 @@ describe("Career Memory v2.1 3-Step Pipeline Engine", () => {
     const restored = deserializeLocalWorkspace(serialized);
     expect(restored?.projects[0].exportReceipts[0].exportId).toBe("exp_1");
     expect(restored?.projects[0].exportReceipts[0].renderedContent).toBe("");
+  });
+
+  it("blocks confirmation on ungenerated/429 proposals and merges batch-generated drafts cleanly", () => {
+    let state = buildStateAtStep2();
+    const ungenerated = makeProposal({
+      id: "prop_429",
+      eventId: "evt_429",
+      claimId: null,
+      claimText: "",
+      originalClaimText: "",
+      verification: "UNVERIFIED",
+      atoms: [],
+      claimGenerationState: "rate_limited",
+      generationError: "HTTP 429 rate limit",
+    });
+
+    state = pipelineReducer(state, {
+      type: "COMPLETE_ANALYSIS",
+      payload: {
+        phase: "partial_with_limit",
+        syncRunId: "run_1",
+        proposals: [makeProposal({ id: "prop_1" }), ungenerated],
+      },
+    });
+
+    const p429 = getActiveProject(state)!.proposals.find((p) => p.id === "prop_429")!;
+    expect(isProposalGenerated(p429)).toBe(false);
+    expect(isProposalConfirmable(p429)).toBe(false);
+
+    // Single confirm & confirm-all MUST refuse to confirm ungenerated items
+    state = pipelineReducer(state, { type: "CONFIRM_PROPOSAL", proposalId: "prop_429" });
+    expect(
+      getActiveProject(state)!.proposals.find((p) => p.id === "prop_429")?.status
+    ).toBe("pending");
+
+    state = pipelineReducer(state, { type: "CONFIRM_ALL_VERIFIED_PROPOSALS" });
+    expect(
+      getActiveProject(state)!.proposals.find((p) => p.id === "prop_1")?.status
+    ).toBe("confirmed");
+    expect(
+      getActiveProject(state)!.proposals.find((p) => p.id === "prop_429")?.status
+    ).toBe("pending");
+
+    // Batch generation merges freshly generated claim in place
+    state = pipelineReducer(state, {
+      type: "MERGE_GENERATED_PROPOSALS",
+      proposals: [
+        makeProposal({
+          id: "prop_429",
+          eventId: "evt_429",
+          claimId: "clm_429",
+          claimText: "CI 워크플로우 회귀 검증 파이프라인을 자동화했습니다.",
+          claimGenerationState: "generated",
+          generationError: null,
+        }),
+      ],
+    });
+    const merged = getActiveProject(state)!.proposals.find((p) => p.id === "prop_429")!;
+    expect(isProposalGenerated(merged)).toBe(true);
+    expect(isProposalConfirmable(merged)).toBe(true);
   });
 });

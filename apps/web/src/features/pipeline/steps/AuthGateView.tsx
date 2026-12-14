@@ -87,8 +87,8 @@ export function AuthGateView({
           GitHub 공개 활동에서 근거 있는 경력 서술을 완성하세요
         </h1>
         <p className="cm-auth-hero__sub">
-          레포지토리 분석 → AI 제안 검토·일괄 컨펌 → 이력서·포트폴리오 내보내기까지
-          단 3단계로 정리합니다.
+          레포지토리 수집 → 작업 단위 정리(병합·분할) → 사실·AI 제안 검토 →
+          이력서·포트폴리오 내보내기까지 4단계로 정리합니다.
         </p>
 
         <Card className="cm-auth-card">
@@ -96,14 +96,18 @@ export function AuthGateView({
             <div className="cm-auth-steps-preview">
               <div className="cm-auth-step-chip">
                 <span className="mono">01</span>
-                <span>레포지토리 선택 · 분석</span>
+                <span>레포지토리 수집</span>
               </div>
               <div className="cm-auth-step-chip">
                 <span className="mono">02</span>
-                <span>AI 제안 수정 · 일괄 컨펌</span>
+                <span>작업 단위 정리 · 병합 · 분할</span>
               </div>
               <div className="cm-auth-step-chip">
                 <span className="mono">03</span>
+                <span>사실 · AI 제안 검토</span>
+              </div>
+              <div className="cm-auth-step-chip">
+                <span className="mono">04</span>
                 <span>최종 결과물 편집 · 내보내기</span>
               </div>
             </div>

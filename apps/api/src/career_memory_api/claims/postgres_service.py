@@ -2697,12 +2697,30 @@ class PostgresClaimService:
                AND em.source_object_id = so.id
                AND em.event_id = %s::uuid
                AND em.status = 'ACTIVE'
+            LEFT JOIN public.event_composite_memberships ecm
+                ON ecm.workspace_id = dj.workspace_id
+               AND ecm.composite_event_id = %s::uuid
+               AND ecm.status = 'ACTIVE'
+            LEFT JOIN public.work_events cwe
+                ON cwe.workspace_id = so.workspace_id
+               AND cwe.id = ecm.member_event_id
+               AND cwe.primary_anchor_source_object_id = so.id
+            LEFT JOIN public.event_memberships cem
+                ON cem.workspace_id = so.workspace_id
+               AND cem.event_id = ecm.member_event_id
+               AND cem.source_object_id = so.id
+               AND cem.status = 'ACTIVE'
             WHERE dj.workspace_id = %s::uuid
               AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL')
-              AND (we.id IS NOT NULL OR em.id IS NOT NULL)
+              AND (
+                  we.id IS NOT NULL
+                  OR em.id IS NOT NULL
+                  OR cwe.id IS NOT NULL
+                  OR cem.id IS NOT NULL
+              )
             LIMIT 1
             """,
-            (event_id, event_id, workspace_id),
+            (event_id, event_id, event_id, workspace_id),
         )
         return cur.fetchone() is not None
 

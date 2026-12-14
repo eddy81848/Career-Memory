@@ -887,6 +887,9 @@ class ByokLlmPipelineService:
             metadata_ctx["activity_summary"] = {
                 k: act_dump[k] for k in allowed_act_keys if k in act_dump
             }
+        composite_members = event_info.get("composite_member_summaries")
+        if isinstance(composite_members, list) and composite_members:
+            metadata_ctx["merged_member_events"] = composite_members[:8]
 
         input_hash = _sha256_json(
             {
@@ -2350,21 +2353,56 @@ class ByokLlmPipelineService:
                 cur, workspace_id=workspace_id, event_id=event_id
             )
 
-        # Collect linked source_objects and verify PUBLIC & ACTIVE resource policy
+        # Collect linked source_objects and verify PUBLIC & ACTIVE resource policy.
+        # For USER_COMPOSITE events (ADR-015 / T-304B), evidence spans all ACTIVE member events.
         source_object_ids: set[str] = set()
         primary_so_id = str(ev_row[8]) if ev_row[8] is not None else None
         if primary_so_id is not None:
             source_object_ids.add(primary_so_id)
+
+        member_event_ids: list[str] = [event_id]
+        composite_member_summaries: list[dict[str, Any]] = []
+        if anchor_mode is WorkEventAnchorMode.USER_COMPOSITE:
+            cur.execute(
+                """
+                SELECT
+                    m.member_event_id::text,
+                    me.primary_anchor_source_object_id::text,
+                    me.title,
+                    me.summary_metadata
+                FROM public.event_composite_memberships m
+                INNER JOIN public.work_events me
+                    ON me.workspace_id = m.workspace_id
+                   AND me.id = m.member_event_id
+                WHERE m.workspace_id = %s::uuid
+                  AND m.composite_event_id = %s::uuid
+                  AND m.status = 'ACTIVE'
+                ORDER BY m.ordinal ASC, m.member_event_id ASC
+                """,
+                (workspace_id, event_id),
+            )
+            for m_ev_id, m_primary_so, m_title, m_summary_meta in cur.fetchall():
+                member_event_ids.append(str(m_ev_id))
+                if m_primary_so is not None:
+                    so_str = str(m_primary_so)
+                    source_object_ids.add(so_str)
+                    if primary_so_id is None:
+                        primary_so_id = so_str
+                m_act = extract_activity_summary(m_summary_meta)
+                entry: dict[str, Any] = {"title": str(m_title)}
+                if m_act is not None and m_act.summary_line:
+                    entry["summary_line"] = m_act.summary_line
+                composite_member_summaries.append(entry)
 
         cur.execute(
             """
             SELECT source_object_id::text
             FROM public.event_memberships
             WHERE workspace_id = %s::uuid
-              AND event_id = %s::uuid
+              AND event_id = ANY(%s::uuid[])
               AND status = 'ACTIVE'
             """,
-            (workspace_id, event_id),
+            (workspace_id, member_event_ids),
         )
         for (so_id,) in cur.fetchall():
             source_object_ids.add(str(so_id))
@@ -2417,6 +2455,7 @@ class ByokLlmPipelineService:
             if rev_row is not None:
                 primary_revision_id = str(rev_row[0])
 
+        content_unit_limit = 6 if anchor_mode is WorkEventAnchorMode.USER_COMPOSITE else 4
         content_units: list[dict[str, str]] = []
         if sorted_so_ids:
             cur.execute(
@@ -2455,9 +2494,9 @@ class ByokLlmPipelineService:
                     END ASC,
                     cu.ordinal ASC,
                     cu.id ASC
-                LIMIT 4
+                LIMIT %s
                 """,
-                (workspace_id, sorted_so_ids),
+                (workspace_id, sorted_so_ids, content_unit_limit),
             )
             for row in cur.fetchall():
                 content_units.append(
@@ -2481,6 +2520,7 @@ class ByokLlmPipelineService:
             "action": str(ev_row[5]) if ev_row[5] is not None else None,
             "outcome": str(ev_row[6]) if ev_row[6] is not None else None,
             "summary_metadata": dict(ev_row[7] or {}),
+            "composite_member_summaries": composite_member_summaries,
             "primary_source_object_id": primary_so_id,
             "primary_revision_id": primary_revision_id,
             "content_units": content_units,

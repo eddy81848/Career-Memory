@@ -167,6 +167,44 @@ export function EvidenceDrawer({
               </div>
             )}
 
+            {evidence.linkedFacts && evidence.linkedFacts.length > 0 ? (
+              <div
+                className="cm-evidence-atoms"
+                data-testid="evidence-linked-facts"
+              >
+                <h4 className="cm-evidence-atoms__title">
+                  4계층 근거 체인: 연결된 핵심 사실(Canonical Fact)
+                </h4>
+                <ul className="cm-evidence-atoms__list">
+                  {evidence.linkedFacts.map((fact) => (
+                    <li key={fact.factId} className="cm-evidence-atom-row">
+                      <span className="cm-evidence-atom-row__left">
+                        <span className="mono cm-evidence-atom-type">
+                          {fact.factType}
+                        </span>
+                        <span>
+                          <strong>{fact.predicate}</strong> · {fact.objectText}
+                        </span>
+                      </span>
+                      <Badge
+                        tone={
+                          fact.status === "SUPPORTED"
+                            ? "success"
+                            : fact.status === "USER_CONFIRMED"
+                              ? "info"
+                              : fact.status === "CONFLICTED"
+                                ? "danger"
+                                : "neutral"
+                        }
+                      >
+                        {fact.status}
+                      </Badge>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
             {proposal && proposal.atoms.length > 0 ? (
               <div className="cm-evidence-atoms">
                 <h4 className="cm-evidence-atoms__title">

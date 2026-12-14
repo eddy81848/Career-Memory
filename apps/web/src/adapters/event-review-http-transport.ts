@@ -1022,7 +1022,10 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
 
   constructor(options: EventReviewHttpTransportOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.fetchImpl =
+      !options.fetchImpl || options.fetchImpl === globalThis.fetch
+        ? globalThis.fetch.bind(globalThis)
+        : options.fetchImpl;
     this.keyGenerator = options.keyGenerator ?? generateUuidV4;
     this.defaultHeaders = options.defaultHeaders ?? {};
   }

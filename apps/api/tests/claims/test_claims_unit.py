@@ -843,3 +843,102 @@ def test_stage3c_adversarial_scn04_through_scn14_matrix() -> None:
         is ClaimAtomStatus.UNSUPPORTED
     )
 
+
+def test_korean_particle_normalization_supports_faithful_edits_and_blocks_hallucination() -> None:
+    """Faithful Korean particle edits match canonical facts while ungrounded claims stay blocked."""
+    from career_memory_api.claims import ClaimAtomDraftItem
+    from career_memory_api.claims.validator import (
+        DeterministicClaimValidatorAdapter,
+        _extract_tokens,
+    )
+
+    tokens = _extract_tokens("PostgreSQL 랭킹과 커서 페이지네이션을 검색 게이트웨이에서 구현했습니다")
+    assert "postgresql" in tokens
+    assert "랭킹" in tokens
+    assert "페이지네이션" in tokens
+    assert "게이트웨이" in tokens
+
+    fact = FactEvidenceSnapshot(
+        fact_id="f-ko-1",
+        event_id="evt-ko-1",
+        version=1,
+        fact_type=FactType.ACTION,
+        status=FactStatus.SUPPORTED,
+        predicate="검색 게이트웨이 기능 구현",
+        object_text="PostgreSQL FTS 랭킹 및 버전드 커서 페이지네이션 구현",
+        subject_identity_id=None,
+        normalized_value={},
+        metric_details=None,
+        semantic=FactSemanticAttributes(),
+        active_direct_support_ids=("fs-ko-1",),
+        active_contradicts_support_ids=(),
+        support_units={"fs-ko-1": ("cu-ko-1", "rev-ko-1", "ACTIVE", False)},
+    )
+    access = _access()
+    validator = ClaimSupportValidator(stage_runner=_runner())
+    adapter = DeterministicClaimValidatorAdapter(
+        fact_snapshots={fact.fact_id: fact},
+        contributions=(),
+    )
+
+    faithful = validator.validate(
+        ClaimSupportValidationRequest(
+            access=access,
+            event_id="evt-ko-1",
+            claim_id="claim-ko-faithful",
+            claim_version=2,
+            generator_run_id="run-3a",
+            atomizer_run_id="run-3b",
+            validation_run_id="run-3c-ko-1",
+            atoms=(
+                ClaimAtomDraftItem(
+                    ordinal=0,
+                    atom_type=ClaimAtomType.ACTION,
+                    atom_text="PostgreSQL FTS 랭킹과 버전드 커서 페이지네이션 기반 검색 게이트웨이 기능을 구현했습니다.",
+                ),
+            ),
+            fact_snapshots={fact.fact_id: fact},
+            contributions=(),
+            identity_eligibilities={},
+            matched_content_unit_ids=frozenset({"cu-ko-1"}),
+            source_resource_id="res-1",
+            visibility=ResourceVisibility.PUBLIC,
+            budget=_budget(),
+            adapter=adapter,
+            provider_mode=LlmProviderMode.SYNTHETIC_FIXTURE_OFFLINE,
+            allow_synthetic_fixture_mode=True,
+        )
+    )
+    assert faithful.atom_results[0].status is ClaimAtomStatus.SUPPORTED
+
+    hallucinated = validator.validate(
+        ClaimSupportValidationRequest(
+            access=access,
+            event_id="evt-ko-1",
+            claim_id="claim-ko-hallucinated",
+            claim_version=3,
+            generator_run_id="run-3a",
+            atomizer_run_id="run-3b",
+            validation_run_id="run-3c-ko-2",
+            atoms=(
+                ClaimAtomDraftItem(
+                    ordinal=0,
+                    atom_type=ClaimAtomType.METRIC,
+                    atom_text="전사 모든 서비스 트래픽 500% 증가 및 지연시간 95% 단축을 달성했습니다.",
+                ),
+            ),
+            fact_snapshots={fact.fact_id: fact},
+            contributions=(),
+            identity_eligibilities={},
+            matched_content_unit_ids=frozenset({"cu-ko-1"}),
+            source_resource_id="res-1",
+            visibility=ResourceVisibility.PUBLIC,
+            budget=_budget(),
+            adapter=adapter,
+            provider_mode=LlmProviderMode.SYNTHETIC_FIXTURE_OFFLINE,
+            allow_synthetic_fixture_mode=True,
+        )
+    )
+    assert hallucinated.atom_results[0].status is ClaimAtomStatus.UNSUPPORTED
+
+

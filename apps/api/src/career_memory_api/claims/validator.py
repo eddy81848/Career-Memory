@@ -246,12 +246,25 @@ def compute_claim_validation_input_hash(
     return f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
 
 
+_KO_PARTICLE_SUFFIX_RE = re.compile(
+    r"(?:에서|으로|부터|까지|처럼|보다|라고|으로|은|는|이|가|을|를|의|에|로|과|와|도|만|및)$"
+)
+
+
 def _extract_tokens(text: str) -> set[str]:
-    return {
-        tok
-        for tok in re.findall(r"[a-z0-9가-힣%._-]+", text.lower())
-        if len(tok) >= 2 and tok not in {"the", "and", "for", "with", "that", "from", "this", "into"}
-    }
+    tokens: set[str] = set()
+    stopwords = {"the", "and", "for", "with", "that", "from", "this", "into"}
+    for tok in re.findall(r"[a-z0-9가-힣%._-]+", text.lower()):
+        if len(tok) < 2 or tok in stopwords:
+            continue
+        # Normalize common Korean particles/postpositions so faithful Korean edits match canonical facts
+        if any("\uac00" <= ch <= "\ud7a3" for ch in tok) and len(tok) >= 3:
+            stripped = _KO_PARTICLE_SUFFIX_RE.sub("", tok)
+            if len(stripped) >= 2:
+                tokens.add(stripped)
+                continue
+        tokens.add(tok)
+    return tokens
 
 
 class DeterministicClaimValidatorAdapter:

@@ -161,6 +161,13 @@ function normalizeCountSource(
   return "UNKNOWN";
 }
 
+function resolveSafeFetch(fetchImpl?: typeof fetch): typeof fetch {
+  if (!fetchImpl || fetchImpl === globalThis.fetch) {
+    return globalThis.fetch.bind(globalThis);
+  }
+  return fetchImpl;
+}
+
 export function mapBootstrapResourceToPublicOption(
   res: BootstrapResourceItem
 ): PublicRepositoryOption {
@@ -180,11 +187,17 @@ export function mapBootstrapResourceToPublicOption(
 
   const effectiveCountSource: RepositoryCountSource =
     commits === null || prs === null ? "UNKNOWN" : countSource;
+  const normalizedVisibility =
+    String(res.visibility ?? "PUBLIC")
+      .trim()
+      .toUpperCase() === "PUBLIC"
+      ? "public"
+      : "private";
 
   return {
     repoId: res.source_resource_id,
     fullName: res.repository_full_name,
-    visibility: "public",
+    visibility: normalizedVisibility,
     defaultBranch:
       typeof res.default_branch === "string" ? res.default_branch.trim() : "",
     primaryLanguage: sanitizePrimaryLanguage(res.primary_language),
@@ -246,7 +259,7 @@ export class SameOriginFetchSyncRunTransport implements SyntheticHttpTransport {
     fetchImpl?: typeof fetch;
   }) {
     this.defaultHeaders = { ...options.defaultHeaders };
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.fetchImpl = resolveSafeFetch(options.fetchImpl);
   }
 
   public async send(
@@ -300,7 +313,7 @@ export class LiveImportServiceAdapter implements ImportServiceAdapter {
     options?: { fetchImpl?: typeof fetch }
   ) {
     this.bootstrap = bootstrap;
-    this.fetchImpl = options?.fetchImpl ?? fetch;
+    this.fetchImpl = resolveSafeFetch(options?.fetchImpl);
     this.syncClient = new ContractSyncRunClient({
       transport: new SameOriginFetchSyncRunTransport({
         defaultHeaders: buildLiveAuthHeaders(bootstrap),
@@ -364,11 +377,7 @@ export class LiveImportServiceAdapter implements ImportServiceAdapter {
 
   private findRepo(repoId: string | null): PublicRepositoryOption | null {
     if (!repoId) return this.repositories[0] ?? null;
-    return (
-      this.repositories.find((r) => r.repoId === repoId) ??
-      this.repositories[0] ??
-      null
-    );
+    return this.repositories.find((r) => r.repoId === repoId) ?? null;
   }
 
   public selectRepository(repoId: string): void {

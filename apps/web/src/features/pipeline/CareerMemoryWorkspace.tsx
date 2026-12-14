@@ -256,7 +256,7 @@ export function CareerMemoryWorkspace({
   const executeAnalysis = useCallback(
     async (
       lockedRepo: NonNullable<typeof activeProject>["lockedRepository"],
-      options?: { simulateRateLimit?: boolean }
+      options?: { simulateRateLimit?: boolean; forceRegenerate?: boolean }
     ) => {
       if (!lockedRepo) return;
       analysisAbortRef.current?.abort();
@@ -269,6 +269,7 @@ export function CareerMemoryWorkspace({
         repository: lockedRepo,
         llm: state.llm,
         simulateError: options?.simulateRateLimit ? "rate_limit" : null,
+        forceRegenerate: options?.forceRegenerate,
         signal: controller.signal,
         onProgress: (patch) => {
           dispatch({ type: "UPDATE_ANALYSIS_PROGRESS", patch });
@@ -305,6 +306,7 @@ export function CareerMemoryWorkspace({
           proposals: result.proposals,
           prAssociationUnknownCount: result.prAssociationUnknownCount,
           logs: result.logs,
+          warningMessage: result.warningMessage,
         },
       });
     },
@@ -354,19 +356,53 @@ export function CareerMemoryWorkspace({
     const locked = activeProject?.lockedRepository ?? null;
     dispatch({ type: "CONFIRM_ROLLBACK" });
     if (shouldAutoAnalyze && locked) {
-      await executeAnalysis(locked);
+      await executeAnalysis(locked, { forceRegenerate: true });
     }
   };
 
   // =========================================================================
-  // Step 2 Proposal Actions
+  // Step 2 Proposal Actions (Authoritative Server Sync on Hosted/Live)
   // =========================================================================
   const handleConfirmProposal = async (proposalId: string) => {
     markMutated();
     const target = activeProject?.proposals.find((p) => p.id === proposalId);
     if (!target) return;
-    dispatch({ type: "CONFIRM_PROPOSAL", proposalId });
-    await adapter.confirmProposals([target]);
+
+    if (hasUnsupportedAtoms(target)) {
+      dispatch({ type: "CONFIRM_PROPOSAL", proposalId });
+      return;
+    }
+
+    if (mode === "demo") {
+      dispatch({ type: "CONFIRM_PROPOSAL", proposalId });
+      await adapter.confirmProposals([target]);
+      return;
+    }
+
+    setBusyAction(true);
+    try {
+      const res = await adapter.confirmProposals([target]);
+      const updated = res.updatedItems ?? [];
+      if (updated.length > 0) {
+        dispatch({
+          type: "APPLY_SERVER_PROPOSAL_UPDATES",
+          updates: updated,
+          clearSelectionIds: [proposalId],
+          bannerNotice: null,
+        });
+      }
+      if (!res.ok) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "항목 컨펌에 실패했습니다.",
+          },
+        });
+      }
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const handleConfirmAllVerified = async () => {
@@ -375,9 +411,57 @@ export function CareerMemoryWorkspace({
     const eligible = activeProject.proposals.filter(
       (p) => p.status === "pending" && !hasUnsupportedAtoms(p)
     );
-    dispatch({ type: "CONFIRM_ALL_VERIFIED_PROPOSALS" });
-    if (eligible.length > 0) {
-      await adapter.confirmProposals(eligible);
+    const skippedUnsupported = activeProject.proposals.filter(
+      (p) => p.status === "pending" && hasUnsupportedAtoms(p)
+    ).length;
+
+    if (mode === "demo") {
+      dispatch({ type: "CONFIRM_ALL_VERIFIED_PROPOSALS" });
+      if (eligible.length > 0) {
+        await adapter.confirmProposals(eligible);
+      }
+      return;
+    }
+
+    if (eligible.length === 0) {
+      dispatch({ type: "CONFIRM_ALL_VERIFIED_PROPOSALS" });
+      return;
+    }
+
+    setBusyAction(true);
+    try {
+      const res = await adapter.confirmProposals(eligible);
+      const updated = res.updatedItems ?? [];
+      const failedCount = res.failedItems?.length ?? 0;
+      const notice =
+        failedCount > 0
+          ? {
+              tone: (updated.length > 0 ? "warning" : "danger") as
+                | "warning"
+                | "danger",
+              message:
+                updated.length > 0
+                  ? `${updated.length}건 컨펌 완료 · ${failedCount}건 실패 (${res.error ?? "서버 확인 필요"})`
+                  : res.error ?? "일괄 컨펌에 실패했습니다.",
+            }
+          : {
+              tone: (skippedUnsupported > 0 ? "warning" : "success") as
+                | "warning"
+                | "success",
+              message:
+                skippedUnsupported > 0
+                  ? `검증된 ${updated.length}건 일괄 컨펌 완료 · 근거 미확인 ${skippedUnsupported}건은 확인이 필요합니다.`
+                  : `검증된 ${updated.length}건을 한 번에 컨펌했습니다.`,
+            };
+
+      dispatch({
+        type: "APPLY_SERVER_PROPOSAL_UPDATES",
+        updates: updated,
+        clearSelectionIds: updated.map((u) => u.proposalId),
+        bannerNotice: notice,
+      });
+    } finally {
+      setBusyAction(false);
     }
   };
 
@@ -385,18 +469,102 @@ export function CareerMemoryWorkspace({
     markMutated();
     if (!activeProject) return;
     const selectedSet = new Set(activeProject.selectedProposalIds);
-    const targets = activeProject.proposals.filter((p) =>
+    const selectedTargets = activeProject.proposals.filter((p) =>
       selectedSet.has(p.id)
     );
-    dispatch({ type: "BULK_CONFIRM_SELECTED" });
-    await adapter.confirmProposals(targets);
+    const eligibleTargets = selectedTargets.filter(
+      (p) => p.status !== "confirmed" && !hasUnsupportedAtoms(p)
+    );
+    const blockedCount = selectedTargets.filter((p) =>
+      hasUnsupportedAtoms(p)
+    ).length;
+
+    if (mode === "demo") {
+      dispatch({ type: "BULK_CONFIRM_SELECTED" });
+      if (eligibleTargets.length > 0) {
+        await adapter.confirmProposals(eligibleTargets);
+      }
+      return;
+    }
+
+    if (eligibleTargets.length === 0) {
+      dispatch({ type: "BULK_CONFIRM_SELECTED" });
+      return;
+    }
+
+    setBusyAction(true);
+    try {
+      const res = await adapter.confirmProposals(eligibleTargets);
+      const updated = res.updatedItems ?? [];
+      const failedCount = res.failedItems?.length ?? 0;
+      const notice =
+        failedCount > 0
+          ? {
+              tone: (updated.length > 0 ? "warning" : "danger") as
+                | "warning"
+                | "danger",
+              message:
+                updated.length > 0
+                  ? `${updated.length}건 일괄 컨펌 완료 · ${failedCount}건 실패 (${res.error ?? "서버 오류"})`
+                  : res.error ?? "선택 항목 일괄 컨펌에 실패했습니다.",
+            }
+          : blockedCount > 0
+            ? {
+                tone: "warning" as const,
+                code: "BULK_CONFIRM_PARTIAL_BLOCKED",
+                message: `${updated.length}건 일괄 컨펌 완료 · 근거 미확인(UNSUPPORTED) 항목 ${blockedCount}건은 과장 방지 정책에 따라 제외되었습니다.`,
+              }
+            : {
+                tone: "success" as const,
+                message: `선택한 ${updated.length}건의 AI 제안을 일괄 컨펌했습니다.`,
+              };
+
+      dispatch({
+        type: "APPLY_SERVER_PROPOSAL_UPDATES",
+        updates: updated,
+        clearSelectionIds: activeProject.selectedProposalIds,
+        bannerNotice: notice,
+      });
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const handleExcludeProposal = async (proposalId: string) => {
     markMutated();
     const target = activeProject?.proposals.find((p) => p.id === proposalId);
-    dispatch({ type: "EXCLUDE_PROPOSAL", proposalId });
-    if (target) await adapter.excludeProposals([target]);
+    if (!target) return;
+
+    if (mode === "demo") {
+      dispatch({ type: "EXCLUDE_PROPOSAL", proposalId });
+      await adapter.excludeProposals([target]);
+      return;
+    }
+
+    setBusyAction(true);
+    try {
+      const res = await adapter.excludeProposals([target]);
+      const updated = res.updatedItems ?? [];
+      if (updated.length > 0) {
+        dispatch({
+          type: "APPLY_SERVER_PROPOSAL_UPDATES",
+          updates: updated,
+          clearSelectionIds: [proposalId],
+          bannerNotice: null,
+        });
+      }
+      if (!res.ok) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "항목 제외 처리에 실패했습니다.",
+          },
+        });
+      }
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const handleBulkExclude = async () => {
@@ -406,32 +574,165 @@ export function CareerMemoryWorkspace({
     const targets = activeProject.proposals.filter((p) =>
       selectedSet.has(p.id)
     );
-    dispatch({ type: "BULK_EXCLUDE_SELECTED" });
-    await adapter.excludeProposals(targets);
+
+    if (mode === "demo") {
+      dispatch({ type: "BULK_EXCLUDE_SELECTED" });
+      await adapter.excludeProposals(targets);
+      return;
+    }
+
+    setBusyAction(true);
+    try {
+      const res = await adapter.excludeProposals(targets);
+      const updated = res.updatedItems ?? [];
+      dispatch({
+        type: "APPLY_SERVER_PROPOSAL_UPDATES",
+        updates: updated,
+        clearSelectionIds: activeProject.selectedProposalIds,
+        bannerNotice: res.ok
+          ? {
+              tone: "info",
+              message: `선택한 ${updated.length}건을 제외 상태로 전환했습니다. (원본은 보존되며 언제든 복원할 수 있습니다.)`,
+            }
+          : {
+              tone: "danger",
+              message: res.error ?? "일괄 제외 처리에 실패했습니다.",
+            },
+      });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRestoreProposal = async (proposalId: string) => {
+    markMutated();
+    const target = activeProject?.proposals.find((p) => p.id === proposalId);
+    if (!target) return;
+
+    if (mode === "demo" || !adapter.restoreProposal) {
+      dispatch({ type: "RESTORE_PROPOSAL", proposalId });
+      return;
+    }
+
+    setBusyAction(true);
+    try {
+      const res = await adapter.restoreProposal(target);
+      if (!res.ok) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "제외 복원에 실패했습니다.",
+          },
+        });
+        return;
+      }
+      dispatch({
+        type: "APPLY_SERVER_PROPOSAL_UPDATES",
+        updates: [
+          {
+            proposalId,
+            claimId: res.updated?.claimId,
+            claimVersion: res.updated?.claimVersion,
+            supportGraphEpoch: res.updated?.supportGraphEpoch,
+            verification: res.updated?.verification,
+            atoms: res.updated?.atoms,
+            status: "pending",
+          },
+        ],
+        bannerNotice: {
+          tone: "info",
+          message: "제외되었던 항목을 검토 대기 상태로 복원했습니다.",
+        },
+      });
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const handleEditProposal = async (proposalId: string, nextText: string) => {
     markMutated();
     const target = activeProject?.proposals.find((p) => p.id === proposalId);
     if (!target) return;
-    const res = await adapter.editProposal(target, nextText);
-    if (!res.ok) {
-      dispatch({
-        type: "SET_BANNER",
-        notice: {
-          tone: "danger",
-          message: res.error ?? "문장 수정에 실패했습니다.",
-        },
+    const shouldReApprove = target.status === "confirmed";
+    setBusyAction(true);
+    try {
+      const res = await adapter.editProposal(target, nextText, {
+        reApproveIfConfirmed: shouldReApprove,
       });
+      if (!res.ok) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "문장 수정에 실패했습니다.",
+          },
+        });
+        return;
+      }
+      dispatch({
+        type: "EDIT_PROPOSAL_TEXT",
+        proposalId,
+        claimText: nextText,
+        claimId: res.claimId,
+        claimVersion: res.claimVersion,
+        supportGraphEpoch: res.supportGraphEpoch,
+        verification: res.verification,
+        atoms: res.atoms,
+      });
+      if (res.reApproved) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "success",
+            message: "수정한 문장이 근거 재검증 및 재승인되어 바로 내보낼 수 있습니다.",
+          },
+        });
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleUndoProposalEdit = async (proposalId: string) => {
+    markMutated();
+    const target = activeProject?.proposals.find((p) => p.id === proposalId);
+    if (!target || target.editHistory.length === 0) return;
+
+    if (mode === "demo") {
+      dispatch({ type: "UNDO_PROPOSAL_EDIT", proposalId });
       return;
     }
-    dispatch({
-      type: "EDIT_PROPOSAL_TEXT",
-      proposalId,
-      claimText: nextText,
-      claimVersion: res.claimVersion,
-      verification: res.verification,
-    });
+
+    const lastSnapshot = target.editHistory[target.editHistory.length - 1];
+    const shouldReApprove = target.status === "confirmed";
+    setBusyAction(true);
+    try {
+      const res = await adapter.editProposal(target, lastSnapshot.text, {
+        reApproveIfConfirmed: shouldReApprove,
+      });
+      if (!res.ok) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "이전 문장으로 되돌리기에 실패했습니다.",
+          },
+        });
+        return;
+      }
+      dispatch({
+        type: "UNDO_PROPOSAL_EDIT",
+        proposalId,
+        claimId: res.claimId,
+        claimVersion: res.claimVersion,
+        supportGraphEpoch: res.supportGraphEpoch,
+        verification: res.verification,
+        atoms: res.atoms,
+      });
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const handleRegenerateProposal = async (proposalId: string) => {
@@ -791,15 +1092,9 @@ export function CareerMemoryWorkspace({
               onBulkConfirm={handleBulkConfirm}
               onExcludeProposal={handleExcludeProposal}
               onBulkExclude={handleBulkExclude}
-              onRestoreProposal={(proposalId) => {
-                markMutated();
-                dispatch({ type: "RESTORE_PROPOSAL", proposalId });
-              }}
+              onRestoreProposal={handleRestoreProposal}
               onEditProposal={handleEditProposal}
-              onUndoProposalEdit={(proposalId) => {
-                markMutated();
-                dispatch({ type: "UNDO_PROPOSAL_EDIT", proposalId });
-              }}
+              onUndoProposalEdit={handleUndoProposalEdit}
               onRegenerateProposal={handleRegenerateProposal}
               onOpenEvidence={handleOpenEvidence}
               onAdvanceToFinal={() => {
@@ -818,10 +1113,7 @@ export function CareerMemoryWorkspace({
               project={activeProject}
               busy={busyAction}
               onEditProposal={handleEditProposal}
-              onUndoProposalEdit={(proposalId) => {
-                markMutated();
-                dispatch({ type: "UNDO_PROPOSAL_EDIT", proposalId });
-              }}
+              onUndoProposalEdit={handleUndoProposalEdit}
               onUpdateDocument={(payload) => {
                 markMutated();
                 dispatch({ type: "UPDATE_FINAL_DOCUMENT", payload });

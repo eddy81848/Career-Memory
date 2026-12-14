@@ -118,6 +118,16 @@ def assert_allowlisted_byok_url(url: str) -> str:
     return cleaned
 
 
+_SHARED_BYOK_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _get_shared_ssl_context() -> ssl.SSLContext:
+    global _SHARED_BYOK_SSL_CONTEXT
+    if _SHARED_BYOK_SSL_CONTEXT is None:
+        _SHARED_BYOK_SSL_CONTEXT = ssl.create_default_context()
+    return _SHARED_BYOK_SSL_CONTEXT
+
+
 def urllib_byok_wire_transport(
     url: str,
     headers: dict[str, str],
@@ -135,9 +145,8 @@ def urllib_byok_wire_transport(
         headers=headers,
         method="GET" if is_get else "POST",
     )
-    ssl_ctx = ssl.create_default_context()
     opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=ssl_ctx),
+        urllib.request.HTTPSHandler(context=_get_shared_ssl_context()),
         _NoRedirectHandler(),
     )
     try:

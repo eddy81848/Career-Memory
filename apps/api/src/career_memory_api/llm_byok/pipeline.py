@@ -297,6 +297,7 @@ class ByokLlmPipelineService:
         event_id: str,
         config: ByokLlmConfig,
         preloaded_event_info: dict[str, Any] | None = None,
+        out_matched_unit_ids: set[str] | None = None,
     ) -> ByokFactExtractionResponse:
         """Extract grounded facts for a WorkEvent using user-supplied BYOK LLM credentials."""
         evt_uuid = _parse_uuid_or_none(event_id)
@@ -331,6 +332,7 @@ class ByokLlmPipelineService:
                 access,
                 event_info=event_info,
                 config=config,
+                out_matched_unit_ids=out_matched_unit_ids,
             )
             if path_a_resp is not None:
                 return path_a_resp
@@ -348,6 +350,7 @@ class ByokLlmPipelineService:
         *,
         event_info: dict[str, Any],
         config: ByokLlmConfig,
+        out_matched_unit_ids: set[str] | None = None,
     ) -> ByokFactExtractionResponse | None:
         """Path A: Ephemeral Plan C refetch -> Stage 2A extraction -> Stage 2B validation -> SUPPORTED."""
         assert self._resolver is not None
@@ -377,6 +380,8 @@ class ByokLlmPipelineService:
                     continue
                 if resolution.metadata.status is not ResolutionStatus.MATCHED:
                     continue
+                if out_matched_unit_ids is not None:
+                    out_matched_unit_ids.add(uinfo["content_unit_id"])
                 text = ""
                 if resolution.ephemeral_unit is not None:
                     text = resolution.ephemeral_unit.text
@@ -1205,12 +1210,16 @@ class ByokLlmPipelineService:
             eligible_facts = [f for f in eligible_facts if f.fact_id in selected_set]
 
         # Step 1: Auto Fact Extraction when 0 eligible facts exist (and no explicit input_fact_ids)
+        # Keep ephemeral matched unit IDs verified during this request's Stage 2A refetch so Stage 3C
+        # avoids a redundant second GitHub round-trip for the exact same units (Plan C zero-raw preserved).
+        stage2_matched_unit_ids: set[str] = set()
         if not eligible_facts and not has_explicit_facts:
             ext_resp = self.extract_event_facts_byok(
                 access,
                 event_id=evt_uuid,
                 config=config,
                 preloaded_event_info=event_info,
+                out_matched_unit_ids=stage2_matched_unit_ids,
             )
             if ext_resp.status != "SUCCEEDED":
                 gen_status = (
@@ -1720,11 +1729,12 @@ class ByokLlmPipelineService:
                 if u_policy == "ACTIVE" and not u_tomb
             }
         )
-        matched_units: set[str] = set()
-        if candidate_unit_ids and self._resolver is not None:
+        matched_units: set[str] = set(stage2_matched_unit_ids) & set(candidate_unit_ids)
+        remaining_units = [cu_id for cu_id in candidate_unit_ids if cu_id not in matched_units]
+        if remaining_units and self._resolver is not None:
             op_id = f"byok-stage3c-refetch-{created_claim_id}-{uuid.uuid4()}"
             with self._resolver.open_operation_session(access, operation_id=op_id) as session:
-                for cu_id in candidate_unit_ids:
+                for cu_id in remaining_units:
                     with self._resolver.resolve_unit(
                         session,
                         RefetchRequestInput(

@@ -44,6 +44,7 @@ export interface AnalysisExecutionOptions {
   repository: LockedRepository;
   llm: LlmConnectionConfig;
   simulateError?: "rate_limit" | "timeout" | null;
+  forceRegenerate?: boolean;
   onProgress: (patch: Partial<AnalysisRunState>) => void;
   signal?: AbortSignal;
 }
@@ -55,9 +56,42 @@ export interface AnalysisExecutionResult {
   proposals: ProposalItem[];
   prAssociationUnknownCount?: number;
   logs?: AnalysisStageLog[];
+  warningMessage?: string | null;
   errorCode?: string;
   errorMessage?: string;
   retryable?: boolean;
+}
+
+export interface ProposalMutationPatch {
+  proposalId: string;
+  claimId?: string | null;
+  claimVersion?: number;
+  supportGraphEpoch?: string | number;
+  verification?: ProposalItem["verification"];
+  atoms?: ProposalItem["atoms"];
+  status?: ProposalItem["status"];
+}
+
+export interface BulkProposalMutationResult {
+  ok: boolean;
+  updatedItems?: ProposalMutationPatch[];
+  failedItems?: Array<{ proposalId: string; error: string }>;
+  error?: string;
+}
+
+export interface EditProposalOptions {
+  reApproveIfConfirmed?: boolean;
+}
+
+export interface EditProposalResult {
+  ok: boolean;
+  claimId?: string | null;
+  claimVersion?: number;
+  supportGraphEpoch?: string | number;
+  verification?: ProposalItem["verification"];
+  atoms?: ProposalItem["atoms"];
+  reApproved?: boolean;
+  error?: string;
 }
 
 export interface PipelineAdapter {
@@ -86,17 +120,13 @@ export interface PipelineAdapter {
 
   confirmProposals(
     proposals: ProposalItem[]
-  ): Promise<{ ok: boolean; error?: string }>;
+  ): Promise<BulkProposalMutationResult>;
 
   editProposal(
     proposal: ProposalItem,
-    nextText: string
-  ): Promise<{
-    ok: boolean;
-    claimVersion?: number;
-    verification?: ProposalItem["verification"];
-    error?: string;
-  }>;
+    nextText: string,
+    options?: EditProposalOptions
+  ): Promise<EditProposalResult>;
 
   regenerateProposal(
     proposal: ProposalItem,
@@ -109,7 +139,13 @@ export interface PipelineAdapter {
 
   excludeProposals(
     proposals: ProposalItem[]
-  ): Promise<{ ok: boolean; error?: string }>;
+  ): Promise<BulkProposalMutationResult>;
+
+  restoreProposal?(proposal: ProposalItem): Promise<{
+    ok: boolean;
+    updated?: Partial<ProposalItem>;
+    error?: string;
+  }>;
 
   fetchEphemeralEvidence(
     proposal: ProposalItem

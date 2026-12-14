@@ -50,7 +50,7 @@ export type RepositoryCountSource =
 export interface PublicRepositoryOption {
   repoId: string;
   fullName: string;
-  visibility: "public";
+  visibility: "public" | "private";
   defaultBranch: string;
   primaryLanguage: string;
   description: string;

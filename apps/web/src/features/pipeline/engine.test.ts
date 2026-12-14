@@ -302,4 +302,60 @@ describe("Career Memory v2.1 3-Step Pipeline Engine", () => {
     expect(jsonDoc.contains_raw_quotes).toBe(false);
     expect(jsonDoc.claims).toHaveLength(1);
   });
+
+  it("applies authoritative server claim version patches on edit/confirm and omits receipt payloads on serialize", () => {
+    let state = buildStateAtStep2();
+
+    // ER-012 versioned edit updates claimId, claimVersion, and supportGraphEpoch
+    state = pipelineReducer(state, {
+      type: "EDIT_PROPOSAL_TEXT",
+      proposalId: "prop_1",
+      claimText: "결제 웹훅 재처리 경로에 Redis 멱등성 키를 도입했습니다.",
+      claimId: "clm_1_v2",
+      claimVersion: 2,
+      supportGraphEpoch: "sha256:def456",
+      verification: "SOURCE_VERIFIED",
+    });
+    const edited = getActiveProject(state)?.proposals.find((p) => p.id === "prop_1");
+    expect(edited?.claimId).toBe("clm_1_v2");
+    expect(edited?.claimVersion).toBe(2);
+    expect(edited?.supportGraphEpoch).toBe("sha256:def456");
+
+    // Server patch reconciles authoritative approved state without drifting IDs
+    state = pipelineReducer(state, {
+      type: "APPLY_SERVER_PROPOSAL_UPDATES",
+      updates: [
+        {
+          proposalId: "prop_1",
+          claimId: "clm_1_v2",
+          claimVersion: 2,
+          supportGraphEpoch: "sha256:def456",
+          verification: "SOURCE_VERIFIED",
+          status: "confirmed",
+        },
+      ],
+    });
+    expect(
+      getActiveProject(state)?.proposals.find((p) => p.id === "prop_1")?.status
+    ).toBe("confirmed");
+
+    // ADD_EXPORT_RECEIPT persists metadata only (renderedContent stripped in localStorage)
+    state = pipelineReducer(state, {
+      type: "ADD_EXPORT_RECEIPT",
+      receipt: {
+        exportId: "exp_1",
+        format: "MARKDOWN",
+        policy: "SOURCE_VERIFIED_ONLY",
+        claimCount: 1,
+        containsRawQuotes: false,
+        createdAt: "2026-12-14T00:00:00Z",
+        renderedContent: "# Large Markdown Body That Should Not Bloat Storage",
+      },
+    });
+    const serialized = serializeLocalWorkspace(state);
+    expect(serialized).not.toContain("Large Markdown Body");
+    const restored = deserializeLocalWorkspace(serialized);
+    expect(restored?.projects[0].exportReceipts[0].exportId).toBe("exp_1");
+    expect(restored?.projects[0].exportReceipts[0].renderedContent).toBe("");
+  });
 });

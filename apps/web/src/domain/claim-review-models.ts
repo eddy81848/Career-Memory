@@ -418,10 +418,12 @@ export interface ExportManifest {
 export interface ExportSummaryItem {
   export_id: string;
   workspace_id: string;
+  source_resource_id?: string | null;
   format: ExportFormat;
   export_policy: ExportPolicy;
   status: ExportStatus;
   claim_ids: string[];
+  claim_count?: number;
   invalidation_reason: string | null;
   created_at: string;
   updated_at?: string;

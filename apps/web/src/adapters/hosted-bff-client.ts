@@ -147,12 +147,19 @@ export async function logoutHostedSession(
  * - Sets `X-Workspace-ID`.
  * - Attaches `X-CSRF-Token` on state-changing HTTP methods.
  */
+function resolveSafeFetch(fetchImpl?: typeof fetch): typeof fetch {
+  if (!fetchImpl || fetchImpl === globalThis.fetch) {
+    return globalThis.fetch.bind(globalThis);
+  }
+  return fetchImpl;
+}
+
 export function createHostedBffFetch(options: {
   workspaceId: string;
   csrfToken: string;
   fetchImpl?: typeof fetch;
 }): typeof fetch {
-  const baseFetch = options.fetchImpl ?? fetch;
+  const baseFetch = resolveSafeFetch(options.fetchImpl);
 
   return ((input: RequestInfo | URL, init?: RequestInit) => {
     const method = (init?.method || "GET").trim().toUpperCase();
@@ -302,7 +309,7 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
   ) {
     this.session = session;
     this.csrfToken = csrfToken;
-    this.rawFetch = options?.fetchImpl ?? fetch;
+    this.rawFetch = resolveSafeFetch(options?.fetchImpl);
     this.onSignedOut = options?.onSignedOut;
     this.bffFetch = createHostedBffFetch({
       workspaceId: session.workspace_id,
@@ -373,11 +380,7 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
 
   private findRepo(repoId: string | null): PublicRepositoryOption | null {
     if (!repoId) return this.repositories[0] ?? null;
-    return (
-      this.repositories.find((r) => r.repoId === repoId) ??
-      this.repositories[0] ??
-      null
-    );
+    return this.repositories.find((r) => r.repoId === repoId) ?? null;
   }
 
   public selectRepository(repoId: string): void {

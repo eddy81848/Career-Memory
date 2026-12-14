@@ -4,6 +4,7 @@ import type {
   ClaimReviewAdapter,
   ClaimReviewResponseMeta,
   ClaimReviewResult,
+  CreateClaimDraftInput,
   CreateExportInput,
   DeleteExportInput,
   EditClaimInput,
@@ -598,6 +599,8 @@ export function normalizeExportSummary(raw: unknown): ExportSummaryItem {
   return {
     export_id: typeof obj.export_id === "string" ? obj.export_id : "",
     workspace_id: typeof obj.workspace_id === "string" ? obj.workspace_id : "",
+    source_resource_id:
+      typeof obj.source_resource_id === "string" ? obj.source_resource_id : null,
     format: (obj.format === "JSON" ? "JSON" : "MARKDOWN") as ExportFormat,
     export_policy: (obj.export_policy === "ALLOW_USER_CONFIRMED"
       ? "ALLOW_USER_CONFIRMED"
@@ -606,6 +609,10 @@ export function normalizeExportSummary(raw: unknown): ExportSummaryItem {
       ? obj.status
       : "ACTIVE") as ExportStatus,
     claim_ids: resolvedClaimIds,
+    claim_count:
+      typeof obj.claim_count === "number"
+        ? obj.claim_count
+        : resolvedClaimIds.length,
     invalidation_reason:
       typeof obj.invalidation_reason === "string"
         ? obj.invalidation_reason
@@ -935,7 +942,10 @@ export class FetchClaimReviewHttpTransport implements ClaimReviewAdapter {
 
   constructor(options: ClaimReviewHttpTransportOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.fetchImpl =
+      !options.fetchImpl || options.fetchImpl === globalThis.fetch
+        ? globalThis.fetch.bind(globalThis)
+        : options.fetchImpl;
     this.keyGenerator = options.keyGenerator ?? generateUuidV4;
     this.defaultHeaders = {
       ...(options.authorization ? { Authorization: options.authorization } : {}),
@@ -1271,6 +1281,48 @@ export class FetchClaimReviewHttpTransport implements ClaimReviewAdapter {
       method: "GET",
       path: `/v1/claims/${encodeURIComponent(claimId)}/supports`,
       normalize: (raw) => normalizeClaimSupports(raw),
+    });
+  }
+
+  public async createClaimDraft(
+    input: CreateClaimDraftInput
+  ): Promise<ClaimReviewResult<EditClaimPatchResponse>> {
+    const idempotencyKey = input.idempotency_key ?? this.keyGenerator();
+    return this.requestJson<EditClaimPatchResponse>({
+      method: "POST",
+      path: "/v1/claims/drafts",
+      headers: {
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: {
+        confirmed_event_id: input.confirmed_event_id,
+        input_fact_ids: input.input_fact_ids,
+        claim_text: input.claim_text,
+      },
+      normalize: (raw) => {
+        const obj = asRecord(raw) ?? {};
+        return {
+          claim_id: typeof obj.claim_id === "string" ? obj.claim_id : "",
+          workspace_id:
+            typeof obj.workspace_id === "string" ? obj.workspace_id : "",
+          event_id:
+            typeof obj.event_id === "string"
+              ? obj.event_id
+              : input.confirmed_event_id,
+          version: typeof obj.version === "number" ? obj.version : 1,
+          supersedes_claim_id: null,
+          claim_text:
+            typeof obj.claim_text === "string"
+              ? obj.claim_text
+              : input.claim_text,
+          status: (typeof obj.status === "string"
+            ? obj.status
+            : "DRAFT") as ClaimStatus,
+          computed_verification: (typeof obj.computed_verification === "string"
+            ? obj.computed_verification
+            : "UNVERIFIED") as ComputedVerification,
+        };
+      },
     });
   }
 

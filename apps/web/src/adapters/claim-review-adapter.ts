@@ -103,6 +103,13 @@ export interface GenerateClaimsInput {
   idempotency_key?: string;
 }
 
+export interface CreateClaimDraftInput {
+  confirmed_event_id: string;
+  input_fact_ids: string[];
+  claim_text: string;
+  idempotency_key?: string;
+}
+
 export interface EditClaimInput {
   claim_id: string;
   expected_version: number;
@@ -174,6 +181,9 @@ export interface ClaimReviewAdapter {
   ): Promise<ClaimReviewResult<ClaimGenerationResponse>>;
   getClaimDetail(claimId: string): Promise<ClaimReviewResult<ClaimDetailResponse>>;
   getClaimSupports(claimId: string): Promise<ClaimReviewResult<ClaimSupportsResponse>>;
+  createClaimDraft?(
+    input: CreateClaimDraftInput
+  ): Promise<ClaimReviewResult<EditClaimPatchResponse>>;
   editClaim(input: EditClaimInput): Promise<ClaimReviewResult<EditClaimPatchResponse>>;
   revalidateClaim(
     input: RevalidateClaimInput

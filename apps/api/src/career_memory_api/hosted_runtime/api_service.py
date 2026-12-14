@@ -681,6 +681,13 @@ class HostedApiRuntime:
         )
         if any_success:
             with self._repo_summary_cache_lock:
+                if len(self._repo_summary_cache) >= 512 and repo_key not in self._repo_summary_cache:
+                    # Evict oldest entry to keep in-process cache bounded
+                    oldest_key = min(
+                        self._repo_summary_cache,
+                        key=lambda k: self._repo_summary_cache[k].fetched_at_monotonic,
+                    )
+                    self._repo_summary_cache.pop(oldest_key, None)
                 self._repo_summary_cache[repo_key] = entry
         return entry
 
@@ -821,11 +828,28 @@ class HostedApiRuntime:
         try:
             gh_summaries: dict[str, _CachedRepoGitHubSummary] = {}
             fetch_targets: list[tuple[str, bool]] = []
+            now_mono = self._monotonic_clock()
+            uncached_budget = 8
             for r in repo_rows:
                 repo_name = str(r[3])
+                visibility = str(r[5]).strip().upper()
+                if visibility != "PUBLIC":
+                    continue
                 has_fence = bool(r[7])
                 has_success = (not has_fence) and bool(r[12])
-                fetch_targets.append((repo_name, not has_success))
+                need_est = not has_success
+                repo_key = repo_name.strip().lower()
+                with self._repo_summary_cache_lock:
+                    cached = self._repo_summary_cache.get(repo_key)
+                if (
+                    cached is not None
+                    and (now_mono - cached.fetched_at_monotonic) < self._repo_summary_cache_ttl_seconds
+                    and (not need_est or cached.has_estimates)
+                ):
+                    gh_summaries[repo_name] = cached
+                elif uncached_budget > 0:
+                    uncached_budget -= 1
+                    fetch_targets.append((repo_name, need_est))
 
             if len(fetch_targets) == 1:
                 rname, need_est = fetch_targets[0]
@@ -838,16 +862,16 @@ class HostedApiRuntime:
                         target[0], need_estimates=target[1]
                     )
 
+                overall_deadline = self._monotonic_clock() + self._repo_summary_budget_seconds + 0.5
                 with ThreadPoolExecutor(max_workers=min(4, len(fetch_targets))) as executor:
                     futures = [
                         executor.submit(contextvars.copy_context().run, _run_fetch, tgt)
                         for tgt in fetch_targets
                     ]
                     for fut in futures:
+                        remaining = max(0.05, overall_deadline - self._monotonic_clock())
                         try:
-                            rname, summary_obj = fut.result(
-                                timeout=self._repo_summary_budget_seconds + 0.5
-                            )
+                            rname, summary_obj = fut.result(timeout=remaining)
                             gh_summaries[rname] = summary_obj
                         except Exception:  # noqa: BLE001
                             pass

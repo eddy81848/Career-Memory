@@ -99,7 +99,9 @@ export function Step1RepoSelect({
     () =>
       repositories.find(
         (r) => r.repoId === selectedRepoId && r.visibility === "public"
-      ) ?? null,
+      ) ??
+      repositories.find((r) => r.visibility === "public") ??
+      null,
     [repositories, selectedRepoId]
   );
 

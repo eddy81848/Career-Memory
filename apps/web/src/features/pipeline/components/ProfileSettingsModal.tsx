@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -110,6 +110,24 @@ export function ProfileSettingsModal({
     message: string;
     availableModels?: string[];
   } | null>(null);
+
+  // Sync internal modal form state with live hydrated LLM status whenever the modal opens or config changes
+  useEffect(() => {
+    if (!open) return;
+    const nextProvider = llm.provider ?? "gemini";
+    const nextPreset =
+      presets.find((p) => p.provider === nextProvider) ?? presets[0];
+    setSelectedProvider(nextProvider);
+    setModelInput(
+      llm.provider === nextProvider && llm.model
+        ? llm.model
+        : nextPreset.default_model
+    );
+    setConsentPublicSend(llm.consentAcknowledged);
+    setConsentProviderPolicy(llm.consentAcknowledged);
+    setShowEditForm(!llm.configured);
+    setErrorState(null);
+  }, [open, llm.configured, llm.provider, llm.model, llm.consentAcknowledged, presets]);
 
   const handleSelectProvider = (providerId: AiProviderId) => {
     setSelectedProvider(providerId);

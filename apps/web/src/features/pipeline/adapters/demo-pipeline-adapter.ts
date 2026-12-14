@@ -731,6 +731,10 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     return { ok: true };
   }
 
+  public async restoreProposal(): Promise<{ ok: boolean }> {
+    return { ok: true };
+  }
+
   public async fetchEphemeralEvidence(
     proposal: ProposalItem
   ): Promise<EphemeralEvidenceView> {
@@ -816,6 +820,10 @@ export class DemoPipelineAdapter implements PipelineAdapter {
       projects: state.projects,
       activeProjectId: state.activeProjectId,
     });
-    storage.setItem(LOCAL_PERSISTENCE_KEY, serialized);
+    try {
+      storage.setItem(LOCAL_PERSISTENCE_KEY, serialized);
+    } catch {
+      // Gracefully ignore QuotaExceededError / private-browsing storage restrictions
+    }
   }
 }

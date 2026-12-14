@@ -159,15 +159,8 @@ class VerificationCalculator:
                 c.event_id::text,
                 c.version,
                 c.status,
-                c.last_verification_run_id::text,
-                v.atom_count,
-                v.source_backed_atom_count,
-                v.user_confirmed_atom_count,
-                v.computed_verification
+                c.last_verification_run_id::text
             FROM public.claims c
-            LEFT JOIN public.v_claim_verification_summary v
-                ON v.workspace_id = c.workspace_id
-               AND v.claim_id = c.id
             WHERE c.workspace_id = %s::uuid
               AND c.id = %s::uuid
             """,
@@ -181,10 +174,6 @@ class VerificationCalculator:
         claim_version = int(row[2])
         claim_status = ClaimStatus(str(row[3]))
         last_verif_run_id = str(row[4]) if row[4] is not None else None
-        view_atom_count = int(row[5] or 0)
-        view_source_backed = int(row[6] or 0)
-        view_user_confirmed = int(row[7] or 0)
-        view_verification = ClaimVerification(str(row[8] or ClaimVerification.UNVERIFIED.value))
 
         # Load atoms & support graph for deterministic epoch + granular status counts
         cur.execute(
@@ -468,6 +457,62 @@ class VerificationCalculator:
             contribution_states=contribution_states,
             identity_states=identity_states,
         )
+
+        # Compute exact parity with public.v_claim_verification_summary strictly scoped to this claim
+        # (avoids O(N^2) full-workspace security_invoker view aggregation during list_claims).
+        view_atom_count = len(atom_rows)
+        view_source_backed = 0
+        view_user_confirmed = 0
+        unverified_atom_present = False
+        for aid in atom_ids:
+            astatus = atom_status_map[aid]
+            atom_sups = supports_by_atom.get(aid, [])
+            has_direct_source = False
+            has_cas_contradicts = False
+            has_fs_contradicts = False
+            for sup in atom_sups:
+                if sup["cas_status"] != "ACTIVE":
+                    continue
+                if sup["cas_support_type"] == "CONTRADICTS":
+                    has_cas_contradicts = True
+                f_sups = sup["fact_supports"]
+                for fs in f_sups:
+                    if fs["fs_status"] == "ACTIVE" and fs["fs_support_type"] == "CONTRADICTS":
+                        has_fs_contradicts = True
+                if (
+                    astatus is ClaimAtomStatus.SUPPORTED
+                    and sup["cas_support_type"] == "DIRECT"
+                    and sup["fact_status"] == "SUPPORTED"
+                ):
+                    for fs in f_sups:
+                        if (
+                            fs["fs_status"] == "ACTIVE"
+                            and fs["fs_support_type"] == "DIRECT"
+                            and fs["cu_policy_state"] == "ACTIVE"
+                            and not fs["rev_is_tombstone"]
+                        ):
+                            has_direct_source = True
+            is_source_backed = (
+                astatus is ClaimAtomStatus.SUPPORTED
+                and has_direct_source
+                and not has_cas_contradicts
+                and not has_fs_contradicts
+            )
+            if is_source_backed:
+                view_source_backed += 1
+            if astatus is ClaimAtomStatus.USER_CONFIRMED:
+                view_user_confirmed += 1
+            if not is_source_backed and astatus is not ClaimAtomStatus.USER_CONFIRMED:
+                unverified_atom_present = True
+
+        if view_atom_count == 0 or unverified_atom_present:
+            view_verification = ClaimVerification.UNVERIFIED
+        elif view_source_backed == view_atom_count:
+            view_verification = ClaimVerification.SOURCE_VERIFIED
+        elif view_user_confirmed == view_atom_count:
+            view_verification = ClaimVerification.USER_CONFIRMED
+        else:
+            view_verification = ClaimVerification.MIXED
 
         # Compute read-only ClaimVerification (strictly fail-closed on STALE/conflict/refetch miss)
         computed = view_verification

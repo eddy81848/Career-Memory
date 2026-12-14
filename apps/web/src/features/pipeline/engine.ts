@@ -367,6 +367,7 @@ export type PipelineAction =
         proposals: ProposalItem[];
         prAssociationUnknownCount?: number;
         logs?: AnalysisStageLog[];
+        warningMessage?: string | null;
         nowIso?: string;
       };
     }
@@ -432,14 +433,37 @@ export type PipelineAction =
       type: "EDIT_PROPOSAL_TEXT";
       proposalId: string;
       claimText: string;
+      claimId?: string | null;
       verification?: ProposalVerificationLevel;
       claimVersion?: number;
+      supportGraphEpoch?: string | number;
+      atoms?: ProposalItem["atoms"];
       nowIso?: string;
       reason?: string;
     }
   | {
       type: "UNDO_PROPOSAL_EDIT";
       proposalId: string;
+      claimId?: string | null;
+      claimVersion?: number;
+      supportGraphEpoch?: string | number;
+      verification?: ProposalVerificationLevel;
+      atoms?: ProposalItem["atoms"];
+    }
+  | {
+      type: "APPLY_SERVER_PROPOSAL_UPDATES";
+      updates: Array<{
+        proposalId: string;
+        claimId?: string | null;
+        claimVersion?: number;
+        supportGraphEpoch?: string | number;
+        verification?: ProposalVerificationLevel;
+        atoms?: ProposalItem["atoms"];
+        status?: ProposalItem["status"];
+      }>;
+      clearSelectionIds?: string[];
+      bannerNotice?: WorkspaceBannerNotice | null;
+      nowIso?: string;
     }
   | {
       type: "SET_PROPOSAL_REGENERATING";
@@ -805,7 +829,7 @@ export function pipelineReducer(
 
     case "COMPLETE_ANALYSIS": {
       const now = action.payload.nowIso ?? new Date().toISOString();
-      return updateActiveProject(state, (project) => ({
+      const base = updateActiveProject(state, (project) => ({
         ...project,
         currentStep: 2,
         viewingStep: 2,
@@ -836,6 +860,16 @@ export function pipelineReducer(
         selectedProposalIds: [],
         updatedAt: now,
       }));
+      if (action.payload.warningMessage) {
+        return {
+          ...base,
+          bannerNotice: {
+            tone: "warning",
+            message: action.payload.warningMessage,
+          },
+        };
+      }
+      return base;
     }
 
     case "FAIL_ANALYSIS": {
@@ -1144,15 +1178,18 @@ export function pipelineReducer(
           if (p.id !== action.proposalId) return p;
           if (p.claimText === trimmed) return p;
 
-          const resolvedAtoms = p.atoms.map((a) =>
-            a.status === "UNSUPPORTED"
-              ? {
-                  ...a,
-                  status: "USER_CONFIRMED" as const,
-                  blockReason: null,
-                }
-              : a
-          );
+          const resolvedAtoms =
+            action.atoms !== undefined
+              ? action.atoms
+              : p.atoms.map((a) =>
+                  a.status === "UNSUPPORTED"
+                    ? {
+                        ...a,
+                        status: "USER_CONFIRMED" as const,
+                        blockReason: null,
+                      }
+                    : a
+                );
           const resolvedVerification: ProposalVerificationLevel =
             action.verification ??
             (p.verification === "UNVERIFIED"
@@ -1163,8 +1200,13 @@ export function pipelineReducer(
 
           return {
             ...p,
+            claimId: action.claimId !== undefined ? action.claimId : p.claimId,
             claimText: trimmed,
             claimVersion: action.claimVersion ?? p.claimVersion + 1,
+            supportGraphEpoch:
+              action.supportGraphEpoch !== undefined
+                ? action.supportGraphEpoch
+                : p.supportGraphEpoch,
             userEdited: true,
             verification: resolvedVerification,
             atoms: resolvedAtoms,
@@ -1176,7 +1218,7 @@ export function pipelineReducer(
                 editedAt: now,
                 reason: action.reason,
               },
-            ],
+            ].slice(-10),
           };
         }),
         updatedAt: now,
@@ -1195,8 +1237,18 @@ export function pipelineReducer(
           const remainingHistory = p.editHistory.slice(0, -1);
           return {
             ...p,
+            claimId: action.claimId !== undefined ? action.claimId : p.claimId,
+            claimVersion:
+              action.claimVersion !== undefined
+                ? action.claimVersion
+                : p.claimVersion,
+            supportGraphEpoch:
+              action.supportGraphEpoch !== undefined
+                ? action.supportGraphEpoch
+                : p.supportGraphEpoch,
+            atoms: action.atoms !== undefined ? action.atoms : p.atoms,
             claimText: lastSnapshot.text,
-            verification: lastSnapshot.verification,
+            verification: action.verification ?? lastSnapshot.verification,
             editHistory: remainingHistory,
             userEdited:
               remainingHistory.length > 0 ||
@@ -1205,6 +1257,47 @@ export function pipelineReducer(
         }),
         updatedAt: now,
       }));
+    }
+
+    case "APPLY_SERVER_PROPOSAL_UPDATES": {
+      const now = action.nowIso ?? new Date().toISOString();
+      const updateMap = new Map(
+        action.updates.map((u) => [u.proposalId, u])
+      );
+      const clearSet = new Set(action.clearSelectionIds ?? []);
+      const base = updateActiveProject(state, (project) => ({
+        ...project,
+        proposals: project.proposals.map((p) => {
+          const patch = updateMap.get(p.id);
+          if (!patch) return p;
+          return {
+            ...p,
+            claimId: patch.claimId !== undefined ? patch.claimId : p.claimId,
+            claimVersion:
+              patch.claimVersion !== undefined
+                ? patch.claimVersion
+                : p.claimVersion,
+            supportGraphEpoch:
+              patch.supportGraphEpoch !== undefined
+                ? patch.supportGraphEpoch
+                : p.supportGraphEpoch,
+            verification:
+              patch.verification !== undefined
+                ? patch.verification
+                : p.verification,
+            atoms: patch.atoms !== undefined ? patch.atoms : p.atoms,
+            status: patch.status !== undefined ? patch.status : p.status,
+          };
+        }),
+        selectedProposalIds:
+          clearSet.size > 0
+            ? project.selectedProposalIds.filter((id) => !clearSet.has(id))
+            : project.selectedProposalIds,
+        updatedAt: now,
+      }));
+      return action.bannerNotice !== undefined
+        ? { ...base, bannerNotice: action.bannerNotice }
+        : base;
     }
 
     case "SET_PROPOSAL_REGENERATING": {
@@ -1337,6 +1430,10 @@ export function serializeLocalWorkspace(
       proposals: p.proposals.map((prop) => ({
         ...prop,
         regenerating: false,
+      })),
+      exportReceipts: p.exportReceipts.map((r) => ({
+        ...r,
+        renderedContent: "",
       })),
     })),
   };

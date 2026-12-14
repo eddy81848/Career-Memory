@@ -32,6 +32,7 @@ export interface Step1RepoSelectProps {
   lockedRepository: LockedRepository | null;
   currentStep: PipelineStepId;
   analysis: AnalysisRunState;
+  workEventCount?: number;
   proposalCount: number;
   llm: LlmConnectionConfig;
   onOpenLlmSettings: () => void;
@@ -52,6 +53,7 @@ export function Step1RepoSelect({
   lockedRepository,
   currentStep,
   analysis,
+  workEventCount = 0,
   proposalCount,
   llm,
   onOpenLlmSettings,
@@ -145,11 +147,11 @@ export function Step1RepoSelect({
 
         <div className="cm-step-header">
           <div>
-            <p className="cm-eyebrow">STEP 1 OF 3 · LOCKED REPOSITORY</p>
+            <p className="cm-eyebrow">STEP 1 OF 4 · LOCKED REPOSITORY</p>
             <h1 className="cm-step-title">
               {isInspectingCompleted
-                ? "분석 완료된 레포지토리 요약"
-                : "고정된 레포지토리로 분석 시작"}
+                ? "수집 완료된 레포지토리 요약"
+                : "고정된 레포지토리 스냅샷 수집 시작"}
             </h1>
             <p className="cm-step-desc">
               이 프로젝트는 하나의 공개 레포지토리에 고정되어 있어 컨텍스트가
@@ -230,6 +232,12 @@ export function Step1RepoSelect({
                   </strong>
                 </div>
                 <div className="cm-snapshot-stat">
+                  <span className="cm-snapshot-stat__label">수집된 작업 단위</span>
+                  <strong className="cm-snapshot-stat__value mono">
+                    {workEventCount > 0 ? `${workEventCount}건` : `${proposalCount}건`}
+                  </strong>
+                </div>
+                <div className="cm-snapshot-stat">
                   <span className="cm-snapshot-stat__label">생성된 AI 제안</span>
                   <strong className="cm-snapshot-stat__value mono">
                     {proposalCount}건
@@ -299,11 +307,12 @@ export function Step1RepoSelect({
     <section className="cm-step-canvas" data-testid="step-1-repo-select">
       <div className="cm-step-header">
         <div>
-          <p className="cm-eyebrow">STEP 1 OF 3 · SELECT REPOSITORY</p>
-          <h1 className="cm-step-title">분석할 GitHub 레포지토리 선택</h1>
+          <p className="cm-eyebrow">STEP 1 OF 4 · SELECT REPOSITORY</p>
+          <h1 className="cm-step-title">수집할 GitHub 레포지토리 선택</h1>
           <p className="cm-step-desc">
-            최근 12개월 공개 개발 활동을 분석할 Public 저장소 1개를 선택하세요.
-            확정 후에는 이 프로젝트가 해당 저장소에 고정됩니다.
+            최근 12개월 공개 개발 활동을 수집할 Public 저장소 1개를 선택하세요.
+            수집 후 Step 2에서 작업 단위를 병합·분할·정리한 뒤 확정된 항목만 AI로
+            생성합니다.
           </p>
         </div>
         <Button
@@ -533,7 +542,7 @@ export function Step1RepoSelect({
                 data-testid="confirm-lock-repo-btn"
               >
                 <Lock className="ui-icon-xs" aria-hidden="true" />
-                레포지토리 고정 및 분석 시작
+                레포지토리 고정 및 활동 수집 시작
                 <ArrowRight className="ui-icon-xs" aria-hidden="true" />
               </Button>
             </div>

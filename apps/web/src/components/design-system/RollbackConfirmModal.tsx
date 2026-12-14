@@ -77,8 +77,10 @@ export function RollbackConfirmModal({
                     <span className="mono">Step {step.id}</span> ·{" "}
                     {step.shortTitle}
                     {step.id === 2
-                      ? " (AI 제안 검토 · 수정 · 컨펌 상태 삭제)"
-                      : " (최종 결과물 확정 · 내보내기 이력 삭제)"}
+                      ? " (작업 단위 확정 · 병합 · 분할 작업 초기화)"
+                      : step.id === 3
+                        ? " (AI 제안 검토 · 수정 · 컨펌 상태 삭제)"
+                        : " (최종 결과물 확정 · 내보내기 이력 삭제)"}
                   </li>
                 ))}
               </ul>

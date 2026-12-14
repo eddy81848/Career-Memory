@@ -128,7 +128,7 @@ export function Step3FinalResult({
     <section className="cm-step-canvas" data-testid="step-3-final-result">
       <div className="cm-step-header">
         <div>
-          <p className="cm-eyebrow">STEP 3 OF 3 · FINAL CAREER MEMORY</p>
+          <p className="cm-eyebrow">STEP 4 OF 4 · FINAL CAREER MEMORY</p>
           <h1 className="cm-step-title">최종 결과물 확인 · 문구 편집 및 내보내기</h1>
           <p className="cm-step-desc">
             확정된 성과 문장을 이력서·포트폴리오 형식으로 미리 보고 문구를

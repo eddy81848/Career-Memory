@@ -9,6 +9,7 @@ import {
   Info,
   KeyRound,
   Plus,
+  Search,
   X,
 } from "lucide-react";
 import {
@@ -22,20 +23,30 @@ import {
 import { Button } from "@/components/ui";
 import { BrandMark } from "@/components/ui/brand-mark";
 import type { AiProviderId } from "@/domain/ai-connection-models";
+import type { FactSummaryItem } from "@/domain/claim-review-models";
+import type {
+  SplitPartitionInput,
+  WorkEventSummaryItem,
+} from "@/domain/event-review-models";
 import { DemoPipelineAdapter } from "./adapters/demo-pipeline-adapter";
 import { HostedPipelineAdapter } from "./adapters/hosted-pipeline-adapter";
 import type { PipelineAdapter } from "./adapters/pipeline-adapter";
+import { FactReviewDrawer } from "./components/FactReviewDrawer";
 import { ProfileSettingsModal } from "./components/ProfileSettingsModal";
 import {
   computeExportPolicyForProposals,
   createInitialWorkspaceState,
   getActiveProject,
   hasUnsupportedAtoms,
+  isProposalConfirmable,
+  isProposalGenerated,
   pipelineReducer,
 } from "./engine";
 import { AuthGateView } from "./steps/AuthGateView";
+import { MemoryOpsView } from "./steps/MemoryOpsView";
 import { ProjectHubView } from "./steps/ProjectHubView";
 import { Step1RepoSelect } from "./steps/Step1RepoSelect";
+import { Step2EventCuration } from "./steps/Step2EventCuration";
 import { Step2ProposalReview } from "./steps/Step2ProposalReview";
 import { Step3FinalResult } from "./steps/Step3FinalResult";
 import {
@@ -119,8 +130,30 @@ export function CareerMemoryWorkspace({
     loading: false,
   });
 
+  const [factDrawer, setFactDrawer] = useState<{
+    open: boolean;
+    proposal: ProposalItem | null;
+    facts: FactSummaryItem[];
+    loading: boolean;
+    error: string | null;
+  }>({
+    open: false,
+    proposal: null,
+    facts: [],
+    loading: false,
+    error: null,
+  });
+
+  const [generatingMissing, setGeneratingMissing] = useState(false);
+
   const analysisAbortRef = useRef<AbortController | null>(null);
+  const lastGenerationEventsRef = useRef<WorkEventSummaryItem[]>([]);
   const hasMutatedRef = useRef(false);
+
+  const memoryOpsAdapter = useMemo(
+    () => adapter.getMemoryOpsAdapter(),
+    [adapter, hydrated, state.authStatus, state.csrfToken]
+  );
 
   const activeProject = getActiveProject(state);
 
@@ -140,13 +173,14 @@ export function CareerMemoryWorkspace({
           repositories: result.repositories,
           projects: result.projects,
           activeProjectId: result.activeProjectId,
+          view: routePath === "/search" ? "memory-ops" : "pipeline",
         },
       });
     } finally {
       setHydrated(true);
       setBusyAction(false);
     }
-  }, [adapter]);
+  }, [adapter, routePath]);
 
   useEffect(() => {
     void runHydrate();
@@ -251,24 +285,90 @@ export function CareerMemoryWorkspace({
   };
 
   // =========================================================================
-  // Step 1 & Step 1->2 Analysis Actions (Strict Repository Lock!)
+  // Step 1: Repository Snapshot Import -> Step 2 (Work Event Curation)
   // =========================================================================
-  const executeAnalysis = useCallback(
+  const executeImport = useCallback(
     async (
       lockedRepo: NonNullable<typeof activeProject>["lockedRepository"],
-      options?: { simulateRateLimit?: boolean; forceRegenerate?: boolean }
+      options?: { simulateRateLimit?: boolean }
     ) => {
       if (!lockedRepo) return;
       analysisAbortRef.current?.abort();
       const controller = new AbortController();
       analysisAbortRef.current = controller;
 
-      dispatch({ type: "START_ANALYSIS" });
+      dispatch({ type: "START_IMPORT" });
 
-      const result = await adapter.runRepositoryAnalysis({
+      const result = await adapter.runRepositoryImport({
         repository: lockedRepo,
-        llm: state.llm,
         simulateError: options?.simulateRateLimit ? "rate_limit" : null,
+        signal: controller.signal,
+        onProgress: (patch) => {
+          dispatch({ type: "UPDATE_ANALYSIS_PROGRESS", patch });
+        },
+      });
+
+      if (controller.signal.aborted) return;
+
+      if (!result.ok) {
+        dispatch({
+          type: "FAIL_ANALYSIS",
+          payload: {
+            phase:
+              result.phase === "rate_limited" ? "rate_limited" : "failed",
+            errorCode: result.errorCode ?? "IMPORT_FAILED",
+            errorMessage:
+              result.errorMessage ??
+              "저장소 수집 중 오류가 발생했습니다. 다시 시도해 주세요.",
+            retryable: result.retryable ?? true,
+            logs: result.logs,
+          },
+        });
+        return;
+      }
+
+      dispatch({
+        type: "COMPLETE_IMPORT",
+        payload: {
+          phase:
+            result.phase === "partial" || result.phase === "partial_with_limit"
+              ? result.phase
+              : "succeeded",
+          syncRunId: result.syncRunId,
+          workEvents: result.workEvents,
+          prAssociationUnknownCount: result.prAssociationUnknownCount,
+          logs: result.logs,
+          warningMessage: result.warningMessage,
+        },
+      });
+    },
+    [adapter]
+  );
+
+  // =========================================================================
+  // Step 2 -> Step 3: Paced BYOK Fact & Claim Generation (Confirmed Events Only)
+  // =========================================================================
+  const executeClaimGeneration = useCallback(
+    async (
+      lockedRepo: NonNullable<typeof activeProject>["lockedRepository"],
+      events: WorkEventSummaryItem[],
+      options?: { forceRegenerate?: boolean }
+    ) => {
+      if (!lockedRepo || events.length === 0) return;
+      lastGenerationEventsRef.current = events;
+      analysisAbortRef.current?.abort();
+      const controller = new AbortController();
+      analysisAbortRef.current = controller;
+
+      dispatch({
+        type: "START_CLAIM_GENERATION",
+        targetCount: events.length,
+      });
+
+      const result = await adapter.generateClaimsForEvents({
+        repository: lockedRepo,
+        events,
+        llm: state.llm,
         forceRegenerate: options?.forceRegenerate,
         signal: controller.signal,
         onProgress: (patch) => {
@@ -284,10 +384,10 @@ export function CareerMemoryWorkspace({
           payload: {
             phase:
               result.phase === "rate_limited" ? "rate_limited" : "failed",
-            errorCode: result.errorCode ?? "ANALYSIS_FAILED",
+            errorCode: result.errorCode ?? "CLAIM_GENERATION_FAILED",
             errorMessage:
               result.errorMessage ??
-              "분석 중 오류가 발생했습니다. 다시 시도해 주세요.",
+              "AI 성과 문장 생성 중 오류가 발생했습니다. 다시 시도해 주세요.",
             retryable: result.retryable ?? true,
             logs: result.logs,
           },
@@ -327,7 +427,7 @@ export function CareerMemoryWorkspace({
     }
     const now = new Date().toISOString();
     dispatch({ type: "LOCK_REPOSITORY", repository: repo, nowIso: now });
-    await executeAnalysis(
+    await executeImport(
       activeProject?.lockedRepository ?? {
         repoId: repo.repoId,
         fullName: repo.fullName,
@@ -347,16 +447,437 @@ export function CareerMemoryWorkspace({
   }) => {
     markMutated();
     if (!activeProject?.lockedRepository) return;
-    await executeAnalysis(activeProject.lockedRepository, options);
+    if (
+      activeProject.analysis.stageMode === "generate" &&
+      lastGenerationEventsRef.current.length > 0
+    ) {
+      await executeClaimGeneration(
+        activeProject.lockedRepository,
+        lastGenerationEventsRef.current
+      );
+      return;
+    }
+    await executeImport(activeProject.lockedRepository, options);
   };
 
   const handleConfirmRollback = async () => {
     markMutated();
+    const targetStep = state.pendingRollback?.targetStep;
     const shouldAutoAnalyze = Boolean(state.pendingRollback?.autoStartReanalysis);
     const locked = activeProject?.lockedRepository ?? null;
     dispatch({ type: "CONFIRM_ROLLBACK" });
-    if (shouldAutoAnalyze && locked) {
-      await executeAnalysis(locked, { forceRegenerate: true });
+    if (targetStep === 1 && shouldAutoAnalyze && locked) {
+      await executeImport(locked);
+    }
+  };
+
+  // =========================================================================
+  // Step 2: Work Event Curation (Notion Event Inbox: Keep/Edit/Split/Merge/Dissolve/Exclude)
+  // =========================================================================
+  const handleConfirmWorkEvents = async (events: WorkEventSummaryItem[]) => {
+    markMutated();
+    if (events.length === 0) return;
+    setBusyAction(true);
+    try {
+      const res = await adapter.confirmWorkEvents(events);
+      if (res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          workEvents: res.workEvents,
+          clearSelection: true,
+          bannerNotice: res.ok
+            ? {
+                tone: "success",
+                message: `${events.length}건의 작업 단위를 확정했습니다.`,
+              }
+            : {
+                tone: "warning",
+                message: res.error ?? "일부 작업 단위 확정에 실패했습니다.",
+              },
+        });
+      } else if (!res.ok) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "작업 단위 확정에 실패했습니다.",
+          },
+        });
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleExcludeWorkEvents = async (events: WorkEventSummaryItem[]) => {
+    markMutated();
+    if (events.length === 0) return;
+    setBusyAction(true);
+    try {
+      const res = await adapter.excludeWorkEvents(events);
+      if (res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          workEvents: res.workEvents,
+          clearSelection: true,
+          bannerNotice: res.ok
+            ? {
+                tone: "info",
+                message: `${events.length}건의 작업 단위를 제외했습니다.`,
+              }
+            : {
+                tone: "warning",
+                message: res.error ?? "일부 작업 단위 제외에 실패했습니다.",
+              },
+        });
+      } else if (!res.ok) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "작업 단위 제외에 실패했습니다.",
+          },
+        });
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleEditWorkEvent = async (input: {
+    event: WorkEventSummaryItem;
+    title: string;
+    problem: string | null;
+    action: string | null;
+    outcome: string | null;
+  }) => {
+    markMutated();
+    setBusyAction(true);
+    try {
+      const res = await adapter.editWorkEvent(input);
+      if (res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          workEvents: res.workEvents,
+          bannerNotice: {
+            tone: "success",
+            message: "작업 단위 제목 및 요약을 수정했습니다.",
+          },
+        });
+      } else if (!res.ok) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "작업 단위 수정에 실패했습니다.",
+          },
+        });
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleMergeWorkEvents = async (input: {
+    members: WorkEventSummaryItem[];
+    title: string;
+    reason?: string;
+  }): Promise<boolean> => {
+    markMutated();
+    setBusyAction(true);
+    try {
+      const res = await adapter.mergeWorkEvents(input);
+      if (res.ok && res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          workEvents: res.workEvents,
+          clearSelection: true,
+          bannerNotice: {
+            tone: "success",
+            message: `${input.members.length}개의 작업을 '${input.title}' 통합 작업(USER_COMPOSITE)으로 병합했습니다. 구성 PR/커밋 근거가 모두 보존됩니다.`,
+          },
+        });
+        return true;
+      }
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "danger",
+          message: res.error ?? "작업 병합(USER_COMPOSITE)에 실패했습니다.",
+        },
+      });
+      return false;
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleDissolveWorkEvent = async (event: WorkEventSummaryItem) => {
+    markMutated();
+    setBusyAction(true);
+    try {
+      const res = await adapter.dissolveWorkEvent({ event });
+      if (res.ok && res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          workEvents: res.workEvents,
+          clearSelection: true,
+          bannerNotice: {
+            tone: "info",
+            message:
+              "통합 작업(USER_COMPOSITE)을 해체하고 구성 PR/커밋을 원래 개별 작업 단위로 복원했습니다.",
+          },
+        });
+      } else {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "통합 작업 해체에 실패했습니다.",
+          },
+        });
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSplitWorkEvent = async (input: {
+    event: WorkEventSummaryItem;
+    partitions: SplitPartitionInput[];
+    reason?: string;
+  }): Promise<boolean> => {
+    markMutated();
+    setBusyAction(true);
+    try {
+      const res = await adapter.splitWorkEvent(input);
+      if (res.ok && res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          workEvents: res.workEvents,
+          clearSelection: true,
+          bannerNotice: {
+            tone: "success",
+            message: `작업 단위를 ${input.partitions.length}개 세그먼트(PR_SEGMENT)로 분할했습니다.`,
+          },
+        });
+        return true;
+      }
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "danger",
+          message: res.error ?? "작업 분할에 실패했습니다.",
+        },
+      });
+      return false;
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRefreshWorkEvents = async () => {
+    if (!activeProject?.lockedRepository) return;
+    setBusyAction(true);
+    try {
+      const workEvents = await adapter.refreshWorkEvents(
+        activeProject.lockedRepository.repoId
+      );
+      dispatch({
+        type: "SET_WORK_EVENTS",
+        workEvents,
+        bannerNotice: {
+          tone: "info",
+          message: `작업 단위 ${workEvents.length}건을 최신 상태로 불러왔습니다.`,
+        },
+      });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleProceedToClaimGeneration = async (
+    confirmedEvents: WorkEventSummaryItem[]
+  ) => {
+    markMutated();
+    if (!activeProject?.lockedRepository || confirmedEvents.length === 0) return;
+    await executeClaimGeneration(
+      activeProject.lockedRepository,
+      confirmedEvents
+    );
+  };
+
+  // =========================================================================
+  // Step 3: Fact Review Drawer & Batch Ungenerated Claim Generation
+  // =========================================================================
+  const handleGenerateMissingProposals = async (
+    ungenerated: ProposalItem[]
+  ) => {
+    markMutated();
+    if (!activeProject?.lockedRepository || ungenerated.length === 0) return;
+    const eventById = new Map(
+      activeProject.workEvents.map((e) => [e.event_id, e])
+    );
+    const targetEvents: WorkEventSummaryItem[] = ungenerated.map((p) => {
+      const existing = eventById.get(p.eventId);
+      if (existing) return existing;
+      return {
+        event_id: p.eventId,
+        workspace_id: state.account?.workspaceId ?? "",
+        source_resource_id: activeProject.lockedRepository!.repoId,
+        anchor_mode: p.anchorType,
+        status: "CONFIRMED",
+        version: p.eventVersion,
+        etag: `"${p.eventId}-v${p.eventVersion}"`,
+        is_active_top_level: true,
+        title: p.title,
+        problem: null,
+        action: null,
+        outcome: null,
+        created_by: p.anchorType === "USER_COMPOSITE" ? "USER" : "RULE",
+        occurred_start_at: activeProject.updatedAt,
+        occurred_end_at: activeProject.updatedAt,
+        reviewed_at: activeProject.updatedAt,
+        updated_at: activeProject.updatedAt,
+        review_flags: [],
+        allowed_actions: ["CONFIRM", "EDIT", "REJECT"],
+        evidence_count: 1,
+        context_count: p.contextRefs.length,
+        direct_commit_badge: null,
+        composite_summary:
+          p.anchorType === "USER_COMPOSITE"
+            ? {
+                member_count: p.compositeMemberCount ?? 2,
+                badge_label: "통합 작업",
+              }
+            : null,
+        activity_summary: { summary_line: p.summaryLine },
+        policy_state: { status: "ACTIVE" },
+      };
+    });
+
+    setGeneratingMissing(true);
+    try {
+      const res = await adapter.generateClaimsForEvents({
+        repository: activeProject.lockedRepository,
+        events: targetEvents,
+        llm: state.llm,
+        forceRegenerate: true,
+        onProgress: () => {},
+      });
+      if (res.proposals.length > 0) {
+        dispatch({
+          type: "MERGE_GENERATED_PROPOSALS",
+          proposals: res.proposals,
+          warningMessage: res.warningMessage,
+        });
+      } else if (!res.ok) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.errorMessage ?? "미생성 항목의 AI 문장 생성에 실패했습니다.",
+          },
+        });
+      }
+    } finally {
+      setGeneratingMissing(false);
+    }
+  };
+
+  const handleOpenFacts = async (proposal: ProposalItem) => {
+    setFactDrawer({
+      open: true,
+      proposal,
+      facts: [],
+      loading: true,
+      error: null,
+    });
+    const res = await adapter.listEventFacts(proposal.eventId);
+    setFactDrawer({
+      open: true,
+      proposal,
+      facts: res.facts,
+      loading: false,
+      error: res.ok ? null : (res.error ?? "사실 목록을 불러오지 못했습니다."),
+    });
+  };
+
+  const handleExtractFacts = async (eventId: string) => {
+    setFactDrawer((prev) => ({ ...prev, loading: true, error: null }));
+    const res = await adapter.extractEventFacts(eventId);
+    setFactDrawer((prev) => ({
+      ...prev,
+      facts: res.ok ? res.facts : prev.facts,
+      loading: false,
+      error: res.ok ? null : (res.error ?? "사실 추출에 실패했습니다."),
+    }));
+    if (res.ok) {
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "success",
+          message: `핵심 사실(Fact) ${res.facts.length}건을 추출했습니다.`,
+        },
+      });
+    }
+  };
+
+  const handleApproveFact = async (fact: FactSummaryItem) => {
+    const res = await adapter.approveFact({ fact });
+    if (res.ok && res.fact) {
+      setFactDrawer((prev) => ({
+        ...prev,
+        facts: prev.facts.map((f) =>
+          f.fact_id === res.fact!.fact_id ? res.fact! : f
+        ),
+        error: null,
+      }));
+    } else {
+      setFactDrawer((prev) => ({
+        ...prev,
+        error: res.error ?? "사실 승인에 실패했습니다.",
+      }));
+    }
+  };
+
+  const handleEditFact = async (input: {
+    fact: FactSummaryItem;
+    predicate: string;
+    objectText: string;
+  }) => {
+    const res = await adapter.editFact(input);
+    if (res.ok && res.fact) {
+      setFactDrawer((prev) => ({
+        ...prev,
+        facts: prev.facts.map((f) =>
+          f.fact_id === res.fact!.fact_id ? res.fact! : f
+        ),
+        error: null,
+      }));
+    } else {
+      setFactDrawer((prev) => ({
+        ...prev,
+        error: res.error ?? "사실 수정에 실패했습니다.",
+      }));
+    }
+  };
+
+  const handleRejectFact = async (fact: FactSummaryItem, reason: string) => {
+    const res = await adapter.rejectFact({ fact, reason });
+    if (res.ok && res.fact) {
+      setFactDrawer((prev) => ({
+        ...prev,
+        facts: prev.facts.map((f) =>
+          f.fact_id === res.fact!.fact_id ? res.fact! : f
+        ),
+        error: null,
+      }));
+    } else {
+      setFactDrawer((prev) => ({
+        ...prev,
+        error: res.error ?? "사실 거절에 실패했습니다.",
+      }));
     }
   };
 
@@ -368,7 +889,7 @@ export function CareerMemoryWorkspace({
     const target = activeProject?.proposals.find((p) => p.id === proposalId);
     if (!target) return;
 
-    if (hasUnsupportedAtoms(target)) {
+    if (!isProposalConfirmable(target)) {
       dispatch({ type: "CONFIRM_PROPOSAL", proposalId });
       return;
     }
@@ -409,10 +930,13 @@ export function CareerMemoryWorkspace({
     markMutated();
     if (!activeProject) return;
     const eligible = activeProject.proposals.filter(
-      (p) => p.status === "pending" && !hasUnsupportedAtoms(p)
+      (p) => p.status === "pending" && isProposalConfirmable(p)
     );
     const skippedUnsupported = activeProject.proposals.filter(
       (p) => p.status === "pending" && hasUnsupportedAtoms(p)
+    ).length;
+    const skippedUngenerated = activeProject.proposals.filter(
+      (p) => p.status === "pending" && !isProposalGenerated(p)
     ).length;
 
     if (mode === "demo") {
@@ -445,12 +969,12 @@ export function CareerMemoryWorkspace({
                   : res.error ?? "일괄 컨펌에 실패했습니다.",
             }
           : {
-              tone: (skippedUnsupported > 0 ? "warning" : "success") as
-                | "warning"
-                | "success",
+              tone: (skippedUnsupported > 0 || skippedUngenerated > 0
+                ? "warning"
+                : "success") as "warning" | "success",
               message:
-                skippedUnsupported > 0
-                  ? `검증된 ${updated.length}건 일괄 컨펌 완료 · 근거 미확인 ${skippedUnsupported}건은 확인이 필요합니다.`
+                skippedUnsupported > 0 || skippedUngenerated > 0
+                  ? `검증된 ${updated.length}건 일괄 컨펌 완료${skippedUngenerated > 0 ? ` · AI 미생성 ${skippedUngenerated}건 제외` : ""}${skippedUnsupported > 0 ? ` · 근거 미확인 ${skippedUnsupported}건 확인 필요` : ""}.`
                   : `검증된 ${updated.length}건을 한 번에 컨펌했습니다.`,
             };
 
@@ -473,10 +997,10 @@ export function CareerMemoryWorkspace({
       selectedSet.has(p.id)
     );
     const eligibleTargets = selectedTargets.filter(
-      (p) => p.status !== "confirmed" && !hasUnsupportedAtoms(p)
+      (p) => p.status !== "confirmed" && isProposalConfirmable(p)
     );
-    const blockedCount = selectedTargets.filter((p) =>
-      hasUnsupportedAtoms(p)
+    const blockedCount = selectedTargets.filter(
+      (p) => p.status !== "confirmed" && !isProposalConfirmable(p)
     ).length;
 
     if (mode === "demo") {
@@ -859,8 +1383,11 @@ export function CareerMemoryWorkspace({
 
   const showProgressView =
     activeProject !== null &&
-    activeProject.viewingStep === 1 &&
     activeProject.lockedRepository !== null &&
+    ((activeProject.viewingStep === 1 &&
+      activeProject.analysis.stageMode !== "generate") ||
+      (activeProject.viewingStep === 2 &&
+        activeProject.analysis.stageMode === "generate")) &&
     (activeProject.analysis.phase === "running" ||
       activeProject.analysis.phase === "failed" ||
       activeProject.analysis.phase === "rate_limited");
@@ -892,6 +1419,22 @@ export function CareerMemoryWorkspace({
         </div>
 
         <div className="cm-topbar__right">
+          <Button
+            type="button"
+            variant={state.view === "memory-ops" ? "secondary" : "ghost"}
+            size="sm"
+            onClick={() =>
+              dispatch({
+                type: "SET_VIEW",
+                view: state.view === "memory-ops" ? "pipeline" : "memory-ops",
+              })
+            }
+            data-testid="topbar-memory-ops-btn"
+          >
+            <Search className="ui-icon-xs" aria-hidden="true" />
+            검색 · 삭제 관리
+          </Button>
+
           <Button
             type="button"
             variant={state.view === "hub" ? "secondary" : "ghost"}
@@ -965,10 +1508,12 @@ export function CareerMemoryWorkspace({
         </div>
       </header>
 
-      {/* Main Layout: 3-Step Left Stepper Rail + Focused Canvas */}
+      {/* Main Layout: 4-Step Left Stepper Rail + Focused Canvas */}
       <div
         className={`cm-workspace-body ${
-          state.view === "hub" ? "cm-workspace-body--single" : ""
+          state.view === "hub" || state.view === "memory-ops"
+            ? "cm-workspace-body--single"
+            : ""
         }`}
       >
         {state.view === "pipeline" && activeProject ? (
@@ -1024,6 +1569,14 @@ export function CareerMemoryWorkspace({
                 dispatch({ type: "DELETE_PROJECT", projectId });
               }}
             />
+          ) : state.view === "memory-ops" ? (
+            <MemoryOpsView
+              adapter={memoryOpsAdapter}
+              repositories={state.repositories}
+              onBackToPipeline={() =>
+                dispatch({ type: "SET_VIEW", view: "pipeline" })
+              }
+            />
           ) : !activeProject ? null : showProgressView &&
             activeProject.lockedRepository ? (
             <StageProgressPanel
@@ -1043,6 +1596,7 @@ export function CareerMemoryWorkspace({
               lockedRepository={activeProject.lockedRepository}
               currentStep={activeProject.currentStep}
               analysis={activeProject.analysis}
+              workEventCount={activeProject.workEvents.length}
               proposalCount={activeProject.proposals.length}
               llm={state.llm}
               onOpenLlmSettings={() =>
@@ -1070,12 +1624,51 @@ export function CareerMemoryWorkspace({
               }}
             />
           ) : activeProject.viewingStep === 2 ? (
+            <Step2EventCuration
+              workEvents={activeProject.workEvents}
+              selectedEventIds={activeProject.selectedWorkEventIds}
+              currentStep={activeProject.currentStep}
+              llm={state.llm}
+              mode={mode}
+              busy={busyAction}
+              onToggleSelect={(eventId) => {
+                markMutated();
+                dispatch({ type: "TOGGLE_WORK_EVENT_SELECTION", eventId });
+              }}
+              onSelectAll={(eventIds) => {
+                markMutated();
+                dispatch({ type: "SELECT_ALL_WORK_EVENTS", eventIds });
+              }}
+              onClearSelection={() =>
+                dispatch({ type: "CLEAR_WORK_EVENT_SELECTION" })
+              }
+              onConfirmEvents={handleConfirmWorkEvents}
+              onExcludeEvents={handleExcludeWorkEvents}
+              onEditEvent={handleEditWorkEvent}
+              onMergeEvents={handleMergeWorkEvents}
+              onDissolveEvent={handleDissolveWorkEvent}
+              onSplitEvent={handleSplitWorkEvent}
+              onLoadEventDetail={(eventId) => adapter.getWorkEventDetail(eventId)}
+              onRefreshEvents={handleRefreshWorkEvents}
+              onProceedToClaimGeneration={handleProceedToClaimGeneration}
+              onOpenLlmSettings={() =>
+                setSettingsModal({ open: true, tab: "llm" })
+              }
+              onRequestRerunFromStep2={() =>
+                dispatch({ type: "REQUEST_ROLLBACK", targetStep: 2 })
+              }
+              onReturnToCurrentStep={() =>
+                dispatch({ type: "VIEW_STEP", stepId: activeProject.currentStep })
+              }
+            />
+          ) : activeProject.viewingStep === 3 ? (
             <Step2ProposalReview
               proposals={activeProject.proposals}
               selectedProposalIds={activeProject.selectedProposalIds}
               currentStep={activeProject.currentStep}
               analysis={activeProject.analysis}
               busy={busyAction}
+              generatingMissing={generatingMissing}
               onToggleSelect={(proposalId) => {
                 markMutated();
                 dispatch({ type: "TOGGLE_PROPOSAL_SELECTION", proposalId });
@@ -1096,13 +1689,15 @@ export function CareerMemoryWorkspace({
               onEditProposal={handleEditProposal}
               onUndoProposalEdit={handleUndoProposalEdit}
               onRegenerateProposal={handleRegenerateProposal}
+              onGenerateMissingProposals={handleGenerateMissingProposals}
               onOpenEvidence={handleOpenEvidence}
+              onOpenFacts={handleOpenFacts}
               onAdvanceToFinal={() => {
                 markMutated();
                 dispatch({ type: "ADVANCE_TO_FINAL" });
               }}
               onRequestRerunFromStep2={() =>
-                dispatch({ type: "REQUEST_ROLLBACK", targetStep: 2 })
+                dispatch({ type: "REQUEST_ROLLBACK", targetStep: 3 })
               }
               onReturnToCurrentStep={() =>
                 dispatch({ type: "VIEW_STEP", stepId: activeProject.currentStep })
@@ -1172,6 +1767,29 @@ export function CareerMemoryWorkspace({
             ? () => handleOpenEvidence(evidenceModal.proposal!)
             : undefined
         }
+      />
+
+      {/* Notion UC-04 Canonical Fact Review Drawer */}
+      <FactReviewDrawer
+        open={factDrawer.open}
+        proposal={factDrawer.proposal}
+        facts={factDrawer.facts}
+        loading={factDrawer.loading}
+        error={factDrawer.error}
+        onClose={() =>
+          setFactDrawer({
+            open: false,
+            proposal: null,
+            facts: [],
+            loading: false,
+            error: null,
+          })
+        }
+        onExtractFacts={handleExtractFacts}
+        onApproveFact={handleApproveFact}
+        onEditFact={handleEditFact}
+        onRejectFact={handleRejectFact}
+        onLoadSupports={(factId) => adapter.getFactSupports(factId)}
       />
     </div>
   );

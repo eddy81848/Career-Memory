@@ -1,4 +1,5 @@
 import { DEFAULT_AI_PROVIDER_PRESETS } from "@/domain/ai-connection-models";
+import type { WorkEventSummaryItem } from "@/domain/event-review-models";
 import {
   PIPELINE_STEPS,
   type AnalysisRunState,
@@ -41,10 +42,11 @@ import {
  */
 
 export const LOCAL_PERSISTENCE_KEY = "career_memory_v2_pipeline_projects";
-export const LOCAL_PERSISTENCE_SCHEMA_VERSION = 3;
+export const LOCAL_PERSISTENCE_SCHEMA_VERSION = 4;
 
 export function createIdleAnalysisState(): AnalysisRunState {
   return {
+    stageMode: "import",
     phase: "idle",
     syncRunId: null,
     processingStatus: "PENDING",
@@ -52,7 +54,7 @@ export function createIdleAnalysisState(): AnalysisRunState {
     currentMessage: "분석 시작 대기 중입니다.",
     startedAt: null,
     finishedAt: null,
-    logs: createDefaultAnalysisLogs(),
+    logs: createDefaultImportLogs(),
     prAssociationUnknownCount: 0,
     importedEventCount: 0,
     generatedProposalCount: 0,
@@ -62,51 +64,60 @@ export function createIdleAnalysisState(): AnalysisRunState {
   };
 }
 
-export function createDefaultAnalysisLogs(): AnalysisStageLog[] {
+export function createDefaultImportLogs(): AnalysisStageLog[] {
   return [
     {
       id: "stage_snapshot",
       label: "12개월 공개 커밋 · PR 스냅샷 수집",
-      detail: "기본 브랜치 머지 PR과 직접 커밋 메타데이터를 수집합니다.",
+      detail: "기본 브랜치 머지 PR과 PR 미연결 직접 커밋 메타데이터를 수집합니다.",
       status: "pending",
       timestamp: null,
     },
     {
       id: "stage_events",
       label: "작업 단위(Work Event) 경계 구성",
-      detail: "PR 앵커와 연속 커밋을 의미 있는 업무 이벤트로 묶습니다.",
-      status: "pending",
-      timestamp: null,
-    },
-    {
-      id: "stage_facts",
-      label: "핵심 기여 사실(Fact) 추출 · 해시 고정",
-      detail: "원문을 저장하지 않고 리비전 해시와 스팬 위치만 고정합니다.",
-      status: "pending",
-      timestamp: null,
-    },
-    {
-      id: "stage_claims",
-      label: "LLM 기반 성과 문장 초안 생성",
-      detail: "연결된 LLM 모델로 근거 기반 성과 문장 후보를 작성합니다.",
-      status: "pending",
-      timestamp: null,
-    },
-    {
-      id: "stage_verify",
-      label: "원자(Atom) 근거 대조 · 과장 검증",
-      detail: "수치·역할·기술 주장의 근거 매칭 등급을 자동 판정합니다.",
+      detail: "PR 앵커와 DIRECT_COMMIT 후보·Context 참조·검토 플래그를 구성합니다.",
       status: "pending",
       timestamp: null,
     },
   ];
 }
 
+export function createDefaultGenerationLogs(): AnalysisStageLog[] {
+  return [
+    {
+      id: "stage_facts",
+      label: "핵심 기여 사실(Fact) 추출 · 해시 고정",
+      detail: "확정된 작업 단위에서 원문을 저장하지 않고 스팬 위치와 사실을 추출합니다.",
+      status: "pending",
+      timestamp: null,
+    },
+    {
+      id: "stage_claims",
+      label: "LLM 기반 성과 문장 초안 생성",
+      detail: "연결된 LLM 공급자 한도를 준수하며 근거 기반 성과 문장을 생성합니다.",
+      status: "pending",
+      timestamp: null,
+    },
+    {
+      id: "stage_verify",
+      label: "원자(Atom) 근거 대조 · 과장 검증",
+      detail: "수치·역할·기술 주장의 근거 매칭 등급을 독립적으로 계산합니다.",
+      status: "pending",
+      timestamp: null,
+    },
+  ];
+}
+
+export function createDefaultAnalysisLogs(): AnalysisStageLog[] {
+  return [...createDefaultImportLogs(), ...createDefaultGenerationLogs()];
+}
+
 export function createNewPipelineProject(options?: {
   id?: string;
   nowIso?: string;
   initialStep?: PipelineStepId;
-  highestCompletedStep?: 0 | 1 | 2 | 3;
+  highestCompletedStep?: 0 | 1 | 2 | 3 | 4;
 }): PipelineProject {
   const now = options?.nowIso ?? new Date().toISOString();
   const id =
@@ -115,7 +126,7 @@ export function createNewPipelineProject(options?: {
   const initialStep = options?.initialStep ?? 1;
   const highestCompletedStep =
     options?.highestCompletedStep ??
-    ((initialStep > 1 ? initialStep - 1 : 0) as 0 | 1 | 2 | 3);
+    ((initialStep > 1 ? initialStep - 1 : 0) as 0 | 1 | 2 | 3 | 4);
 
   return {
     id,
@@ -127,6 +138,8 @@ export function createNewPipelineProject(options?: {
     highestCompletedStep,
     lockedRepository: null,
     analysis: createIdleAnalysisState(),
+    workEvents: [],
+    selectedWorkEventIds: [],
     proposals: [],
     selectedProposalIds: [],
     finalizedAt: null,
@@ -190,6 +203,25 @@ export function hasUnsupportedAtoms(proposal: ProposalItem): boolean {
   return proposal.atoms.some((atom) => atom.status === "UNSUPPORTED");
 }
 
+export function isProposalGenerated(proposal: ProposalItem): boolean {
+  if (
+    proposal.claimGenerationState === "not_generated" ||
+    proposal.claimGenerationState === "rate_limited" ||
+    proposal.claimGenerationState === "failed"
+  ) {
+    return false;
+  }
+  return proposal.claimText.trim().length > 0;
+}
+
+export function isProposalConfirmable(proposal: ProposalItem): boolean {
+  return (
+    proposal.status !== "excluded" &&
+    isProposalGenerated(proposal) &&
+    !hasUnsupportedAtoms(proposal)
+  );
+}
+
 export function hasUserConfirmedAtoms(proposal: ProposalItem): boolean {
   return (
     proposal.verification === "USER_CONFIRMED" ||
@@ -209,17 +241,26 @@ export function computeExportPolicyForProposals(
 }
 
 export function computeProjectProgressPercent(project: PipelineProject): number {
-  if (project.currentStep === 3) return 100;
-  if (project.currentStep === 2) {
+  if (project.currentStep === 4) return 100;
+  if (project.currentStep === 3) {
     const active = project.proposals.filter((p) => p.status !== "excluded");
-    if (active.length === 0) return 55;
+    if (active.length === 0) return 68;
     const confirmedCount = active.filter((p) => p.status === "confirmed").length;
-    return Math.min(92, 55 + Math.round((confirmedCount / active.length) * 37));
+    return Math.min(94, 68 + Math.round((confirmedCount / active.length) * 26));
+  }
+  if (project.currentStep === 2) {
+    if (project.analysis.phase === "running" && project.analysis.stageMode === "generate") {
+      return Math.min(66, 45 + Math.round(project.analysis.percent * 0.21));
+    }
+    const activeEvents = project.workEvents.filter((e) => e.status !== "REJECTED");
+    if (activeEvents.length === 0) return 35;
+    const confirmedEvents = activeEvents.filter((e) => e.status === "CONFIRMED").length;
+    return Math.min(60, 35 + Math.round((confirmedEvents / activeEvents.length) * 25));
   }
   if (project.analysis.phase === "running") {
-    return Math.min(48, 15 + Math.round(project.analysis.percent * 0.33));
+    return Math.min(32, 12 + Math.round(project.analysis.percent * 0.2));
   }
-  return project.lockedRepository ? 25 : 10;
+  return project.lockedRepository ? 20 : 8;
 }
 
 export function computeStepStatus(
@@ -228,7 +269,7 @@ export function computeStepStatus(
 ): PipelineStepStatus {
   if (stepId === project.currentStep) {
     if (
-      stepId === 1 &&
+      (stepId === 1 || stepId === 2) &&
       (project.analysis.phase === "failed" ||
         project.analysis.phase === "rate_limited")
     ) {
@@ -298,12 +339,12 @@ export type PipelineAction =
         repositories: RepositoryCandidate[];
         projects: PipelineProject[];
         activeProjectId: string | null;
-        view?: "hub" | "pipeline";
+        view?: "hub" | "pipeline" | "memory-ops";
       };
     }
   | {
       type: "SET_VIEW";
-      view: "hub" | "pipeline";
+      view: "hub" | "pipeline" | "memory-ops";
     }
   | {
       type: "VIEW_STEP";
@@ -348,6 +389,52 @@ export type PipelineAction =
   | {
       type: "LOCK_REPOSITORY";
       repository: RepositoryCandidate;
+      nowIso?: string;
+    }
+  | {
+      type: "START_IMPORT";
+      syncRunId?: string | null;
+      nowIso?: string;
+    }
+  | {
+      type: "COMPLETE_IMPORT";
+      payload: {
+        phase: "succeeded" | "partial" | "partial_with_limit";
+        syncRunId: string | null;
+        workEvents: WorkEventSummaryItem[];
+        prAssociationUnknownCount?: number;
+        logs?: AnalysisStageLog[];
+        warningMessage?: string | null;
+        nowIso?: string;
+      };
+    }
+  | {
+      type: "SET_WORK_EVENTS";
+      workEvents: WorkEventSummaryItem[];
+      clearSelection?: boolean;
+      bannerNotice?: WorkspaceBannerNotice | null;
+      nowIso?: string;
+    }
+  | {
+      type: "TOGGLE_WORK_EVENT_SELECTION";
+      eventId: string;
+    }
+  | {
+      type: "SELECT_ALL_WORK_EVENTS";
+      eventIds: string[];
+    }
+  | {
+      type: "CLEAR_WORK_EVENT_SELECTION";
+    }
+  | {
+      type: "START_CLAIM_GENERATION";
+      targetCount: number;
+      nowIso?: string;
+    }
+  | {
+      type: "MERGE_GENERATED_PROPOSALS";
+      proposals: ProposalItem[];
+      warningMessage?: string | null;
       nowIso?: string;
     }
   | {
@@ -765,7 +852,8 @@ export function pipelineReducer(
             | 0
             | 1
             | 2
-            | 3,
+            | 3
+            | 4,
           finalHeadline:
             project.finalHeadline || `${locked.fullName} 주요 기술 성과`,
           finalSummary:
@@ -775,6 +863,218 @@ export function pipelineReducer(
         })),
         bannerNotice: null,
       };
+    }
+
+    case "START_IMPORT": {
+      const now = action.nowIso ?? new Date().toISOString();
+      return updateActiveProject(
+        {
+          ...state,
+          bannerNotice: null,
+        },
+        (project) => {
+          if (!project.lockedRepository) return project;
+          const logs = createDefaultImportLogs().map((log, idx) =>
+            idx === 0
+              ? { ...log, status: "running" as const, timestamp: now }
+              : log
+          );
+          return {
+            ...project,
+            currentStep: 1,
+            viewingStep: 1,
+            analysis: {
+              stageMode: "import",
+              phase: "running",
+              syncRunId: action.syncRunId ?? null,
+              processingStatus: "RUNNING",
+              percent: 15,
+              currentMessage: `${project.lockedRepository.fullName}의 최근 12개월 공개 커밋·PR 스냅샷을 수집하고 있습니다...`,
+              startedAt: now,
+              finishedAt: null,
+              logs,
+              prAssociationUnknownCount: 0,
+              importedEventCount: 0,
+              generatedProposalCount: 0,
+              errorCode: null,
+              errorMessage: null,
+              retryable: false,
+            },
+            updatedAt: now,
+          };
+        }
+      );
+    }
+
+    case "COMPLETE_IMPORT": {
+      const now = action.payload.nowIso ?? new Date().toISOString();
+      const base = updateActiveProject(state, (project) => ({
+        ...project,
+        currentStep: 2,
+        viewingStep: 2,
+        highestCompletedStep: Math.max(project.highestCompletedStep, 1) as
+          | 0
+          | 1
+          | 2
+          | 3
+          | 4,
+        analysis: {
+          ...project.analysis,
+          stageMode: "import",
+          phase: action.payload.phase,
+          syncRunId: action.payload.syncRunId,
+          processingStatus:
+            action.payload.phase === "succeeded" ? "COMPLETED" : "PARTIAL",
+          percent: 100,
+          currentMessage: `${action.payload.workEvents.length}건의 작업 단위(Work Event) 수집이 완료되었습니다.`,
+          finishedAt: now,
+          logs: action.payload.logs ?? project.analysis.logs,
+          prAssociationUnknownCount:
+            action.payload.prAssociationUnknownCount ?? 0,
+          importedEventCount: action.payload.workEvents.length,
+          errorCode: null,
+          errorMessage: null,
+          retryable: false,
+        },
+        workEvents: action.payload.workEvents,
+        selectedWorkEventIds: [],
+        updatedAt: now,
+      }));
+      if (action.payload.warningMessage) {
+        return {
+          ...base,
+          bannerNotice: {
+            tone: "warning",
+            message: action.payload.warningMessage,
+          },
+        };
+      }
+      return base;
+    }
+
+    case "SET_WORK_EVENTS": {
+      const now = action.nowIso ?? new Date().toISOString();
+      const validIds = new Set(action.workEvents.map((e) => e.event_id));
+      const base = updateActiveProject(state, (project) => ({
+        ...project,
+        workEvents: action.workEvents,
+        selectedWorkEventIds: action.clearSelection
+          ? []
+          : project.selectedWorkEventIds.filter((id) => validIds.has(id)),
+        updatedAt: now,
+      }));
+      return action.bannerNotice !== undefined
+        ? { ...base, bannerNotice: action.bannerNotice }
+        : base;
+    }
+
+    case "TOGGLE_WORK_EVENT_SELECTION": {
+      return updateActiveProject(state, (project) => {
+        const exists = project.selectedWorkEventIds.includes(action.eventId);
+        return {
+          ...project,
+          selectedWorkEventIds: exists
+            ? project.selectedWorkEventIds.filter((id) => id !== action.eventId)
+            : [...project.selectedWorkEventIds, action.eventId],
+        };
+      });
+    }
+
+    case "SELECT_ALL_WORK_EVENTS": {
+      return updateActiveProject(state, (project) => ({
+        ...project,
+        selectedWorkEventIds: [...action.eventIds],
+      }));
+    }
+
+    case "CLEAR_WORK_EVENT_SELECTION": {
+      return updateActiveProject(state, (project) => ({
+        ...project,
+        selectedWorkEventIds: [],
+      }));
+    }
+
+    case "START_CLAIM_GENERATION": {
+      const now = action.nowIso ?? new Date().toISOString();
+      return updateActiveProject(
+        {
+          ...state,
+          bannerNotice: null,
+        },
+        (project) => {
+          const logs = createDefaultGenerationLogs().map((log, idx) =>
+            idx === 0
+              ? { ...log, status: "running" as const, timestamp: now }
+              : log
+          );
+          return {
+            ...project,
+            currentStep: Math.max(project.currentStep, 2) as PipelineStepId,
+            viewingStep: Math.max(project.currentStep, 2) as PipelineStepId,
+            analysis: {
+              ...project.analysis,
+              stageMode: "generate",
+              phase: "running",
+              processingStatus: "RUNNING",
+              percent: 10,
+              currentMessage: `확정된 작업 단위 ${action.targetCount}건에서 사실(Fact) 추출 및 AI 성과 문장을 생성하고 있습니다...`,
+              startedAt: now,
+              finishedAt: null,
+              logs,
+              errorCode: null,
+              errorMessage: null,
+              retryable: false,
+            },
+            updatedAt: now,
+          };
+        }
+      );
+    }
+
+    case "MERGE_GENERATED_PROPOSALS": {
+      const now = action.nowIso ?? new Date().toISOString();
+      const byEventId = new Map(action.proposals.map((p) => [p.eventId, p]));
+      const base = updateActiveProject(state, (project) => {
+        const existingEventIds = new Set<string>();
+        const merged = project.proposals.map((existing) => {
+          existingEventIds.add(existing.eventId);
+          const fresh = byEventId.get(existing.eventId);
+          if (!fresh) return existing;
+          // Never overwrite an already-confirmed proposal unless it had no generated claim before
+          if (existing.status === "confirmed" && isProposalGenerated(existing)) {
+            return existing;
+          }
+          return fresh;
+        });
+        for (const p of action.proposals) {
+          if (!existingEventIds.has(p.eventId)) {
+            merged.push(p);
+          }
+        }
+        return {
+          ...project,
+          proposals: merged,
+          analysis: {
+            ...project.analysis,
+            phase: "succeeded",
+            processingStatus: "COMPLETED",
+            percent: 100,
+            finishedAt: now,
+            generatedProposalCount: merged.filter(isProposalGenerated).length,
+          },
+          updatedAt: now,
+        };
+      });
+      if (action.warningMessage) {
+        return {
+          ...base,
+          bannerNotice: {
+            tone: "warning",
+            message: action.warningMessage,
+          },
+        };
+      }
+      return base;
     }
 
     case "START_ANALYSIS": {
@@ -796,6 +1096,7 @@ export function pipelineReducer(
             currentStep: 1,
             viewingStep: 1,
             analysis: {
+              stageMode: "import",
               phase: "running",
               syncRunId: action.syncRunId ?? null,
               processingStatus: "RUNNING",
@@ -829,29 +1130,36 @@ export function pipelineReducer(
 
     case "COMPLETE_ANALYSIS": {
       const now = action.payload.nowIso ?? new Date().toISOString();
+      const generatedCount = action.payload.proposals.filter(isProposalGenerated).length;
       const base = updateActiveProject(state, (project) => ({
         ...project,
-        currentStep: 2,
-        viewingStep: 2,
-        highestCompletedStep: Math.max(project.highestCompletedStep, 1) as
+        currentStep: 3,
+        viewingStep: 3,
+        highestCompletedStep: Math.max(project.highestCompletedStep, 2) as
           | 0
           | 1
           | 2
-          | 3,
+          | 3
+          | 4,
         analysis: {
           ...project.analysis,
+          stageMode: "generate",
           phase: action.payload.phase,
-          syncRunId: action.payload.syncRunId,
+          syncRunId: action.payload.syncRunId ?? project.analysis.syncRunId,
           processingStatus:
             action.payload.phase === "succeeded" ? "COMPLETED" : "PARTIAL",
           percent: 100,
-          currentMessage: "분석과 AI 성과 문장 초안 생성이 완료되었습니다.",
+          currentMessage: `AI 성과 문장 ${generatedCount}/${action.payload.proposals.length}건 생성이 완료되었습니다.`,
           finishedAt: now,
           logs: action.payload.logs ?? project.analysis.logs,
           prAssociationUnknownCount:
-            action.payload.prAssociationUnknownCount ?? 0,
-          importedEventCount: action.payload.proposals.length,
-          generatedProposalCount: action.payload.proposals.length,
+            action.payload.prAssociationUnknownCount ??
+            project.analysis.prAssociationUnknownCount,
+          importedEventCount: Math.max(
+            project.workEvents.length,
+            action.payload.proposals.length
+          ),
+          generatedProposalCount: generatedCount,
           errorCode: null,
           errorMessage: null,
           retryable: false,
@@ -874,22 +1182,28 @@ export function pipelineReducer(
 
     case "FAIL_ANALYSIS": {
       const now = action.payload.nowIso ?? new Date().toISOString();
-      return updateActiveProject(state, (project) => ({
-        ...project,
-        currentStep: 1,
-        viewingStep: 1,
-        analysis: {
-          ...project.analysis,
-          phase: action.payload.phase,
-          processingStatus: "FAILED",
-          finishedAt: now,
-          logs: action.payload.logs ?? project.analysis.logs,
-          errorCode: action.payload.errorCode,
-          errorMessage: action.payload.errorMessage,
-          retryable: action.payload.retryable,
-        },
-        updatedAt: now,
-      }));
+      return updateActiveProject(state, (project) => {
+        const failStep: PipelineStepId =
+          project.analysis.stageMode === "generate" && project.workEvents.length > 0
+            ? 2
+            : 1;
+        return {
+          ...project,
+          currentStep: failStep,
+          viewingStep: failStep,
+          analysis: {
+            ...project.analysis,
+            phase: action.payload.phase,
+            processingStatus: "FAILED",
+            finishedAt: now,
+            logs: action.payload.logs ?? project.analysis.logs,
+            errorCode: action.payload.errorCode,
+            errorMessage: action.payload.errorMessage,
+            retryable: action.payload.retryable,
+          },
+          updatedAt: now,
+        };
+      });
     }
 
     case "CANCEL_ANALYSIS": {
@@ -929,7 +1243,7 @@ export function pipelineReducer(
       return {
         ...updateActiveProject(state, (project) => {
           if (targetStep === 1) {
-            // Wipe Step 2 proposals & Step 3 finalization/exports while STRICTLY preserving lockedRepository
+            // Wipe Step 2 events, Step 3 proposals & Step 4 exports while STRICTLY preserving lockedRepository
             return {
               ...project,
               currentStep: 1,
@@ -937,6 +1251,8 @@ export function pipelineReducer(
               highestCompletedStep: 0,
               lockedRepository: project.lockedRepository,
               analysis: createIdleAnalysisState(),
+              workEvents: [],
+              selectedWorkEventIds: [],
               proposals: [],
               selectedProposalIds: [],
               finalizedAt: null,
@@ -945,12 +1261,27 @@ export function pipelineReducer(
             };
           }
 
-          // Rollback to Step 2: wipe Step 3 finalization & exports, keep Step 2 proposals for revision
+          if (targetStep === 2) {
+            // Rollback to Step 2: wipe Step 3 proposals & Step 4 exports, keep Step 2 workEvents for re-curation/merge/split
+            return {
+              ...project,
+              currentStep: 2,
+              viewingStep: 2,
+              highestCompletedStep: 1,
+              proposals: [],
+              selectedProposalIds: [],
+              finalizedAt: null,
+              exportReceipts: [],
+              updatedAt: now,
+            };
+          }
+
+          // Rollback to Step 3: wipe Step 4 finalization & exports, keep Step 3 proposals for revision
           return {
             ...project,
-            currentStep: 2,
-            viewingStep: 2,
-            highestCompletedStep: 1,
+            currentStep: 3,
+            viewingStep: 3,
+            highestCompletedStep: 2,
             finalizedAt: null,
             exportReceipts: [],
             updatedAt: now,
@@ -963,10 +1294,12 @@ export function pipelineReducer(
             targetStep === 1
               ? `이후 단계 작업 내용이 초기화되었습니다.${
                   lockedName
-                    ? ` 고정된 레포지토리(${lockedName})로 다시 분석을 시작할 수 있습니다.`
+                    ? ` 고정된 레포지토리(${lockedName})로 다시 수집할 수 있습니다.`
                     : ""
                 }`
-              : "최종 결과물 확정 상태가 초기화되어 AI 제안 검토 단계로 돌아갔습니다.",
+              : targetStep === 2
+                ? "AI 제안·최종 결과물 상태가 초기화되어 작업 단위 정리(Step 2) 단계로 돌아갔습니다."
+                : "최종 결과물 확정 상태가 초기화되어 AI 제안 검토(Step 3) 단계로 돌아갔습니다.",
         },
       };
     }
@@ -1002,6 +1335,18 @@ export function pipelineReducer(
       const target = active?.proposals.find((p) => p.id === action.proposalId);
       if (!active || !target) return state;
 
+      if (!isProposalGenerated(target)) {
+        return {
+          ...state,
+          bannerNotice: {
+            tone: "warning",
+            code: "CLAIM_NOT_GENERATED",
+            message:
+              "아직 AI 성과 문장이 생성되지 않은 항목입니다. 'AI 문장 생성'을 먼저 실행해 주세요.",
+          },
+        };
+      }
+
       if (hasUnsupportedAtoms(target)) {
         return {
           ...state,
@@ -1035,9 +1380,14 @@ export function pipelineReducer(
       if (!active) return state;
       let confirmedCount = 0;
       let skippedUnsupported = 0;
+      let skippedUngenerated = 0;
 
       const nextProposals = active.proposals.map((p) => {
         if (p.status !== "pending") return p;
+        if (!isProposalGenerated(p)) {
+          skippedUngenerated += 1;
+          return p;
+        }
         if (hasUnsupportedAtoms(p)) {
           skippedUnsupported += 1;
           return p;
@@ -1052,14 +1402,19 @@ export function pipelineReducer(
           bannerNotice: {
             tone: "info",
             message:
-              skippedUnsupported > 0
-                ? `근거 미확인 항목 ${skippedUnsupported}건은 문구 수정 후 컨펌할 수 있습니다.`
-                : "이미 모든 검증된 항목이 컨펌되었습니다.",
+              skippedUngenerated > 0
+                ? `AI 미생성 항목 ${skippedUngenerated}건은 먼저 '미생성 항목 AI 생성'을 실행해 주세요.`
+                : skippedUnsupported > 0
+                  ? `근거 미확인 항목 ${skippedUnsupported}건은 문구 수정 후 컨펌할 수 있습니다.`
+                  : "이미 모든 검증된 항목이 컨펌되었습니다.",
           },
         };
       }
 
       const now = new Date().toISOString();
+      const skipNotes: string[] = [];
+      if (skippedUngenerated > 0) skipNotes.push(`AI 미생성 ${skippedUngenerated}건 제외`);
+      if (skippedUnsupported > 0) skipNotes.push(`근거 미확인 ${skippedUnsupported}건 확인 필요`);
       return {
         ...updateActiveProject(state, (project) => ({
           ...project,
@@ -1068,10 +1423,10 @@ export function pipelineReducer(
           updatedAt: now,
         })),
         bannerNotice: {
-          tone: skippedUnsupported > 0 ? "warning" : "success",
+          tone: skipNotes.length > 0 ? "warning" : "success",
           message:
-            skippedUnsupported > 0
-              ? `검증된 ${confirmedCount}건 일괄 컨펌 완료 · 근거 미확인 ${skippedUnsupported}건은 확인이 필요합니다.`
+            skipNotes.length > 0
+              ? `검증된 ${confirmedCount}건 일괄 컨펌 완료 · ${skipNotes.join(", ")}.`
               : `검증된 ${confirmedCount}건을 한 번에 컨펌했습니다.`,
         },
       };
@@ -1087,7 +1442,7 @@ export function pipelineReducer(
 
       const nextProposals = active.proposals.map((p) => {
         if (!selectedSet.has(p.id)) return p;
-        if (hasUnsupportedAtoms(p)) {
+        if (!isProposalGenerated(p) || hasUnsupportedAtoms(p)) {
           blockedCount += 1;
           return p;
         }
@@ -1101,7 +1456,7 @@ export function pipelineReducer(
           ? {
               tone: "warning",
               code: "BULK_CONFIRM_PARTIAL_BLOCKED",
-              message: `${confirmedCount}건 일괄 컨펌 완료 · 근거 미확인(UNSUPPORTED) 항목 ${blockedCount}건은 과장 방지 정책에 따라 제외되었습니다.`,
+              message: `${confirmedCount}건 일괄 컨펌 완료 · AI 미생성 또는 근거 미확인(UNSUPPORTED) 항목 ${blockedCount}건은 과장 방지 정책에 따라 제외되었습니다.`,
             }
           : {
               tone: "success",
@@ -1202,6 +1557,8 @@ export function pipelineReducer(
             ...p,
             claimId: action.claimId !== undefined ? action.claimId : p.claimId,
             claimText: trimmed,
+            claimGenerationState: "generated",
+            generationError: null,
             claimVersion: action.claimVersion ?? p.claimVersion + 1,
             supportGraphEpoch:
               action.supportGraphEpoch !== undefined
@@ -1317,19 +1674,24 @@ export function pipelineReducer(
         ...project,
         proposals: project.proposals.map((p) => {
           if (p.id !== action.proposalId) return p;
+          const prevHistory = p.claimText.trim()
+            ? [
+                ...p.editHistory,
+                {
+                  text: p.claimText,
+                  verification: p.verification,
+                  editedAt: now,
+                  reason: "AI 재생성 이전 버전",
+                },
+              ].slice(-10)
+            : p.editHistory;
           return {
             ...p,
             ...action.updated,
+            claimGenerationState: "generated",
+            generationError: null,
             regenerating: false,
-            editHistory: [
-              ...p.editHistory,
-              {
-                text: p.claimText,
-                verification: p.verification,
-                editedAt: now,
-                reason: "AI 재생성 이전 버전",
-              },
-            ],
+            editHistory: prevHistory,
           };
         }),
         updatedAt: now,
@@ -1355,9 +1717,9 @@ export function pipelineReducer(
       return {
         ...updateActiveProject(state, (project) => ({
           ...project,
-          currentStep: 3,
-          viewingStep: 3,
-          highestCompletedStep: 3,
+          currentStep: 4,
+          viewingStep: 4,
+          highestCompletedStep: 4,
           selectedProposalIds: [],
           finalizedAt: now,
           updatedAt: now,
@@ -1471,6 +1833,10 @@ export function deserializeLocalWorkspace(
         typeof parsed.demoLlmKeyHint === "string" ? parsed.demoLlmKeyHint : null,
       projects: parsed.projects.map((p) => ({
         ...p,
+        workEvents: Array.isArray(p.workEvents) ? p.workEvents : [],
+        selectedWorkEventIds: Array.isArray(p.selectedWorkEventIds)
+          ? p.selectedWorkEventIds
+          : [],
         viewingStep: p.currentStep,
       })),
     };

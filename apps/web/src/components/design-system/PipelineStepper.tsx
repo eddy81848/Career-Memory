@@ -30,6 +30,12 @@ export function PipelineStepper({
 }: PipelineStepperProps) {
   const progressPct = computeProjectProgressPercent(project);
   const isInspectingEarlier = project.viewingStep < project.currentStep;
+  const confirmedEventCount = project.workEvents.filter(
+    (e) => e.status === "CONFIRMED"
+  ).length;
+  const activeEventTotal = project.workEvents.filter(
+    (e) => e.status !== "REJECTED"
+  ).length;
   const confirmedCount = project.proposals.filter(
     (p) => p.status === "confirmed"
   ).length;
@@ -40,7 +46,7 @@ export function PipelineStepper({
   return (
     <aside
       className="cm-rail"
-      aria-label="3단계 Career Memory 프로젝트 진행 단계"
+      aria-label="4단계 Career Memory 프로젝트 진행 단계"
       data-testid="pipeline-stepper"
     >
       <div className="cm-rail__summary">
@@ -89,9 +95,11 @@ export function PipelineStepper({
           if (step.id === 1 && project.lockedRepository) {
             subText = project.lockedRepository.fullName;
             subIsMono = true;
-          } else if (step.id === 2 && project.proposals.length > 0) {
+          } else if (step.id === 2 && project.workEvents.length > 0) {
+            subText = `확정 ${confirmedEventCount} / ${activeEventTotal}건 · 병합·분할`;
+          } else if (step.id === 3 && project.proposals.length > 0) {
             subText = `컨펌 ${confirmedCount} / ${activeProposalTotal}건`;
-          } else if (step.id === 3 && project.currentStep === 3) {
+          } else if (step.id === 4 && project.currentStep === 4) {
             subText = `확정 ${confirmedCount}건 · 편집 및 내보내기`;
           }
 

@@ -13,17 +13,23 @@ import {
   GitCommit,
   GitPullRequest,
   Layers,
+  ListChecks,
   Loader2,
   Pencil,
   RefreshCw,
   RotateCcw,
+  Scissors,
   ShieldAlert,
   Sparkles,
   Undo2,
 } from "lucide-react";
 import { FloatingBulkActionBar } from "@/components/design-system";
 import { Badge, Button, Card, CardContent } from "@/components/ui";
-import { hasUnsupportedAtoms } from "../engine";
+import {
+  hasUnsupportedAtoms,
+  isProposalConfirmable,
+  isProposalGenerated,
+} from "../engine";
 import type {
   AnalysisRunState,
   PipelineStepId,
@@ -49,13 +55,16 @@ export interface Step2ProposalReviewProps {
   onEditProposal: (proposalId: string, nextText: string) => void;
   onUndoProposalEdit: (proposalId: string) => void;
   onRegenerateProposal: (proposalId: string) => void;
+  onGenerateMissingProposals?: (ungenerated: ProposalItem[]) => void;
+  generatingMissing?: boolean;
   onOpenEvidence: (proposal: ProposalItem) => void;
+  onOpenFacts?: (proposal: ProposalItem) => void;
   onAdvanceToFinal: () => void;
   onRequestRerunFromStep2: () => void;
   onReturnToCurrentStep: () => void;
 }
 
-type ReviewFilter = "all" | "pending" | "confirmed" | "excluded";
+type ReviewFilter = "all" | "pending" | "ungenerated" | "confirmed" | "excluded";
 
 const VERIFICATION_META: Record<
   ProposalVerificationLevel,
@@ -85,7 +94,10 @@ export function Step2ProposalReview({
   onEditProposal,
   onUndoProposalEdit,
   onRegenerateProposal,
+  onGenerateMissingProposals,
+  generatingMissing = false,
   onOpenEvidence,
+  onOpenFacts,
   onAdvanceToFinal,
   onRequestRerunFromStep2,
   onReturnToCurrentStep,
@@ -94,26 +106,41 @@ export function Step2ProposalReview({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
 
-  const isInspectingCompleted = currentStep > 2;
+  const isInspectingCompleted = currentStep > 3;
+
+  const ungeneratedProposals = useMemo(
+    () =>
+      proposals.filter(
+        (p) => p.status !== "excluded" && !isProposalGenerated(p)
+      ),
+    [proposals]
+  );
 
   const counts = useMemo(() => {
     const pending = proposals.filter((p) => p.status === "pending").length;
     const confirmed = proposals.filter((p) => p.status === "confirmed").length;
     const excluded = proposals.filter((p) => p.status === "excluded").length;
+    const ungenerated = ungeneratedProposals.length;
     const quickConfirmable = proposals.filter(
-      (p) => p.status === "pending" && !hasUnsupportedAtoms(p)
+      (p) => p.status === "pending" && isProposalConfirmable(p)
     ).length;
     return {
       all: proposals.length,
       pending,
+      ungenerated,
       confirmed,
       excluded,
       quickConfirmable,
     };
-  }, [proposals]);
+  }, [proposals, ungeneratedProposals]);
 
   const visibleProposals = useMemo(() => {
     if (filter === "all") return proposals;
+    if (filter === "ungenerated") {
+      return proposals.filter(
+        (p) => p.status !== "excluded" && !isProposalGenerated(p)
+      );
+    }
     return proposals.filter((p) => p.status === filter);
   }, [proposals, filter]);
 
@@ -134,10 +161,14 @@ export function Step2ProposalReview({
     selectableIds.length > 0 &&
     selectableIds.every((id) => selectedSet.has(id));
 
-  const unsupportedSelectedCount = useMemo(
+  const nonConfirmableSelectedCount = useMemo(
     () =>
-      proposals.filter((p) => selectedSet.has(p.id) && hasUnsupportedAtoms(p))
-        .length,
+      proposals.filter(
+        (p) =>
+          selectedSet.has(p.id) &&
+          p.status !== "confirmed" &&
+          !isProposalConfirmable(p)
+      ).length,
     [proposals, selectedSet]
   );
 
@@ -168,7 +199,7 @@ export function Step2ProposalReview({
           <div className="cm-inspect-banner__left">
             <Eye className="ui-icon-sm" aria-hidden="true" />
             <span>
-              <strong>이전 단계 결과 보기 (Step 2 완료):</strong> 기존 검토
+              <strong>이전 단계 결과 보기 (Step 3 완료):</strong> 기존 검토
               결과와 원문 근거를 자유롭게 확인할 수 있습니다. 검토 상태를 초기화하고
               다시 확정하려면 우측 &apos;이 단계부터 다시 검토&apos;를 클릭하세요.
             </span>
@@ -191,7 +222,7 @@ export function Step2ProposalReview({
               onClick={onReturnToCurrentStep}
               data-testid="inspect-return-final-btn"
             >
-              Step 3 · 최종 결과물로 돌아가기
+              Step 4 · 최종 결과물로 돌아가기
               <ArrowRight className="ui-icon-xs" aria-hidden="true" />
             </Button>
           </div>
@@ -200,11 +231,11 @@ export function Step2ProposalReview({
 
       <div className="cm-step-header">
         <div>
-          <p className="cm-eyebrow">STEP 2 OF 3 · REVIEW &amp; BULK CONFIRM</p>
-          <h1 className="cm-step-title">AI 제안 검토 · 수정 및 일괄 컨펌</h1>
+          <p className="cm-eyebrow">STEP 3 OF 4 · FACT &amp; CLAIM REVIEW</p>
+          <h1 className="cm-step-title">사실(Fact) · AI 제안 검토 및 일괄 컨펌</h1>
           <p className="cm-step-desc">
-            각 제안의 원문 근거를 확인하고 개별 수정하거나, 체크박스로 여러 항목을
-            선택해 한 번에 일괄 컨펌하세요.
+            각 작업 단위에서 추출된 핵심 사실과 AI 성과 문장의 원문 근거를 확인하고,
+            체크박스로 여러 항목을 선택해 한 번에 일괄 컨펌하세요.
           </p>
         </div>
 
@@ -263,6 +294,9 @@ export function Step2ProposalReview({
               [
                 ["all", `전체 ${counts.all}`],
                 ["pending", `검토 대기 ${counts.pending}`],
+                ...(counts.ungenerated > 0
+                  ? ([["ungenerated", `AI 미생성 ${counts.ungenerated}`]] as const)
+                  : []),
                 ["confirmed", `컨펌됨 ${counts.confirmed}`],
                 ["excluded", `제외됨 ${counts.excluded}`],
               ] as const
@@ -283,6 +317,27 @@ export function Step2ProposalReview({
         </div>
 
         <div className="cm-review-toolbar__right">
+          {!isInspectingCompleted &&
+          counts.ungenerated > 0 &&
+          onGenerateMissingProposals ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={busy || generatingMissing}
+              onClick={() => onGenerateMissingProposals(ungeneratedProposals)}
+              data-testid="generate-missing-claims-btn"
+            >
+              {generatingMissing ? (
+                <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+              ) : (
+                <Sparkles className="ui-icon-xs" aria-hidden="true" />
+              )}
+              {generatingMissing
+                ? "AI 문장 생성 중..."
+                : `미생성 ${counts.ungenerated}건 이어서 AI 생성`}
+            </Button>
+          ) : null}
           {!isInspectingCompleted && counts.quickConfirmable > 0 ? (
             <Button
               type="button"
@@ -333,8 +388,16 @@ export function Step2ProposalReview({
           {visibleProposals.map((item) => {
             const isSelected = selectedSet.has(item.id);
             const isEditing = editingId === item.id;
+            const generated = isProposalGenerated(item);
             const unsupported = hasUnsupportedAtoms(item);
-            const verifMeta = VERIFICATION_META[item.verification];
+            const confirmable = isProposalConfirmable(item);
+            const verifMeta = !generated
+              ? item.claimGenerationState === "rate_limited"
+                ? { label: "요청 한도 대기 (429)", tone: "warning" as const }
+                : item.claimGenerationState === "failed"
+                  ? { label: "AI 생성 실패", tone: "danger" as const }
+                  : { label: "AI 문장 미생성", tone: "neutral" as const }
+              : VERIFICATION_META[item.verification];
             const unsupportedAtoms = item.atoms.filter(
               (a) => a.status === "UNSUPPORTED"
             );
@@ -347,6 +410,7 @@ export function Step2ProposalReview({
                 }`}
                 data-testid={`proposal-card-${item.id}`}
                 data-proposal-status={item.status}
+                data-claim-generated={generated ? "true" : "false"}
               >
                 {!isInspectingCompleted ? (
                   <div className="cm-proposal-card__gutter">
@@ -367,6 +431,8 @@ export function Step2ProposalReview({
                       <Badge tone="neutral" className="mono">
                         {item.anchorType === "PR" ? (
                           <GitPullRequest className="ui-icon-xs" aria-hidden="true" />
+                        ) : item.anchorType === "PR_SEGMENT" ? (
+                          <Scissors className="ui-icon-xs" aria-hidden="true" />
                         ) : item.anchorType === "DIRECT_COMMIT" ? (
                           <GitCommit className="ui-icon-xs" aria-hidden="true" />
                         ) : (
@@ -375,7 +441,18 @@ export function Step2ProposalReview({
                         {item.anchorRef}
                       </Badge>
 
-                      <Badge tone={verifMeta.tone}>{verifMeta.label}</Badge>
+                      {item.anchorType === "USER_COMPOSITE" ? (
+                        <Badge tone="info">
+                          통합 작업{item.compositeMemberCount ? ` (${item.compositeMemberCount}건)` : ""}
+                        </Badge>
+                      ) : null}
+
+                      <Badge
+                        tone={verifMeta.tone}
+                        data-testid={`proposal-verif-badge-${item.id}`}
+                      >
+                        {verifMeta.label}
+                      </Badge>
 
                       {item.status === "confirmed" ? (
                         <Badge
@@ -454,6 +531,56 @@ export function Step2ProposalReview({
                         </Button>
                       </div>
                     </div>
+                  ) : !generated ? (
+                    <div
+                      className="cm-ungenerated-box"
+                      data-testid={`proposal-ungenerated-box-${item.id}`}
+                    >
+                      <div className="cm-ungenerated-box__text">
+                        <strong>
+                          {item.claimGenerationState === "rate_limited"
+                            ? "LLM 공급자 요청 한도(429)로 이 항목의 AI 초안 생성이 일시 보류되었습니다."
+                            : item.claimGenerationState === "failed"
+                              ? "AI 성과 문장 생성에 실패했습니다."
+                              : "아직 AI 성과 문장이 생성되지 않은 항목입니다."}
+                        </strong>
+                        <p>
+                          {item.generationError ??
+                            "PR/커밋 메타데이터만으로는 성과 문장으로 확정할 수 없습니다. 'AI 문장 생성'을 눌러 초안을 생성하거나 '직접 작성'으로 입력해 주세요."}
+                        </p>
+                      </div>
+                      {!isInspectingCompleted && item.status !== "excluded" ? (
+                        <div className="cm-inline-actions">
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="sm"
+                            disabled={item.regenerating || busy}
+                            onClick={() => onRegenerateProposal(item.id)}
+                            data-testid={`proposal-generate-now-btn-${item.id}`}
+                          >
+                            {item.regenerating ? (
+                              <Loader2
+                                className="ui-icon-xs ui-spin"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Sparkles className="ui-icon-xs" aria-hidden="true" />
+                            )}
+                            AI 문장 생성
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => startEditing(item)}
+                          >
+                            <Pencil className="ui-icon-xs" aria-hidden="true" />
+                            직접 작성
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
                   ) : (
                     <p
                       className="cm-proposal-card__claim"
@@ -506,6 +633,19 @@ export function Step2ProposalReview({
                         원문 근거 보기
                       </Button>
 
+                      {onOpenFacts ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => onOpenFacts(item)}
+                          data-testid={`proposal-facts-btn-${item.id}`}
+                        >
+                          <ListChecks className="ui-icon-xs" aria-hidden="true" />
+                          추출 사실(Fact)
+                        </Button>
+                      ) : null}
+
                       {!isInspectingCompleted ? (
                         <>
                           <Button
@@ -517,7 +657,7 @@ export function Step2ProposalReview({
                             data-testid={`proposal-edit-btn-${item.id}`}
                           >
                             <Pencil className="ui-icon-xs" aria-hidden="true" />
-                            수정
+                            {generated ? "수정" : "직접 작성"}
                           </Button>
 
                           {item.editHistory.length > 0 ? (
@@ -554,7 +694,7 @@ export function Step2ProposalReview({
                                 aria-hidden="true"
                               />
                             )}
-                            AI 재생성
+                            {generated ? "AI 재생성" : "AI 문장 생성"}
                           </Button>
                         </>
                       ) : null}
@@ -590,7 +730,7 @@ export function Step2ProposalReview({
                                 type="button"
                                 variant="primary"
                                 size="sm"
-                                disabled={unsupported || busy}
+                                disabled={!confirmable || busy}
                                 onClick={() => onConfirmProposal(item.id)}
                                 data-testid={`proposal-confirm-btn-${item.id}`}
                               >
@@ -633,7 +773,7 @@ export function Step2ProposalReview({
       {!isInspectingCompleted ? (
         <FloatingBulkActionBar
           selectedCount={selectedProposalIds.length}
-          unsupportedSelectedCount={unsupportedSelectedCount}
+          unsupportedSelectedCount={nonConfirmableSelectedCount}
           onBulkConfirm={onBulkConfirm}
           onBulkExclude={onBulkExclude}
           onClearSelection={onClearSelection}

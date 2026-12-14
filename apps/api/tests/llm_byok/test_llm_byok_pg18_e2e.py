@@ -1099,6 +1099,117 @@ def test_byok_full_e2e_content_units_metadata_fallback_approve_export_and_audit_
                     assert BYOK_SECRET_CANARY not in r_exp_b.text
 
                 # =============================================================
+                # 4B. USER_COMPOSITE Merged Event -> Traverses Member content_units
+                #     -> Generates Genuine SOURCE_VERIFIED Claim on PG18!
+                # =============================================================
+                r_ev_list = client.get(
+                    f"/v1/work-events?source_resource_id={public_res_id}&limit=50",
+                    headers=_hdrs("GET", "/v1/work-events"),
+                )
+                assert r_ev_list.status_code == 200, r_ev_list.text
+                by_id = {item["event_id"]: item for item in r_ev_list.json()["items"]}
+                r_merge = client.post(
+                    "/v1/work-events/actions/merge",
+                    headers=_hdrs(
+                        "POST",
+                        "/v1/work-events/actions/merge",
+                        {"Idempotency-Key": str(uuid.uuid4())},
+                    ),
+                    json={
+                        "title": "PG18 풀링 최적화 + BFF 인증 통합 작업",
+                        "reason": "관련 풀링 및 인증 PR을 하나의 경력 단위로 병합",
+                        "members": [
+                            {
+                                "event_id": event_a_id,
+                                "expected_version": by_id[event_a_id]["version"],
+                            },
+                            {
+                                "event_id": event_b_id,
+                                "expected_version": by_id[event_b_id]["version"],
+                            },
+                        ],
+                    },
+                )
+                assert r_merge.status_code in (200, 201), r_merge.text
+                comp_event = r_merge.json()["composite_event"]
+                assert comp_event["anchor_mode"] == "USER_COMPOSITE"
+                comp_event_id = comp_event["event_id"]
+
+                # Confirm composite event if returned as CANDIDATE
+                if comp_event["status"] != "CONFIRMED":
+                    confirm_comp_path = f"/v1/work-events/{comp_event_id}/actions/confirm"
+                    r_confirm_comp = client.post(
+                        confirm_comp_path,
+                        headers=_hdrs(
+                            "POST",
+                            confirm_comp_path,
+                            {"Idempotency-Key": str(uuid.uuid4())},
+                        ),
+                        json={"expected_version": comp_event["version"]},
+                    )
+                    assert r_confirm_comp.status_code == 200, r_confirm_comp.text
+
+                # Generate claim on USER_COMPOSITE -> MUST resolve member PR content_units -> SOURCE_VERIFIED!
+                r_gen_comp = client.post(
+                    "/v1/claims/generations",
+                    headers=_hdrs(
+                        "POST",
+                        "/v1/claims/generations",
+                        {
+                            "Idempotency-Key": str(uuid.uuid4()),
+                            **byok_gemini_headers,
+                        },
+                    ),
+                    json={"confirmed_event_id": comp_event_id},
+                )
+                assert r_gen_comp.status_code == 201, r_gen_comp.text
+                gen_comp_body = r_gen_comp.json()
+                assert gen_comp_body["generation_status"] == "SUCCEEDED", gen_comp_body
+                comp_claim = gen_comp_body["claims"][0]
+                assert comp_claim["computed_verification"] == "SOURCE_VERIFIED"
+                assert comp_claim["status"] == "SUPPORT_VALIDATED"
+                assert comp_claim["approvable"] is True
+
+                # Dissolve USER_COMPOSITE -> restores event_a_id & event_b_id as active top-level!
+                r_comp_detail = client.get(
+                    f"/v1/work-events/{comp_event_id}",
+                    headers=_hdrs("GET", f"/v1/work-events/{comp_event_id}"),
+                )
+                assert r_comp_detail.status_code == 200, r_comp_detail.text
+                dissolve_path = f"/v1/work-events/{comp_event_id}/actions/dissolve"
+                r_dissolve = client.post(
+                    dissolve_path,
+                    headers=_hdrs(
+                        "POST",
+                        dissolve_path,
+                        {"Idempotency-Key": str(uuid.uuid4())},
+                    ),
+                    json={
+                        "expected_version": r_comp_detail.json()["version"],
+                        "reason": "개별 PR 단위로 복원 검증",
+                    },
+                )
+                assert r_dissolve.status_code == 200, r_dissolve.text
+                assert r_dissolve.json()["dissolved_composite"]["status"] == "SUPERSEDED"
+                # Re-confirm restored event_a_id so downstream Step 5 test runs cleanly
+                r_ev_a_after = client.get(
+                    f"/v1/work-events/{event_a_id}",
+                    headers=_hdrs("GET", f"/v1/work-events/{event_a_id}"),
+                )
+                if r_ev_a_after.status_code == 200 and r_ev_a_after.json()["status"] != "CONFIRMED":
+                    confirm_a_path = f"/v1/work-events/{event_a_id}/actions/confirm"
+                    r_reconf_a = client.post(
+                        confirm_a_path,
+                        headers=_hdrs(
+                            "POST",
+                            confirm_a_path,
+                            {"Idempotency-Key": str(uuid.uuid4())},
+                        ),
+                        json={"expected_version": r_ev_a_after.json()["version"]},
+                    )
+                    assert r_reconf_a.status_code == 200, r_reconf_a.text
+
+                # =============================================================
                 # 5. Private Repo Fence & Upstream Error Secret Hygiene
                 # =============================================================
                 calls_before_priv = len(llm_calls)

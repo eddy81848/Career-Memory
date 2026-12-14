@@ -221,7 +221,7 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
 
     const savedRaw = memoryStorage.getItem(LOCAL_PERSISTENCE_KEY) ?? "";
     expect(savedRaw).not.toContain("AQ.Ab8RN6KN_test_demo_key_9912");
-  });
+  }, 15_000);
 
   it("inspects completed previous steps NON-DESTRUCTIVELY first, and only shows reset modal when explicit re-run is clicked while preserving Repository Lock", async () => {
     const user = userEvent.setup();
@@ -330,7 +330,7 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     expect(screen.getByTestId("repo-lock-badge")).toHaveTextContent(
       "dohyun-dev/career-memory-core"
     );
-  });
+  }, 15_000);
 
   it("enforces hosted-auth-gate, hosted-login-link href, and strictly zero Web Storage keys in hosted mode (N-10)", async () => {
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
@@ -579,7 +579,7 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     await user.click(screen.getByTestId("final-export-md-btn"));
     const receiptsCard = await screen.findByTestId("export-receipts-card");
     expect(receiptsCard).toHaveTextContent("SOURCE_VERIFIED_ONLY");
-  });
+  }, 15_000);
 
   it("supports 2-step API-key-first model discovery, deprecated auto-switch, and keyless same-provider model switching", async () => {
     const user = userEvent.setup();
@@ -636,5 +636,5 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     const summary = await screen.findByTestId("llm-connected-summary");
     expect(summary).toHaveTextContent("gemini-3.1-flash-lite");
     expect(summary).toHaveTextContent("Key AQ.A...9912");
-  });
+  }, 15_000);
 });

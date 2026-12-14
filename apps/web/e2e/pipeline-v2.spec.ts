@@ -25,13 +25,20 @@ test.describe("Career Memory v2.2 — 4-Step Notion Pipeline, Event Merge/Split/
     await expect(page.getByTestId("stepper-step-3")).toBeVisible();
     await expect(page.getByTestId("stepper-step-4")).toBeVisible();
 
-    // Configure LLM via global Profile/Settings modal (404 model discovery)
+    // Configure LLM via global Profile/Settings modal (2-step API-key-first + 404 model discovery + keyless model switch)
     await page.getByTestId("topbar-llm-trigger").click();
     await expect(page.getByTestId("profile-settings-modal")).toBeVisible();
-    await page.getByTestId("llm-model-input").fill("gemini-3.8-flash");
+    await expect(page.getByTestId("llm-step-2-locked-hint")).toBeVisible();
     await page
       .getByTestId("llm-apikey-input")
       .fill("AQ.Ab8RN6KN_playwright_secret_key");
+    await page.getByTestId("llm-refresh-models-btn").click();
+    await expect(page.getByTestId("llm-key-verified-badge")).toBeVisible();
+    await expect(page.getByTestId("llm-model-select")).toBeVisible();
+
+    // Test 404 model discovery fallback via manual override
+    await page.getByTestId("llm-manual-model-toggle").click();
+    await page.getByTestId("llm-model-input").fill("gemini-3.8-flash");
     await page.getByTestId("llm-consent-transmission").check();
     await page.getByTestId("llm-consent-policy").check();
     await page.getByTestId("llm-verify-save-btn").click();
@@ -40,6 +47,17 @@ test.describe("Career Memory v2.2 — 4-Step Notion Pipeline, Event Merge/Split/
     await page.getByTestId("discovered-model-gemini-3.5-flash-lite").click();
     await page.getByTestId("llm-verify-save-btn").click();
     await expect(page.getByTestId("llm-connected-summary")).toBeVisible();
+
+    // Keyless same-provider model switch without re-entering API key
+    await page.getByTestId("llm-switch-model-btn").click();
+    await expect(page.getByTestId("llm-using-saved-key-box")).toBeVisible();
+    await page
+      .getByTestId("llm-model-select")
+      .selectOption("gemini-3.1-flash-lite");
+    await page.getByTestId("llm-verify-save-btn").click();
+    await expect(page.getByTestId("llm-connected-summary")).toContainText(
+      "gemini-3.1-flash-lite"
+    );
     await page.getByTestId("settings-done-btn").click();
 
     // Step 1: Private repo disabled; confirm & lock Public repo -> Import -> Step 2!

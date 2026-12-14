@@ -595,11 +595,13 @@ class LiveMemoryOpsBackendState:
     def set_quota_mode(self, mode: str) -> dict[str, Any]:
         assert self.access is not None
         ws_id = self.access.workspace_id
-        # Ensure period ledgers exist first
-        self.budget_service.get_quota_status(self.access)
+        now = datetime.now(UTC)
+        period_key = f"{now.year:04d}-{now.month:02d}"
         with self.cluster.admin_connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
+                    self.budget_service._ensure_period_ledgers(cur, ws_id, period_key, now)
+                    self.budget_service._ensure_workspace_pause_control(cur, ws_id, now)
                     if mode == "ALLOWED":
                         cur.execute(
                             "UPDATE public.workspace_quota_ledgers SET used_value = 10 WHERE workspace_id = %s::uuid AND metric_kind = 'IMPORT_OBJECTS'",

@@ -247,6 +247,95 @@ def _compute_eligibility_from_rows(
     )
 
 
+def evaluate_identities_attribution_batch(
+    cur: psycopg.Cursor,
+    workspace_id: str,
+    identity_ids: Sequence[str],
+) -> dict[str, IdentityAttributionEligibility]:
+    """Batch-evaluate downstream attribution eligibility for many Identities in 2 SQL queries."""
+    unique_ids = list(dict.fromkeys(str(i) for i in identity_ids))
+    if not unique_ids:
+        return {}
+
+    ws_uuid = _parse_uuid_or_none(workspace_id)
+    if ws_uuid is None:
+        return {
+            raw_id: IdentityAttributionEligibility(
+                identity_id=raw_id,
+                can_support_source_verified=False,
+                can_support_user_confirmed=False,
+                block_reason_code=IdentityAttributionBlockReason.IDENTITY_NOT_FOUND,
+            )
+            for raw_id in unique_ids
+        }
+
+    result: dict[str, IdentityAttributionEligibility] = {}
+    valid_pairs: list[tuple[str, str]] = []
+    for raw_id in unique_ids:
+        parsed = _parse_uuid_or_none(raw_id)
+        if parsed is None:
+            result[raw_id] = IdentityAttributionEligibility(
+                identity_id=raw_id,
+                can_support_source_verified=False,
+                can_support_user_confirmed=False,
+                block_reason_code=IdentityAttributionBlockReason.IDENTITY_NOT_FOUND,
+            )
+        else:
+            valid_pairs.append((raw_id, parsed))
+
+    if not valid_pairs:
+        return result
+
+    valid_uuids = list(dict.fromkeys(p for _, p in valid_pairs))
+    cur.execute(
+        """
+        SELECT id::text, identity_type, status
+        FROM public.identities
+        WHERE workspace_id = %s::uuid
+          AND id = ANY(%s::uuid[])
+        """,
+        (ws_uuid, valid_uuids),
+    )
+    id_rows_by_uuid = {str(r[0]): r for r in cur.fetchall()}
+
+    found_uuids = list(id_rows_by_uuid.keys())
+    statuses_by_id: dict[str, list[ExternalIdentityMappingStatus]] = {
+        uid: [] for uid in found_uuids
+    }
+    if found_uuids:
+        cur.execute(
+            """
+            SELECT identity_id::text, status
+            FROM public.external_identity_mappings
+            WHERE workspace_id = %s::uuid
+              AND identity_id = ANY(%s::uuid[])
+            """,
+            (ws_uuid, found_uuids),
+        )
+        for ident_id, st in cur.fetchall():
+            statuses_by_id.setdefault(str(ident_id), []).append(
+                ExternalIdentityMappingStatus(str(st))
+            )
+
+    for raw_id, parsed in valid_pairs:
+        id_row = id_rows_by_uuid.get(parsed)
+        if id_row is None:
+            result[raw_id] = IdentityAttributionEligibility(
+                identity_id=parsed,
+                can_support_source_verified=False,
+                can_support_user_confirmed=False,
+                block_reason_code=IdentityAttributionBlockReason.IDENTITY_NOT_FOUND,
+            )
+        else:
+            result[raw_id] = _compute_eligibility_from_rows(
+                identity_id=str(id_row[0]),
+                identity_type=IdentityType(str(id_row[1])),
+                identity_status=IdentityStatus(str(id_row[2])),
+                mapping_statuses=statuses_by_id.get(str(id_row[0]), []),
+            )
+    return result
+
+
 def evaluate_identity_attribution(
     conn_or_cur: psycopg.Connection | psycopg.Cursor,
     workspace_id: str,
@@ -736,6 +825,14 @@ class PostgresIdentityService:
         # ---------------------------------------------------------------------
         matched_rows: list[tuple[Any, ...]] = []
         if clean_username is not None or computed_email_hash is not None:
+            or_clauses: list[str] = []
+            lookup_params: list[Any] = [ws_uuid]
+            if clean_username is not None:
+                or_clauses.append("lower(username) = lower(%s::text)")
+                lookup_params.append(clean_username)
+            if computed_email_hash is not None:
+                or_clauses.append("email_hash = %s::text")
+                lookup_params.append(computed_email_hash)
             cur.execute(
                 f"""
                 SELECT {_MAPPING_SELECT_COLUMNS}
@@ -743,20 +840,11 @@ class PostgresIdentityService:
                 WHERE workspace_id = %s::uuid
                   AND provider = 'GITHUB'
                   AND status <> 'REVOKED'
-                  AND (
-                      (%s::text IS NOT NULL AND lower(username) = lower(%s::text))
-                      OR (%s::text IS NOT NULL AND email_hash = %s::text)
-                  )
+                  AND ({' OR '.join(or_clauses)})
                 ORDER BY created_at ASC, id ASC
                 FOR UPDATE
                 """,
-                (
-                    ws_uuid,
-                    clean_username,
-                    clean_username,
-                    computed_email_hash,
-                    computed_email_hash,
-                ),
+                tuple(lookup_params),
             )
             matched_rows = cur.fetchall()
 

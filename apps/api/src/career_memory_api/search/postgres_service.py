@@ -47,7 +47,9 @@ from career_memory_api.contracts_api.models import (
     encode_search_cursor,
 )
 from career_memory_api.identities.models import IdentityAttributionBlockReason
-from career_memory_api.identities.postgres_service import evaluate_identity_attribution
+from career_memory_api.identities.postgres_service import (
+    evaluate_identities_attribution_batch,
+)
 from career_memory_api.jobs.postgres_runtime import is_deletion_fence_active
 from career_memory_api.schema_contracts.enums import ClaimStatus, ClaimVerification, IdentityStatus
 from career_memory_api.schema_contracts.metadata_guard import (
@@ -55,10 +57,6 @@ from career_memory_api.schema_contracts.metadata_guard import (
     assert_no_forbidden_secret_keys,
 )
 from career_memory_api.search.indexer import (
-    _get_claim_linked_resources,
-    _get_fact_linked_resources,
-    _get_work_event_linked_resources_and_tokens,
-    _resources_all_indexable,
     _truncate_clean,
 )
 from career_memory_api.search.models import (
@@ -449,21 +447,30 @@ class PostgresSearchService:
     ) -> bool:
         if self.force_degraded_mode:
             return True
+        # Fast O(1) index-backed EXISTS checks instead of scanning & counting all workspace rows.
         cur.execute(
             """
             SELECT
-                COUNT(*) FILTER (WHERE index_version = %s) AS matching_ver,
-                COUNT(*) FILTER (WHERE index_version <> %s) AS mismatched_ver
-            FROM public.search_entries
-            WHERE workspace_id = %s::uuid
+                EXISTS (
+                    SELECT 1
+                    FROM public.search_entries
+                    WHERE workspace_id = %s::uuid
+                      AND index_version = %s
+                ) AS has_matching,
+                EXISTS (
+                    SELECT 1
+                    FROM public.search_entries
+                    WHERE workspace_id = %s::uuid
+                      AND index_version <> %s
+                ) AS has_mismatched
             """,
-            (self.index_version, self.index_version, workspace_id),
+            (workspace_id, self.index_version, workspace_id, self.index_version),
         )
         row = cur.fetchone()
         if row is None:
             return False
-        matching_ver, mismatched_ver = int(row[0] or 0), int(row[1] or 0)
-        return mismatched_ver > 0 and matching_ver == 0
+        has_matching, has_mismatched = bool(row[0]), bool(row[1])
+        return has_mismatched and not has_matching
 
     def _fetch_fts_candidates(
         self,
@@ -474,43 +481,37 @@ class PostgresSearchService:
         source_resource_id: str | None,
         entity_types: list[SearchEntityType],
     ) -> list[tuple[SearchEntityType, str, float]]:
-        tokens = list(dict.fromkeys(tok for tok in query_text.split() if tok))
-        like_clauses: list[str] = []
-        like_params: list[Any] = []
-        for tok in tokens:
-            pat = f"%{_escape_like_token(tok)}%"
-            like_clauses.append(
-                "(se.title_or_summary ILIKE %s ESCAPE '\\' OR se.search_tokens_text ILIKE %s ESCAPE '\\')"
-            )
-            like_params.extend([pat, pat])
-        like_conjunction = " AND ".join(like_clauses) if like_clauses else "FALSE"
-
-        where_parts = [
+        # Branch 1: Pure GIN FTS query so PostgreSQL uses idx_search_entries_tsv cleanly
+        # without being forced into a full Seq Scan by OR ILIKE.
+        et_values = [et.value for et in entity_types]
+        base_where = [
             "se.workspace_id = %s::uuid",
             "se.entity_type = ANY(%s::text[])",
             "se.index_version = %s",
-            f"""(
-                se.search_tsv @@ plainto_tsquery('simple', %s)
-                OR se.search_tsv @@ websearch_to_tsquery('english', %s)
-                OR ({like_conjunction})
-            )""",
         ]
-        params: list[Any] = [
+        res_clause: list[str] = []
+        res_params: list[Any] = []
+        if source_resource_id is not None:
+            # Include source_resource_id IS NULL so multi-resource composites/claims are checked authoritatively
+            res_clause.append("(se.source_resource_id = %s::uuid OR se.source_resource_id IS NULL)")
+            res_params.append(source_resource_id)
+
+        fts_where = [
+            *base_where,
+            "(se.search_tsv @@ plainto_tsquery('simple', %s) OR se.search_tsv @@ websearch_to_tsquery('english', %s))",
+            *res_clause,
+        ]
+        fts_params: list[Any] = [
             query_text,
             query_text,
             workspace_id,
-            [et.value for et in entity_types],
+            et_values,
             self.index_version,
             query_text,
             query_text,
-            *like_params,
+            *res_params,
+            self.candidate_limit,
         ]
-        if source_resource_id is not None:
-            # Include source_resource_id IS NULL so multi-resource composites/claims are checked authoritatively
-            where_parts.append("(se.source_resource_id = %s::uuid OR se.source_resource_id IS NULL)")
-            params.append(source_resource_id)
-
-        params.append(self.candidate_limit)
         cur.execute(
             f"""
             SELECT
@@ -522,16 +523,71 @@ class PostgresSearchService:
                     0.05
                 )::double precision AS rank_score
             FROM public.search_entries se
-            WHERE {' AND '.join(where_parts)}
+            WHERE {' AND '.join(fts_where)}
             ORDER BY rank_score DESC, se.entity_type ASC, se.entity_id ASC
             LIMIT %s
             """,
-            params,
+            fts_params,
         )
-        return [
-            (SearchEntityType(str(r[0])), str(r[1]), float(r[2]))
-            for r in cur.fetchall()
-        ]
+        results: dict[tuple[SearchEntityType, str], float] = {}
+        for r in cur.fetchall():
+            key = (SearchEntityType(str(r[0])), str(r[1]))
+            results[key] = max(results.get(key, 0.0), float(r[2]))
+
+        # Branch 2: Substring / CJK ILIKE fallback ONLY when FTS did not saturate candidate_limit
+        remaining = self.candidate_limit - len(results)
+        tokens = list(dict.fromkeys(tok for tok in query_text.split() if tok))
+        if remaining > 0 and tokens:
+            like_clauses: list[str] = []
+            like_params: list[Any] = []
+            for tok in tokens:
+                pat = f"%{_escape_like_token(tok)}%"
+                like_clauses.append(
+                    "(se.title_or_summary ILIKE %s ESCAPE '\\' OR se.search_tokens_text ILIKE %s ESCAPE '\\')"
+                )
+                like_params.extend([pat, pat])
+            like_where = [
+                *base_where,
+                f"({' AND '.join(like_clauses)})",
+                *res_clause,
+            ]
+            sub_params: list[Any] = [
+                query_text,
+                query_text,
+                workspace_id,
+                et_values,
+                self.index_version,
+                *like_params,
+                *res_params,
+                self.candidate_limit,
+            ]
+            cur.execute(
+                f"""
+                SELECT
+                    se.entity_type,
+                    se.entity_id::text,
+                    GREATEST(
+                        ts_rank_cd(se.search_tsv, plainto_tsquery('simple', %s)),
+                        ts_rank_cd(se.search_tsv, websearch_to_tsquery('english', %s)),
+                        0.05
+                    )::double precision AS rank_score
+                FROM public.search_entries se
+                WHERE {' AND '.join(like_where)}
+                ORDER BY rank_score DESC, se.entity_type ASC, se.entity_id ASC
+                LIMIT %s
+                """,
+                sub_params,
+            )
+            for r in cur.fetchall():
+                key = (SearchEntityType(str(r[0])), str(r[1]))
+                if key not in results:
+                    results[key] = float(r[2])
+
+        ordered = sorted(
+            ((et, eid, sc) for (et, eid), sc in results.items()),
+            key=lambda item: (-item[2], item[0].value, item[1]),
+        )
+        return ordered[: self.candidate_limit]
 
     def _fetch_degraded_authoritative_candidates(
         self,
@@ -620,6 +676,118 @@ class PostgresSearchService:
 
         return candidates[: self.candidate_limit]
 
+    @staticmethod
+    def _batch_event_linked_resources(
+        cur: psycopg.Cursor,
+        *,
+        workspace_id: str,
+        event_ids: list[str],
+    ) -> dict[str, list[str]]:
+        if not event_ids:
+            return {}
+        unique_eids = list(dict.fromkeys(event_ids))
+        cur.execute(
+            """
+            WITH direct_objs AS (
+                SELECT we.id AS event_id, we.primary_anchor_source_object_id AS obj_id
+                FROM public.work_events we
+                WHERE we.workspace_id = %s::uuid
+                  AND we.id = ANY(%s::uuid[])
+                  AND we.primary_anchor_source_object_id IS NOT NULL
+                UNION
+                SELECT em.event_id AS event_id, em.source_object_id AS obj_id
+                FROM public.event_memberships em
+                WHERE em.workspace_id = %s::uuid
+                  AND em.event_id = ANY(%s::uuid[])
+                  AND em.status = 'ACTIVE'
+                  AND em.relation_class = 'MUST_LINK'
+                UNION
+                SELECT ecm.composite_event_id AS event_id, m_we.primary_anchor_source_object_id AS obj_id
+                FROM public.event_composite_memberships ecm
+                INNER JOIN public.work_events m_we
+                    ON m_we.workspace_id = ecm.workspace_id
+                   AND m_we.id = ecm.member_event_id
+                WHERE ecm.workspace_id = %s::uuid
+                  AND ecm.composite_event_id = ANY(%s::uuid[])
+                  AND ecm.status = 'ACTIVE'
+                  AND m_we.primary_anchor_source_object_id IS NOT NULL
+                UNION
+                SELECT ecm.composite_event_id AS event_id, m_em.source_object_id AS obj_id
+                FROM public.event_composite_memberships ecm
+                INNER JOIN public.event_memberships m_em
+                    ON m_em.workspace_id = ecm.workspace_id
+                   AND m_em.event_id = ecm.member_event_id
+                WHERE ecm.workspace_id = %s::uuid
+                  AND ecm.composite_event_id = ANY(%s::uuid[])
+                  AND ecm.status = 'ACTIVE'
+                  AND m_em.status = 'ACTIVE'
+                  AND m_em.relation_class = 'MUST_LINK'
+            )
+            SELECT DISTINCT d.event_id::text, so.source_resource_id::text
+            FROM direct_objs d
+            INNER JOIN public.source_objects so
+                ON so.workspace_id = %s::uuid
+               AND so.id = d.obj_id
+            ORDER BY 1 ASC, 2 ASC
+            """,
+            (
+                workspace_id,
+                unique_eids,
+                workspace_id,
+                unique_eids,
+                workspace_id,
+                unique_eids,
+                workspace_id,
+                unique_eids,
+                workspace_id,
+            ),
+        )
+        res_map: dict[str, list[str]] = {eid: [] for eid in unique_eids}
+        for eid_str, rid_str in cur.fetchall():
+            res_map.setdefault(str(eid_str), []).append(str(rid_str))
+        return res_map
+
+    @staticmethod
+    def _batch_workspace_resource_indexability(
+        cur: psycopg.Cursor,
+        *,
+        workspace_id: str,
+        resource_ids: set[str],
+    ) -> tuple[set[str], set[str]]:
+        """Return ``(active_public_resource_ids, fenced_resource_ids)`` in 2 SQL queries."""
+        if not resource_ids:
+            return set(), set()
+        rlist = sorted(resource_ids)
+        cur.execute(
+            """
+            SELECT DISTINCT source_resource_id::text
+            FROM public.deletion_jobs
+            WHERE workspace_id = %s::uuid
+              AND source_resource_id = ANY(%s::uuid[])
+              AND status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+            """,
+            (workspace_id, rlist),
+        )
+        fenced = {str(r[0]) for r in cur.fetchall()}
+
+        cur.execute(
+            """
+            SELECT sr.id::text
+            FROM public.source_resources sr
+            INNER JOIN public.source_accounts sa
+                ON sa.workspace_id = sr.workspace_id
+               AND sa.id = sr.source_account_id
+            WHERE sr.workspace_id = %s::uuid
+              AND sr.id = ANY(%s::uuid[])
+              AND sr.status = 'ACTIVE'
+              AND sr.visibility = 'PUBLIC'
+              AND sa.status = 'ACTIVE'
+            """,
+            (workspace_id, rlist),
+        )
+        indexable = {str(r[0]) for r in cur.fetchall()}
+        return indexable, fenced
+
     def _recheck_candidates_authoritatively(
         self,
         cur: psycopg.Cursor,
@@ -628,7 +796,7 @@ class PostgresSearchService:
         candidates: list[tuple[SearchEntityType, str, float]],
         effective_source_resource_id: str | None,
     ) -> tuple[list[SearchHit], int]:
-        """Re-verify EVERY candidate against authoritative tables, fences, policies & live verification."""
+        """Batched O(1) authoritative recheck across WORK_EVENT, FACT, and CLAIM candidates."""
         if not candidates:
             return [], 0
 
@@ -647,7 +815,11 @@ class PostgresSearchService:
             elif etype is SearchEntityType.CLAIM:
                 claim_candidates.append((eid, score))
 
-        # 1. WORK_EVENT recheck + single-logical composite collapse
+        # --- Prepare WORK_EVENT batch ---
+        collapsed_ids: list[str] = []
+        collapsed_scores: dict[str, float] = {}
+        raw_to_logical: dict[str, str | None] = {}
+        we_rows_by_id: dict[str, tuple[str, str]] = {}
         if we_candidates:
             raw_ids = [eid for eid, _ in we_candidates]
             score_by_raw: dict[str, float] = {}
@@ -657,8 +829,6 @@ class PostgresSearchService:
             collapsed_ids = collapse_event_ids_for_search_and_export(
                 cur, workspace_id=workspace_id, candidate_event_ids=raw_ids
             )
-            # Map each raw candidate to its collapsed top-level ID for accurate scoring & lag accounting
-            collapsed_scores: dict[str, float] = {}
             for cid in collapsed_ids:
                 collapsed_scores[cid] = score_by_raw.get(cid, 0.0)
             if collapsed_ids:
@@ -679,8 +849,18 @@ class PostgresSearchService:
                     if c_s in collapsed_scores:
                         collapsed_scores[c_s] = max(collapsed_scores[c_s], m_sc)
 
-            # Count candidates dropped during collapse (REJECTED / dissolved SUPERSEDED / deleted)
-            survived_raw = 0
+                cur.execute(
+                    """
+                    SELECT id::text, title, status
+                    FROM public.work_events
+                    WHERE workspace_id = %s::uuid
+                      AND id = ANY(%s::uuid[])
+                    """,
+                    (workspace_id, collapsed_ids),
+                )
+                for r in cur.fetchall():
+                    we_rows_by_id[str(r[0])] = (str(r[1]), str(r[2]))
+
             cur.execute(
                 """
                 SELECT
@@ -705,7 +885,6 @@ class PostgresSearchService:
                 """,
                 (workspace_id, list(score_by_raw.keys())),
             )
-            raw_to_logical: dict[str, str | None] = {}
             for ev_id, ev_st, comp_id in cur.fetchall():
                 if str(ev_st) == "REJECTED":
                     raw_to_logical[str(ev_id)] = None
@@ -716,32 +895,198 @@ class PostgresSearchService:
                 else:
                     raw_to_logical[str(ev_id)] = None
 
-            valid_logical_hits: set[str] = set()
-            for logical_id in collapsed_ids:
+        # --- Prepare FACT batch ---
+        fact_rows_by_id: dict[str, tuple[str, str, str, str, str | None, str]] = {}
+        supported_facts_with_direct: set[str] = set()
+        fact_direct_res: dict[str, list[str]] = {}
+        fact_elig_by_ident: dict[str, Any] = {}
+        if fact_candidates:
+            fact_ids_all = list(dict.fromkeys(fid for fid, _ in fact_candidates))
+            cur.execute(
+                """
+                SELECT
+                    f.id::text,
+                    f.event_id::text,
+                    f.predicate,
+                    f.object_text,
+                    f.status,
+                    f.subject_identity_id::text,
+                    i.display_name
+                FROM public.facts f
+                LEFT JOIN public.identities i
+                    ON i.workspace_id = f.workspace_id
+                   AND i.id = f.subject_identity_id
+                WHERE f.workspace_id = %s::uuid
+                  AND f.id = ANY(%s::uuid[])
+                """,
+                (workspace_id, fact_ids_all),
+            )
+            eligible_fact_ids: list[str] = []
+            supported_fact_ids: list[str] = []
+            fact_ident_ids: set[str] = set()
+            for frow in cur.fetchall():
+                fid = str(frow[0])
+                f_status = str(frow[4])
+                subj_ident = str(frow[5]) if frow[5] is not None else None
+                fact_rows_by_id[fid] = (
+                    str(frow[1]),
+                    str(frow[2]),
+                    str(frow[3]),
+                    f_status,
+                    subj_ident,
+                    str(frow[6]) if frow[6] is not None else "",
+                )
+                if f_status in ("SUPPORTED", "USER_CONFIRMED"):
+                    eligible_fact_ids.append(fid)
+                    if f_status == "SUPPORTED":
+                        supported_fact_ids.append(fid)
+                    if subj_ident is not None:
+                        fact_ident_ids.add(subj_ident)
+
+            if eligible_fact_ids:
                 cur.execute(
                     """
-                    SELECT title, status
-                    FROM public.work_events
-                    WHERE workspace_id = %s::uuid
-                      AND id = %s::uuid
+                    SELECT DISTINCT
+                        fs.fact_id::text,
+                        so.source_resource_id::text,
+                        (fs.support_type = 'DIRECT' AND cu.policy_state = 'ACTIVE' AND NOT rev.is_tombstone) AS is_active_direct
+                    FROM public.fact_support fs
+                    INNER JOIN public.content_units cu
+                        ON cu.workspace_id = fs.workspace_id
+                       AND cu.id = fs.content_unit_id
+                    INNER JOIN public.source_object_revisions rev
+                        ON rev.workspace_id = cu.workspace_id
+                       AND rev.id = cu.source_object_revision_id
+                    INNER JOIN public.source_objects so
+                        ON so.workspace_id = rev.workspace_id
+                       AND so.id = rev.source_object_id
+                    WHERE fs.workspace_id = %s::uuid
+                      AND fs.fact_id = ANY(%s::uuid[])
+                      AND fs.status = 'ACTIVE'
+                    ORDER BY 1 ASC, 2 ASC
                     """,
-                    (workspace_id, logical_id),
+                    (workspace_id, eligible_fact_ids),
                 )
-                wrow = cur.fetchone()
-                if wrow is None or str(wrow[1]) != "CONFIRMED":
+                seen_fr: dict[str, set[str]] = {}
+                for fid_r, rid_r, is_direct in cur.fetchall():
+                    f_key = str(fid_r)
+                    r_key = str(rid_r)
+                    if r_key not in seen_fr.setdefault(f_key, set()):
+                        seen_fr[f_key].add(r_key)
+                        fact_direct_res.setdefault(f_key, []).append(r_key)
+                    if is_direct:
+                        supported_facts_with_direct.add(f_key)
+
+            if fact_ident_ids:
+                fact_elig_by_ident = evaluate_identities_attribution_batch(
+                    cur, workspace_id, sorted(fact_ident_ids)
+                )
+
+        # --- Prepare CLAIM batch ---
+        claim_rows_by_id: dict[str, tuple[str, str, str]] = {}
+        claim_evals_by_id: dict[str, Any] = {}
+        claim_direct_res: dict[str, set[str]] = {}
+        if claim_candidates:
+            claim_ids_all = list(dict.fromkeys(cid for cid, _ in claim_candidates))
+            cur.execute(
+                """
+                SELECT id::text, event_id::text, claim_text, status
+                FROM public.claims
+                WHERE workspace_id = %s::uuid
+                  AND id = ANY(%s::uuid[])
+                """,
+                (workspace_id, claim_ids_all),
+            )
+            approved_claim_ids: list[str] = []
+            for crow in cur.fetchall():
+                cid = str(crow[0])
+                c_status = str(crow[3])
+                claim_rows_by_id[cid] = (str(crow[1]), str(crow[2]), c_status)
+                if c_status == ClaimStatus.APPROVED.value:
+                    approved_claim_ids.append(cid)
+
+            if approved_claim_ids:
+                claim_evals_by_id = self._verification.evaluate_claims_batch(
+                    cur, workspace_id=workspace_id, claim_ids=approved_claim_ids
+                )
+                cur.execute(
+                    """
+                    SELECT DISTINCT ca.claim_id::text, so.source_resource_id::text
+                    FROM public.claim_atoms ca
+                    INNER JOIN public.claim_atom_support cas
+                        ON cas.workspace_id = ca.workspace_id
+                       AND cas.claim_atom_id = ca.id
+                    INNER JOIN public.fact_support fs
+                        ON fs.workspace_id = cas.workspace_id
+                       AND fs.fact_id = cas.fact_id
+                    INNER JOIN public.content_units cu
+                        ON cu.workspace_id = fs.workspace_id
+                       AND cu.id = fs.content_unit_id
+                    INNER JOIN public.source_object_revisions rev
+                        ON rev.workspace_id = cu.workspace_id
+                       AND rev.id = cu.source_object_revision_id
+                    INNER JOIN public.source_objects so
+                        ON so.workspace_id = rev.workspace_id
+                       AND so.id = rev.source_object_id
+                    WHERE ca.workspace_id = %s::uuid
+                      AND ca.claim_id = ANY(%s::uuid[])
+                      AND cas.status = 'ACTIVE'
+                      AND fs.status = 'ACTIVE'
+                    """,
+                    (workspace_id, approved_claim_ids),
+                )
+                for cid_r, rid_r in cur.fetchall():
+                    claim_direct_res.setdefault(str(cid_r), set()).add(str(rid_r))
+
+        # --- Single batched lookup of event-linked resources + resource indexability ---
+        needed_event_ids: set[str] = set()
+        for lid in collapsed_ids:
+            wrow = we_rows_by_id.get(lid)
+            if wrow is not None and wrow[1] == "CONFIRMED":
+                needed_event_ids.add(lid)
+        for fid, fmeta in fact_rows_by_id.items():
+            if fmeta[3] in ("SUPPORTED", "USER_CONFIRMED") and not fact_direct_res.get(fid):
+                needed_event_ids.add(fmeta[0])
+        for cid, cmeta in claim_rows_by_id.items():
+            if cmeta[2] == ClaimStatus.APPROVED.value:
+                needed_event_ids.add(cmeta[0])
+
+        ev_linked_res_map = self._batch_event_linked_resources(
+            cur, workspace_id=workspace_id, event_ids=sorted(needed_event_ids)
+        )
+
+        all_referenced_rids: set[str] = set()
+        for rlist in ev_linked_res_map.values():
+            all_referenced_rids.update(rlist)
+        for rlist in fact_direct_res.values():
+            all_referenced_rids.update(rlist)
+        for rset in claim_direct_res.values():
+            all_referenced_rids.update(rset)
+
+        indexable_rids, fenced_rids = self._batch_workspace_resource_indexability(
+            cur, workspace_id=workspace_id, resource_ids=all_referenced_rids
+        )
+
+        def _check_resources(rids: list[str]) -> bool:
+            if not rids:
+                return False
+            if any(r in fenced_rids for r in rids):
+                return False
+            if not all(r in indexable_rids for r in rids):
+                return False
+            if effective_source_resource_id is not None and effective_source_resource_id not in rids:
+                return False
+            return True
+
+        # 1. Finalize WORK_EVENT hits
+        if we_candidates:
+            valid_logical_hits: set[str] = set()
+            for logical_id in collapsed_ids:
+                wrow = we_rows_by_id.get(logical_id)
+                if wrow is None or wrow[1] != "CONFIRMED":
                     continue
-                linked_res, _ = _get_work_event_linked_resources_and_tokens(
-                    cur, workspace_id=workspace_id, event_id=logical_id
-                )
-                ok_res, fenced = _resources_all_indexable(
-                    cur, workspace_id=workspace_id, resource_ids=linked_res
-                )
-                if fenced or not ok_res:
-                    continue
-                if (
-                    effective_source_resource_id is not None
-                    and effective_source_resource_id not in linked_res
-                ):
+                linked_res = ev_linked_res_map.get(logical_id, [])
+                if not _check_resources(linked_res):
                     continue
                 valid_logical_hits.add(logical_id)
                 hit_res = (
@@ -754,80 +1099,34 @@ class PostgresSearchService:
                         entity_type=SearchEntityType.WORK_EVENT,
                         entity_id=logical_id,
                         source_resource_id=hit_res,
-                        title_or_summary=_truncate_clean(str(wrow[0]), MAX_TITLE_OR_SUMMARY_LEN),
+                        title_or_summary=_truncate_clean(wrow[0], MAX_TITLE_OR_SUMMARY_LEN),
                         score=max(collapsed_scores.get(logical_id, 0.05), 0.0),
                     )
                 )
-
-            for raw_id, _ in we_candidates:
-                mapped = raw_to_logical.get(raw_id)
-                if mapped is not None and mapped in valid_logical_hits:
-                    survived_raw += 1
+            survived_raw = sum(
+                1
+                for raw_id, _ in we_candidates
+                if (mapped := raw_to_logical.get(raw_id)) is not None
+                and mapped in valid_logical_hits
+            )
             lag_filtered += len(we_candidates) - survived_raw
 
-        # 2. FACT recheck
+        # 2. Finalize FACT hits
         for fid, score in fact_candidates:
-            cur.execute(
-                """
-                SELECT
-                    f.event_id::text,
-                    f.predicate,
-                    f.object_text,
-                    f.status,
-                    f.subject_identity_id::text,
-                    i.display_name
-                FROM public.facts f
-                LEFT JOIN public.identities i
-                    ON i.workspace_id = f.workspace_id
-                   AND i.id = f.subject_identity_id
-                WHERE f.workspace_id = %s::uuid
-                  AND f.id = %s::uuid
-                """,
-                (workspace_id, fid),
-            )
-            frow = cur.fetchone()
-            if frow is None:
+            fmeta = fact_rows_by_id.get(fid)
+            if fmeta is None:
                 lag_filtered += 1
                 continue
-            event_id = str(frow[0])
-            predicate = str(frow[1])
-            object_text = str(frow[2])
-            f_status = str(frow[3])
-            subj_ident = str(frow[4]) if frow[4] is not None else None
-            subj_name = str(frow[5]) if frow[5] is not None else ""
-
+            event_id, predicate, object_text, f_status, subj_ident, subj_name = fmeta
             if f_status not in ("SUPPORTED", "USER_CONFIRMED"):
                 lag_filtered += 1
                 continue
-
-            if f_status == "SUPPORTED":
-                cur.execute(
-                    """
-                    SELECT 1
-                    FROM public.fact_support fs
-                    INNER JOIN public.content_units cu
-                        ON cu.workspace_id = fs.workspace_id
-                       AND cu.id = fs.content_unit_id
-                    INNER JOIN public.source_object_revisions rev
-                        ON rev.workspace_id = cu.workspace_id
-                       AND rev.id = cu.source_object_revision_id
-                    WHERE fs.workspace_id = %s::uuid
-                      AND fs.fact_id = %s::uuid
-                      AND fs.status = 'ACTIVE'
-                      AND fs.support_type = 'DIRECT'
-                      AND cu.policy_state = 'ACTIVE'
-                      AND NOT rev.is_tombstone
-                    LIMIT 1
-                    """,
-                    (workspace_id, fid),
-                )
-                if cur.fetchone() is None:
-                    lag_filtered += 1
-                    continue
-
+            if f_status == "SUPPORTED" and fid not in supported_facts_with_direct:
+                lag_filtered += 1
+                continue
             if subj_ident is not None:
-                elig = evaluate_identity_attribution(cur, workspace_id, subj_ident)
-                if (
+                elig = fact_elig_by_ident.get(subj_ident)
+                if elig is None or (
                     elig.identity_status is IdentityStatus.REVOKED
                     or elig.active_conflicted_mapping_count > 0
                     or elig.block_reason_code
@@ -838,20 +1137,8 @@ class PostgresSearchService:
                 ):
                     lag_filtered += 1
                     continue
-
-            linked_res = _get_fact_linked_resources(
-                cur, workspace_id=workspace_id, fact_id=fid, event_id=event_id
-            )
-            ok_res, fenced = _resources_all_indexable(
-                cur, workspace_id=workspace_id, resource_ids=linked_res
-            )
-            if fenced or not ok_res:
-                lag_filtered += 1
-                continue
-            if (
-                effective_source_resource_id is not None
-                and effective_source_resource_id not in linked_res
-            ):
+            linked_res = fact_direct_res.get(fid) or ev_linked_res_map.get(event_id, [])
+            if not _check_resources(linked_res):
                 lag_filtered += 1
                 continue
 
@@ -875,37 +1162,18 @@ class PostgresSearchService:
                 )
             )
 
-        # 3. CLAIM recheck (live VerificationCalculator — stale/unverified claims NEVER leak!)
+        # 3. Finalize CLAIM hits
         for cid, score in claim_candidates:
-            cur.execute(
-                """
-                SELECT event_id::text, claim_text, status
-                FROM public.claims
-                WHERE workspace_id = %s::uuid
-                  AND id = %s::uuid
-                """,
-                (workspace_id, cid),
-            )
-            crow = cur.fetchone()
-            if crow is None:
+            cmeta = claim_rows_by_id.get(cid)
+            if cmeta is None:
                 lag_filtered += 1
                 continue
-            event_id = str(crow[0])
-            claim_text = str(crow[1])
-            c_status = str(crow[2])
+            event_id, claim_text, c_status = cmeta
             if c_status != ClaimStatus.APPROVED.value:
                 lag_filtered += 1
                 continue
-
-            try:
-                evaluation = self._verification.evaluate_claim(
-                    cur, workspace_id=workspace_id, claim_id=cid
-                )
-            except LookupError:
-                lag_filtered += 1
-                continue
-
-            if (
+            evaluation = claim_evals_by_id.get(cid)
+            if evaluation is None or (
                 evaluation.claim_status is not ClaimStatus.APPROVED
                 or evaluation.computed_verification is ClaimVerification.UNVERIFIED
                 or evaluation.atom_count == 0
@@ -918,22 +1186,12 @@ class PostgresSearchService:
                 lag_filtered += 1
                 continue
 
-            linked_res = _get_claim_linked_resources(
-                cur, workspace_id=workspace_id, claim_id=cid, event_id=event_id
+            linked_res = sorted(
+                claim_direct_res.get(cid, set()) | set(ev_linked_res_map.get(event_id, []))
             )
-            ok_res, fenced = _resources_all_indexable(
-                cur, workspace_id=workspace_id, resource_ids=linked_res
-            )
-            if fenced or not ok_res:
+            if not _check_resources(linked_res):
                 lag_filtered += 1
                 continue
-            if (
-                effective_source_resource_id is not None
-                and effective_source_resource_id not in linked_res
-            ):
-                lag_filtered += 1
-                continue
-
             hit_res = (
                 effective_source_resource_id
                 if effective_source_resource_id is not None

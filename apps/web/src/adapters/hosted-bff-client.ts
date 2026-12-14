@@ -86,12 +86,17 @@ export function isHostedApiMode(): boolean {
 }
 
 export async function fetchHostedAuthSession(
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  options?: { fast?: boolean; signal?: AbortSignal }
 ): Promise<HostedAuthSessionResponse> {
-  const res = await fetchImpl("/auth/session", {
+  const url = options?.fast
+    ? "/auth/session?enrich_github=cache_only"
+    : "/auth/session";
+  const res = await fetchImpl(url, {
     method: "GET",
     credentials: "same-origin",
     cache: "no-store",
+    signal: options?.signal,
     headers: {
       Accept: "application/json",
     },
@@ -462,6 +467,7 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
   public async bootstrapSession(options?: {
     simulateReload?: boolean;
     selectedRepoId?: string | null;
+    skipRecoverLatestRun?: boolean;
   }): Promise<AdapterResult<BootstrapPayload>> {
     try {
       await this.refreshSourceResourcesFromApi();
@@ -475,7 +481,12 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
     this.selectedRepoId = targetRepo?.repoId ?? null;
 
     let latestRun: ImportRunViewModel | null = null;
-    if (this.signedIn && this.connected && targetRepo) {
+    if (
+      !options?.skipRecoverLatestRun &&
+      this.signedIn &&
+      this.connected &&
+      targetRepo
+    ) {
       const recovered = await this.syncClient.recoverLatestRunForRepository({
         repo: targetRepo,
       });

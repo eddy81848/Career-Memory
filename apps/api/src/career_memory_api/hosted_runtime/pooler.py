@@ -193,7 +193,7 @@ class HostedTransactionPool:
             max_size=config.max_size,
             open=False,
             check=_check_if_idle,
-            max_idle=45.0,
+            max_idle=180.0,
             reconnect_timeout=5.0,
             timeout=10.0,
             kwargs={
@@ -278,24 +278,33 @@ class HostedTransactionPool:
         workspace_id: str | None = None,
         read_only: bool = False,
     ) -> Iterator[psycopg.Cursor]:
-        """Open a pooled transaction with transaction-local timeouts and optional RLS context."""
+        """Open a pooled transaction with single-RTT transaction-local timeouts & RLS context."""
+        from career_memory_api.auth.postgres_guard import _normalize_uuid
+
+        set_calls: list[str] = [
+            "set_config('statement_timeout', %s, true)",
+            "set_config('lock_timeout', %s, true)",
+        ]
+        params: list[Any] = [
+            f"{int(self._config.statement_timeout_ms)}ms",
+            f"{int(self._config.lock_timeout_ms)}ms",
+        ]
+        if read_only:
+            set_calls.append("set_config('transaction_read_only', 'on', true)")
+        if access is not None:
+            ws_uuid = _normalize_uuid(access.workspace_id, "workspace_id")
+            usr_uuid = _normalize_uuid(access.user_id, "user_id")
+            set_calls.append("set_config('app.current_workspace_id', %s, true)")
+            set_calls.append("set_config('app.current_user_id', %s, true)")
+            params.extend((ws_uuid, usr_uuid))
+        elif workspace_id is not None:
+            set_calls.append("set_config('app.current_workspace_id', %s, true)")
+            params.append(workspace_id)
+
         with self.connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
-                    if read_only:
-                        cur.execute("SET TRANSACTION READ ONLY")
-                    apply_transaction_local_timeouts(
-                        cur,
-                        statement_timeout_ms=self._config.statement_timeout_ms,
-                        lock_timeout_ms=self._config.lock_timeout_ms,
-                    )
-                    if access is not None:
-                        bind_postgres_workspace_context(cur, access)
-                    elif workspace_id is not None:
-                        cur.execute(
-                            "SELECT set_config('app.current_workspace_id', %s, true)",
-                            (workspace_id,),
-                        )
+                    cur.execute(f"SELECT {', '.join(set_calls)}", tuple(params))
                     yield cur
 
     def as_connection_factory(self) -> ConnectionFactory:

@@ -56,6 +56,11 @@ from career_memory_api.resolver.models import (
     format_utc_timestamp,
 )
 from career_memory_api.resolver.policy import evaluate_target_policy
+from career_memory_api.resolver.postgres_store import (
+    _SELECT_TARGET_COLUMNS,
+    _row_to_target,
+    PostgresProvenanceMetadataStore,
+)
 from career_memory_api.resolver.service import (
     RefetchResolverService,
     verify_required_supports_for_gate,
@@ -307,22 +312,14 @@ class PostgresExportService:
                     existing_replay_id = idem_export_id
                 else:
                     # Validate every requested claim exists in workspace and passes strict eligibility
+                    # Batch-evaluate all claims in O(1) SQL queries instead of per-claim N+1 loops.
+                    batch_pre_evals = self._verification.evaluate_claims_batch(
+                        cur, workspace_id=access.workspace_id, claim_ids=claim_uuids
+                    )
                     for cid in claim_uuids:
-                        cur.execute(
-                            """
-                            SELECT id::text, version, status
-                            FROM public.claims
-                            WHERE workspace_id = %s::uuid
-                              AND id = %s::uuid
-                            """,
-                            (access.workspace_id, cid),
-                        )
-                        crow = cur.fetchone()
-                        if crow is None:
+                        ev = batch_pre_evals.get(cid)
+                        if ev is None:
                             raise WorkspaceResourceNotFoundError()
-                        ev = self._verification.evaluate_claim(
-                            cur, workspace_id=access.workspace_id, claim_id=cid
-                        )
                         self._assert_claim_eligible_for_export(
                             evaluation=ev,
                             expected_version=expected_versions_norm.get(cid),
@@ -559,15 +556,15 @@ class PostgresExportService:
                     )
                 else:
                     # Re-check every claim's APPROVED status, exact version, support_graph_epoch, policy, and deletion fence
+                    live_evals_batch = self._verification.evaluate_claims_batch(
+                        cur,
+                        workspace_id=access.workspace_id,
+                        claim_ids=claim_uuids,
+                        current_op_matched_unit_ids=matched_unit_ids,
+                    )
                     for cid in claim_uuids:
-                        try:
-                            live_ev = self._verification.evaluate_claim(
-                                cur,
-                                workspace_id=access.workspace_id,
-                                claim_id=cid,
-                                current_op_matched_unit_ids=matched_unit_ids,
-                            )
-                        except LookupError:
+                        live_ev = live_evals_batch.get(cid)
+                        if live_ev is None:
                             invalidated_reason = "SUPPORT_INVALIDATED_DURING_BUILD"
                             break
 
@@ -589,14 +586,53 @@ class PostgresExportService:
                             break
 
                     # Re-check live Plan C policy fence on all required content_units (REF-07e)
-                    if invalidated_reason is None and self._resolver is not None:
-                        for uid in sorted_units:
-                            live_target = self._resolver.metadata_store.check_policy_fence_current(
-                                access, uid
+                    # CRITICAL: execute directly on the ALREADY-OPEN Phase 3 cursor ``cur`` when
+                    # backed by PostgreSQL to avoid checking out a 2nd nested connection from the
+                    # bounded pool while holding FOR UPDATE locks (prevents pool deadlock!).
+                    if invalidated_reason is None and self._resolver is not None and sorted_units:
+                        meta_store = self._resolver.metadata_store
+                        is_pg_store = isinstance(meta_store, PostgresProvenanceMetadataStore) or (
+                            type(meta_store).__name__ == "PooledPostgresProvenanceMetadataStore"
+                        )
+                        if is_pg_store:
+                            cur.execute(
+                                f"""
+                                {_SELECT_TARGET_COLUMNS}
+                                WHERE cu.workspace_id = %s::uuid
+                                  AND cu.id = ANY(%s::uuid[])
+                                """,
+                                (access.workspace_id, sorted_units),
                             )
-                            if live_target is None or not evaluate_target_policy(live_target)[0]:
+                            unit_rows = cur.fetchall()
+                            if len(unit_rows) != len(sorted_units):
                                 invalidated_reason = "SUPPORT_INVALIDATED_DURING_BUILD"
-                                break
+                            else:
+                                unit_res_ids = sorted({str(r[5]) for r in unit_rows})
+                                cur.execute(
+                                    """
+                                    SELECT DISTINCT source_resource_id::text
+                                    FROM public.deletion_jobs
+                                    WHERE workspace_id = %s::uuid
+                                      AND source_resource_id = ANY(%s::uuid[])
+                                      AND status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+                                    """,
+                                    (access.workspace_id, unit_res_ids),
+                                )
+                                fenced_res = {str(r[0]) for r in cur.fetchall()}
+                                for urow in unit_rows:
+                                    live_target = _row_to_target(
+                                        urow,
+                                        deletion_fence_active=str(urow[5]) in fenced_res,
+                                    )
+                                    if not evaluate_target_policy(live_target)[0]:
+                                        invalidated_reason = "SUPPORT_INVALIDATED_DURING_BUILD"
+                                        break
+                        else:
+                            for uid in sorted_units:
+                                live_target = meta_store.check_policy_fence_current(access, uid)
+                                if live_target is None or not evaluate_target_policy(live_target)[0]:
+                                    invalidated_reason = "SUPPORT_INVALIDATED_DURING_BUILD"
+                                    break
 
                 if invalidated_reason is not None:
                     # EXPORT-02 / REF-07e: Mark INVALIDATED, emit ZERO artifact_payload, fail closed!
@@ -708,31 +744,32 @@ class PostgresExportService:
                             ),
                             details={"export_id": export_id},
                         )
-                    for cid in claim_uuids:
-                        try:
-                            post_hook_ev = self._verification.evaluate_claim(
-                                cur,
-                                workspace_id=access.workspace_id,
-                                claim_id=cid,
-                                current_op_matched_unit_ids=matched_unit_ids,
-                            )
-                        except LookupError as exc:
-                            raise ExportError(
-                                status_code=409,
-                                code="DELETION_PENDING",
-                                message="Export commit aborted because an exported claim was purged.",
-                                details={"export_id": export_id},
-                            ) from exc
-                        if post_hook_ev.deletion_fenced or post_hook_ev.policy_blocked:
-                            raise ExportError(
-                                status_code=409,
-                                code="DELETION_PENDING",
-                                message=(
-                                    "Export commit aborted because a source deletion or policy "
-                                    "fence became active before publish."
-                                ),
-                                details={"export_id": export_id},
-                            )
+                    if self._before_commit_hook is not None:
+                        post_hook_batch = self._verification.evaluate_claims_batch(
+                            cur,
+                            workspace_id=access.workspace_id,
+                            claim_ids=claim_uuids,
+                            current_op_matched_unit_ids=matched_unit_ids,
+                        )
+                        for cid in claim_uuids:
+                            post_hook_ev = post_hook_batch.get(cid)
+                            if post_hook_ev is None:
+                                raise ExportError(
+                                    status_code=409,
+                                    code="DELETION_PENDING",
+                                    message="Export commit aborted because an exported claim was purged.",
+                                    details={"export_id": export_id},
+                                )
+                            if post_hook_ev.deletion_fenced or post_hook_ev.policy_blocked:
+                                raise ExportError(
+                                    status_code=409,
+                                    code="DELETION_PENDING",
+                                    message=(
+                                        "Export commit aborted because a source deletion or policy "
+                                        "fence became active before publish."
+                                    ),
+                                    details={"export_id": export_id},
+                                )
 
         if invalidated_reason is not None:
             raise ExportError(
@@ -883,15 +920,15 @@ class PostgresExportService:
                 required_unit_ids: set[str] = set()
                 stale_reason: str | None = None
 
+                batch_live_evals = self._verification.evaluate_claims_batch(
+                    cur, workspace_id=access.workspace_id, claim_ids=claim_ids
+                )
                 for ec_cid, ec_ver, ec_snap in ec_rows:
                     cid = str(ec_cid)
                     snap = dict(ec_snap or {})
                     expected_epoch = snap.get("support_graph_epoch")
-                    try:
-                        ev = self._verification.evaluate_claim(
-                            cur, workspace_id=access.workspace_id, claim_id=cid
-                        )
-                    except LookupError:
+                    ev = batch_live_evals.get(cid)
+                    if ev is None:
                         stale_reason = "CLAIM_MISSING_OR_DELETED"
                         break
                     if (
@@ -1240,120 +1277,135 @@ class PostgresExportService:
         checked_at_by_unit: dict[str, datetime],
         default_checked_at: datetime,
     ) -> tuple[ExportClaimRenderItem, ...]:
+        if not claim_ids:
+            return ()
+
+        # 1. Batch-load claim text & version (1 SQL query for all claims)
+        cur.execute(
+            """
+            SELECT id::text, claim_text, version
+            FROM public.claims
+            WHERE workspace_id = %s::uuid
+              AND id = ANY(%s::uuid[])
+            """,
+            (workspace_id, claim_ids),
+        )
+        claim_text_ver = {str(r[0]): (str(r[1]), int(r[2])) for r in cur.fetchall()}
+
+        # 2. Batch-load all atoms across all claims (1 SQL query)
+        cur.execute(
+            """
+            SELECT id::text, claim_id::text, ordinal, atom_type, atom_text, status
+            FROM public.claim_atoms
+            WHERE workspace_id = %s::uuid
+              AND claim_id = ANY(%s::uuid[])
+            ORDER BY claim_id ASC, ordinal ASC, id ASC
+            """,
+            (workspace_id, claim_ids),
+        )
+        atoms_by_claim: dict[str, list[tuple[str, int, str, str, str]]] = {
+            cid: [] for cid in claim_ids
+        }
+        all_atom_ids: list[str] = []
+        for r in cur.fetchall():
+            aid = str(r[0])
+            cid = str(r[1])
+            atoms_by_claim.setdefault(cid, []).append(
+                (aid, int(r[2]), str(r[3]), str(r[4]), str(r[5]))
+            )
+            all_atom_ids.append(aid)
+
+        # 3. Batch-load citations for all atoms (1 SQL query)
+        cits_by_atom: dict[str, list[dict[str, Any]]] = {aid: [] for aid in all_atom_ids}
+        if all_atom_ids:
+            cur.execute(
+                """
+                SELECT
+                    cas.claim_atom_id::text,
+                    sr.canonical_url,
+                    rev.id::text,
+                    rev.content_hash,
+                    rev.observed_at,
+                    cu.id::text,
+                    cu.unit_type,
+                    cu.anchor,
+                    fs.support_metadata
+                FROM public.claim_atom_support cas
+                INNER JOIN public.facts f
+                    ON f.workspace_id = cas.workspace_id
+                   AND f.id = cas.fact_id
+                INNER JOIN public.fact_support fs
+                    ON fs.workspace_id = f.workspace_id
+                   AND fs.fact_id = f.id
+                INNER JOIN public.content_units cu
+                    ON cu.workspace_id = fs.workspace_id
+                   AND cu.id = fs.content_unit_id
+                INNER JOIN public.source_object_revisions rev
+                    ON rev.workspace_id = cu.workspace_id
+                   AND rev.id = cu.source_object_revision_id
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = rev.workspace_id
+                   AND so.id = rev.source_object_id
+                INNER JOIN public.source_resources sr
+                    ON sr.workspace_id = so.workspace_id
+                   AND sr.id = so.source_resource_id
+                WHERE cas.workspace_id = %s::uuid
+                  AND cas.claim_atom_id = ANY(%s::uuid[])
+                  AND cas.status = 'ACTIVE'
+                  AND cas.support_type = 'DIRECT'
+                  AND f.status = 'SUPPORTED'
+                  AND fs.status = 'ACTIVE'
+                  AND fs.support_type = 'DIRECT'
+                  AND cu.policy_state = 'ACTIVE'
+                  AND NOT rev.is_tombstone
+                ORDER BY rev.id ASC, cu.id ASC
+                """,
+                (workspace_id, all_atom_ids),
+            )
+            seen_per_atom: dict[str, set[tuple[str, str]]] = {}
+            for r in cur.fetchall():
+                aid = str(r[0])
+                rev_id = str(r[2])
+                cu_id = str(r[5])
+                dedupe = (rev_id, cu_id)
+                if dedupe in seen_per_atom.setdefault(aid, set()):
+                    continue
+                seen_per_atom[aid].add(dedupe)
+                anchor = dict(r[7] or {})
+                sm = dict(r[8] or {})
+                locator = (
+                    dict(sm["verified_locator"])
+                    if isinstance(sm.get("verified_locator"), dict)
+                    else anchor
+                )
+                checked_dt = checked_at_by_unit.get(cu_id, default_checked_at)
+                cits_by_atom.setdefault(aid, []).append(
+                    {
+                        "canonical_url": str(r[1]),
+                        "source_object_revision_id": rev_id,
+                        "revision_content_hash": str(r[3]),
+                        "content_unit_id": cu_id,
+                        "unit_type": str(r[6]),
+                        "locator": locator,
+                        "observed_at": format_utc_timestamp(r[4]),
+                        "checked_at": format_utc_timestamp(checked_dt),
+                    }
+                )
+
         items: list[ExportClaimRenderItem] = []
         for cid in claim_ids:
-            cur.execute(
-                """
-                SELECT claim_text, version
-                FROM public.claims
-                WHERE workspace_id = %s::uuid
-                  AND id = %s::uuid
-                """,
-                (workspace_id, cid),
-            )
-            crow = cur.fetchone()
-            assert crow is not None
-            claim_text = str(crow[0])
-            claim_ver = int(crow[1])
+            assert cid in claim_text_ver
+            claim_text, claim_ver = claim_text_ver[cid]
             ev = evals[cid]
-
-            cur.execute(
-                """
-                SELECT id::text, ordinal, atom_type, atom_text, status
-                FROM public.claim_atoms
-                WHERE workspace_id = %s::uuid
-                  AND claim_id = %s::uuid
-                ORDER BY ordinal ASC, id ASC
-                """,
-                (workspace_id, cid),
-            )
-            arows = cur.fetchall()
-            aids = [str(r[0]) for r in arows]
-
-            cits_by_atom: dict[str, list[dict[str, Any]]] = {aid: [] for aid in aids}
-            if aids:
-                cur.execute(
-                    """
-                    SELECT
-                        cas.claim_atom_id::text,
-                        sr.canonical_url,
-                        rev.id::text,
-                        rev.content_hash,
-                        rev.observed_at,
-                        cu.id::text,
-                        cu.unit_type,
-                        cu.anchor,
-                        fs.support_metadata
-                    FROM public.claim_atom_support cas
-                    INNER JOIN public.facts f
-                        ON f.workspace_id = cas.workspace_id
-                       AND f.id = cas.fact_id
-                    INNER JOIN public.fact_support fs
-                        ON fs.workspace_id = f.workspace_id
-                       AND fs.fact_id = f.id
-                    INNER JOIN public.content_units cu
-                        ON cu.workspace_id = fs.workspace_id
-                       AND cu.id = fs.content_unit_id
-                    INNER JOIN public.source_object_revisions rev
-                        ON rev.workspace_id = cu.workspace_id
-                       AND rev.id = cu.source_object_revision_id
-                    INNER JOIN public.source_objects so
-                        ON so.workspace_id = rev.workspace_id
-                       AND so.id = rev.source_object_id
-                    INNER JOIN public.source_resources sr
-                        ON sr.workspace_id = so.workspace_id
-                       AND sr.id = so.source_resource_id
-                    WHERE cas.workspace_id = %s::uuid
-                      AND cas.claim_atom_id = ANY(%s::uuid[])
-                      AND cas.status = 'ACTIVE'
-                      AND cas.support_type = 'DIRECT'
-                      AND f.status = 'SUPPORTED'
-                      AND fs.status = 'ACTIVE'
-                      AND fs.support_type = 'DIRECT'
-                      AND cu.policy_state = 'ACTIVE'
-                      AND NOT rev.is_tombstone
-                    ORDER BY rev.id ASC, cu.id ASC
-                    """,
-                    (workspace_id, aids),
-                )
-                seen_per_atom: dict[str, set[tuple[str, str]]] = {}
-                for r in cur.fetchall():
-                    aid = str(r[0])
-                    rev_id = str(r[2])
-                    cu_id = str(r[5])
-                    dedupe = (rev_id, cu_id)
-                    if dedupe in seen_per_atom.setdefault(aid, set()):
-                        continue
-                    seen_per_atom[aid].add(dedupe)
-                    anchor = dict(r[7] or {})
-                    sm = dict(r[8] or {})
-                    locator = (
-                        dict(sm["verified_locator"])
-                        if isinstance(sm.get("verified_locator"), dict)
-                        else anchor
-                    )
-                    checked_dt = checked_at_by_unit.get(cu_id, default_checked_at)
-                    cits_by_atom.setdefault(aid, []).append(
-                        {
-                            "canonical_url": str(r[1]),
-                            "source_object_revision_id": rev_id,
-                            "revision_content_hash": str(r[3]),
-                            "content_unit_id": cu_id,
-                            "unit_type": str(r[6]),
-                            "locator": locator,
-                            "observed_at": format_utc_timestamp(r[4]),
-                            "checked_at": format_utc_timestamp(checked_dt),
-                        }
-                    )
-
+            arows = atoms_by_claim.get(cid, [])
             atoms_out = tuple(
                 ExportAtomCitation(
-                    atom_id=str(ar[0]),
-                    ordinal=int(ar[1]),
-                    atom_type=ClaimAtomType(str(ar[2])),
-                    atom_text=str(ar[3]),
-                    status=ClaimAtomStatus(str(ar[4])),
-                    citations=tuple(cits_by_atom.get(str(ar[0]), [])),
+                    atom_id=ar[0],
+                    ordinal=ar[1],
+                    atom_type=ClaimAtomType(ar[2]),
+                    atom_text=ar[3],
+                    status=ClaimAtomStatus(ar[4]),
+                    citations=tuple(cits_by_atom.get(ar[0], [])),
                 )
                 for ar in arows
             )

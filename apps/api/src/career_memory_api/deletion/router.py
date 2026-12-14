@@ -106,7 +106,7 @@ def create_deletion_router(
             404: {"model": ErrorEnvelope, "description": "Deletion job not found or concealed."},
         },
     )
-    async def get_deletion_job_route(
+    def get_deletion_job_route(
         deletion_job_id: str,
         response: Response,
         access: WorkspaceAccessContext = Depends(_get_access),

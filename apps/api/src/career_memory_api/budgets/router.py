@@ -98,7 +98,7 @@ def create_budgets_router(
             503: {"model": ErrorEnvelope, "description": "Auth or budget verification unavailable."},
         },
     )
-    async def get_workspace_quota_status_route(
+    def get_workspace_quota_status_route(
         response: Response,
         source_resource_id: Annotated[
             str | None,

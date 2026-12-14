@@ -82,17 +82,119 @@ ALLOWED_BYOK_ENDPOINT_URLS: frozenset[str] = frozenset(
 
 BYOK_PROVIDER_DEFAULT_MODELS: dict[ByokProvider, str] = {
     ByokProvider.GEMINI: "gemini-3.5-flash-lite",
-    ByokProvider.GROQ: "llama-3.3-70b-versatile",
+    ByokProvider.GROQ: "openai/gpt-oss-120b",
     ByokProvider.CEREBRAS: "gpt-oss-120b",
-    ByokProvider.OPENAI: "gpt-4.1-mini",
+    ByokProvider.OPENAI: "gpt-6-luna",
 }
 
 BYOK_PROVIDER_PRESET_MODELS: dict[ByokProvider, tuple[str, ...]] = {
-    ByokProvider.GEMINI: ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"),
-    ByokProvider.GROQ: ("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "llama-3.1-8b-instant"),
-    ByokProvider.CEREBRAS: ("gpt-oss-120b", "qwen-3.8-27b"),
-    ByokProvider.OPENAI: ("gpt-4.1-mini", "gpt-4o-mini"),
+    ByokProvider.GEMINI: (
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.8-flash",
+    ),
+    ByokProvider.GROQ: (
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+    ),
+    ByokProvider.CEREBRAS: (
+        "gpt-oss-120b",
+        "qwen-3.8-27b",
+        "inkling-2-small",
+    ),
+    ByokProvider.OPENAI: (
+        "gpt-6-luna",
+        "gpt-6.2-sol",
+    ),
 }
+
+# Confirmed retired / shut-down / unavailable-to-new-users model IDs & prefixes per provider
+# (some providers keep retired models in `/models` even though chat completions return 404/400).
+_KNOWN_DEPRECATED_EXACT: dict[ByokProvider, frozenset[str]] = {
+    ByokProvider.GEMINI: frozenset(
+        {
+            "gemini-pro",
+            "gemini-pro-vision",
+            "gemini-ultra",
+            "gemini-4-argon",
+        }
+    ),
+    ByokProvider.GROQ: frozenset(
+        {
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "qwen/qwen3-32b",
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "moonshotai/kimi-k2-instruct-0905",
+        }
+    ),
+    ByokProvider.CEREBRAS: frozenset(
+        {
+            "llama3.1-8b",
+            "llama-3.3-70b",
+            "qwen-3-32b",
+            "gemma-4-31b",
+        }
+    ),
+    ByokProvider.OPENAI: frozenset(
+        {
+            "gpt-4-turbo-preview",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5-nano",
+            "gpt-5-pro",
+            "o1-preview",
+            "o1-mini",
+            "o3",
+            "o3-mini",
+        }
+    ),
+}
+
+_KNOWN_DEPRECATED_PREFIXES: dict[ByokProvider, tuple[str, ...]] = {
+    ByokProvider.GEMINI: (
+        "gemini-1.",
+        "gemini-2.0-",
+        "gemini-2.5-",
+        "gemini-4-argon-",
+    ),
+    ByokProvider.GROQ: (
+        "llama3-",
+        "llama-3.1-",
+        "llama-3.2-",
+        "llama-3.3-",
+        "mixtral-",
+        "gemma-",
+        "gemma2-",
+    ),
+    ByokProvider.CEREBRAS: (
+        "llama3.1-",
+        "llama-3.3-",
+        "qwen-3-235b-",
+        "qwen-3-coder-",
+        "zai-glm-",
+    ),
+    ByokProvider.OPENAI: (
+        "gpt-3.5-",
+        "gpt-4-0",
+        "gpt-4-32k",
+        "gpt-4-vision",
+        "gpt-5-2025-",
+        "gpt-5-mini-2025-",
+        "gpt-5-nano-2025-",
+        "gpt-5-pro-2025-",
+    ),
+}
+
+
+def is_known_deprecated_model(provider: ByokProvider, model_id: str) -> bool:
+    """Return True if ``model_id`` is a confirmed retired/decommissioned model for ``provider``."""
+    lower = (model_id or "").strip().lower()
+    if not lower:
+        return False
+    if lower in _KNOWN_DEPRECATED_EXACT.get(provider, frozenset()):
+        return True
+    return any(lower.startswith(prefix) for prefix in _KNOWN_DEPRECATED_PREFIXES.get(provider, ()))
 
 
 class ByokErrorCode(StrEnum):
@@ -400,6 +502,25 @@ class AiConnectionTestResponse(BaseModel):
     available_models: list[str] = Field(default_factory=list)
 
 
+class AiConnectionModelsResponse(BaseModel):
+    """Response for ``POST /v1/ai-connections/models`` (live model discovery + deprecation filter)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    provider: str | None = None
+    models: list[str] = Field(default_factory=list)
+    default_model: str | None = None
+    deprecated_removed: list[str] = Field(default_factory=list)
+    current_model: str | None = None
+    current_model_available: bool | None = None
+    recommended_model: str | None = None
+    source: Literal["live", "fallback"] = "fallback"
+    latency_ms: int = Field(..., ge=0)
+    error_code: str | None = None
+    message: str
+
+
 class ByokFactExtractionRequest(BaseModel):
     """Request body for ``POST /v1/facts/extractions``."""
 
@@ -431,6 +552,7 @@ __all__ = [
     "BYOK_PROVIDER_HEADER",
     "BYOK_PROVIDER_MODELS_ENDPOINTS",
     "BYOK_PROVIDER_PRESET_MODELS",
+    "AiConnectionModelsResponse",
     "AiConnectionTestResponse",
     "ByokErrorCode",
     "ByokFactExtractionRequest",
@@ -439,6 +561,7 @@ __all__ = [
     "ByokLlmConfig",
     "ByokLlmError",
     "ByokProvider",
+    "is_known_deprecated_model",
     "parse_byok_config_from_body_and_headers",
     "parse_byok_headers",
     "redact_byok_secrets",

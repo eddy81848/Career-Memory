@@ -670,24 +670,36 @@ class PostgresDevTelemetryQueryService:
 
         with self._api_connection_factory() as conn:
             with workspace_scoped_transaction(conn, access) as cur:
-                cur.execute("SET TRANSACTION READ ONLY")
+                cur.execute("SELECT set_config('transaction_read_only', 'on', true)")
                 self._assert_live_workspace_membership(cur, access)
                 raw_jobs = self._fetch_unified_jobs(cur, workspace_id=access.workspace_id)
+                pre_filtered: list[_RawUnifiedJob] = []
+                for job in raw_jobs:
+                    if from_utc is not None and job.created_at < from_utc:
+                        continue
+                    if to_utc is not None and job.created_at > to_utc:
+                        continue
+                    if job_id_filter and job_id_filter not in job.job_id.lower():
+                        continue
+                    pre_filtered.append(job)
+
+                # When no audit-dependent filter (status/q) is active, slice to eff_limit
+                # BEFORE loading audit_events (avoids fetching spans for 700 jobs to return 50).
+                pre_total_count: int | None = None
+                if status_filter == "ALL" and not q_filter:
+                    pre_total_count = len(pre_filtered)
+                    jobs_for_audit = pre_filtered[:eff_limit]
+                else:
+                    jobs_for_audit = pre_filtered
+
                 events_by_job = self._fetch_audit_events_by_job(
                     cur,
                     workspace_id=access.workspace_id,
-                    job_ids=[j.job_id for j in raw_jobs],
+                    job_ids=[j.job_id for j in jobs_for_audit],
                 )
 
         summaries: list[DevJobSummary] = []
-        for job in raw_jobs:
-            if from_utc is not None and job.created_at < from_utc:
-                continue
-            if to_utc is not None and job.created_at > to_utc:
-                continue
-            if job_id_filter and job_id_filter not in job.job_id.lower():
-                continue
-
+        for job in jobs_for_audit:
             step_logs, spans = _parse_audit_events(
                 job.job_id,
                 events_by_job.get(job.job_id, []),
@@ -755,7 +767,7 @@ class PostgresDevTelemetryQueryService:
                 )
             )
 
-        total_count = len(summaries)
+        total_count = pre_total_count if pre_total_count is not None else len(summaries)
         paged = summaries[:eff_limit]
         return {
             "items": [item.to_dict() for item in paged],

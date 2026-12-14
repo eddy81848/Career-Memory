@@ -26,6 +26,7 @@ import type { AiProviderId } from "@/domain/ai-connection-models";
 import type { FactSummaryItem } from "@/domain/claim-review-models";
 import type {
   SplitPartitionInput,
+  WorkEventDetailResponse,
   WorkEventSummaryItem,
 } from "@/domain/event-review-models";
 import { DemoPipelineAdapter } from "./adapters/demo-pipeline-adapter";
@@ -149,6 +150,9 @@ export function CareerMemoryWorkspace({
   const [generatingMissing, setGeneratingMissing] = useState(false);
 
   const analysisAbortRef = useRef<AbortController | null>(null);
+  const hydrateAbortRef = useRef<AbortController | null>(null);
+  const hydrateReqIdRef = useRef(0);
+  const pipelineHydratedRef = useRef(false);
   const lastGenerationEventIdsByProjectRef = useRef<Map<string, string[]>>(
     new Map()
   );
@@ -164,61 +168,89 @@ export function CareerMemoryWorkspace({
 
   const activeProject = getActiveProject(state);
 
-  const runHydrate = useCallback(async () => {
-    setBusyAction(true);
-    try {
-      const result = await adapter.hydrate();
-      dispatch({
-        type: "HYDRATE_RUNTIME",
-        payload: {
-          authStatus: result.authStatus,
-          authError: result.authError,
-          csrfToken: result.csrfToken,
-          account: result.account,
-          github: result.github,
-          llm: result.llm,
-          repositories: result.repositories,
-          projects: result.projects,
-          activeProjectId: result.activeProjectId,
-          view: routePath === "/search" ? "memory-ops" : "pipeline",
-          routePath,
-        },
-      });
-    } catch (err) {
-      dispatch({
-        type: "HYDRATE_RUNTIME",
-        payload: {
-          authStatus: "auth_unavailable_503",
-          authError:
-            err instanceof Error
-              ? err.message
-              : "워크스페이스 세션을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
-          csrfToken: null,
-          account: null,
-          github: {
-            status: "disconnected",
-            accountHandle: null,
-            scopeSummary: "",
-            connectedAt: null,
+  const runHydrate = useCallback(
+    async (overrideRoutePath?: string) => {
+      const effectiveRoutePath =
+        typeof overrideRoutePath === "string" ? overrideRoutePath : routePath;
+      const reqId = ++hydrateReqIdRef.current;
+      hydrateAbortRef.current?.abort();
+      const controller = new AbortController();
+      hydrateAbortRef.current = controller;
+
+      setBusyAction(true);
+      try {
+        const result = await adapter.hydrate({
+          routePath: effectiveRoutePath,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || hydrateReqIdRef.current !== reqId) {
+          return;
+        }
+        if (
+          effectiveRoutePath !== "/search" &&
+          result.authStatus === "authenticated"
+        ) {
+          pipelineHydratedRef.current = true;
+        }
+        dispatch({
+          type: "HYDRATE_RUNTIME",
+          payload: {
+            authStatus: result.authStatus,
+            authError: result.authError,
+            csrfToken: result.csrfToken,
+            account: result.account,
+            github: result.github,
+            llm: result.llm,
+            repositories: result.repositories,
+            projects: result.projects,
+            activeProjectId: result.activeProjectId,
+            view: effectiveRoutePath === "/search" ? "memory-ops" : "pipeline",
+            routePath: effectiveRoutePath,
           },
-          llm: state.llm,
-          repositories: [],
-          projects: state.projects,
-          activeProjectId: state.activeProjectId,
-          view: routePath === "/search" ? "memory-ops" : "pipeline",
-          routePath,
-        },
-      });
-    } finally {
-      setHydrated(true);
-      setBusyAction(false);
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [adapter, routePath]);
+        });
+      } catch (err) {
+        if (controller.signal.aborted || hydrateReqIdRef.current !== reqId) {
+          return;
+        }
+        dispatch({
+          type: "HYDRATE_RUNTIME",
+          payload: {
+            authStatus: "auth_unavailable_503",
+            authError:
+              err instanceof Error
+                ? err.message
+                : "워크스페이스 세션을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+            csrfToken: null,
+            account: null,
+            github: {
+              status: "disconnected",
+              accountHandle: null,
+              scopeSummary: "",
+              connectedAt: null,
+            },
+            llm: state.llm,
+            repositories: [],
+            projects: state.projects,
+            activeProjectId: state.activeProjectId,
+            view: effectiveRoutePath === "/search" ? "memory-ops" : "pipeline",
+            routePath: effectiveRoutePath,
+          },
+        });
+      } finally {
+        if (hydrateReqIdRef.current === reqId) {
+          setHydrated(true);
+          setBusyAction(false);
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [adapter, routePath]
+  );
 
   useEffect(() => {
     void runHydrate();
     return () => {
+      hydrateAbortRef.current?.abort();
       analysisAbortRef.current?.abort();
     };
   }, [runHydrate]);
@@ -309,7 +341,9 @@ export function CareerMemoryWorkspace({
 
   const handleSignOut = async () => {
     markMutated();
+    hydrateAbortRef.current?.abort();
     analysisAbortRef.current?.abort();
+    pipelineHydratedRef.current = false;
     evidenceReqIdRef.current += 1;
     factReqIdRef.current += 1;
     setEvidenceModal({ open: false, proposal: null, evidence: null, loading: false });
@@ -338,7 +372,8 @@ export function CareerMemoryWorkspace({
   const handleSaveLlm = async (input: {
     provider: AiProviderId;
     model: string;
-    apiKey: string;
+    apiKey?: string;
+    useSavedKey?: boolean;
   }) => {
     markMutated();
     const res = await adapter.saveLlmConfig({
@@ -360,6 +395,39 @@ export function CareerMemoryWorkspace({
     }
     return res;
   };
+
+  const handleListAiModels = useCallback(
+    async (input: {
+      provider: AiProviderId;
+      apiKey?: string;
+      model?: string;
+    }) => {
+      if (adapter.listAvailableAiModels) {
+        return adapter.listAvailableAiModels({
+          ...input,
+          csrfToken: state.csrfToken,
+        });
+      }
+      const preset =
+        state.llm.presets.find((p) => p.provider === input.provider) ??
+        state.llm.presets[0];
+      return {
+        ok: true,
+        provider: input.provider,
+        models: [...preset.models],
+        default_model: preset.default_model,
+        deprecated_removed: [],
+        current_model: input.model?.trim() || null,
+        current_model_available: null,
+        recommended_model: preset.default_model,
+        source: "fallback" as const,
+        latency_ms: 0,
+        error_code: null,
+        message: "기본 추천 모델 목록을 표시합니다.",
+      };
+    },
+    [adapter, state.csrfToken, state.llm.presets]
+  );
 
   const handleDisconnectLlm = async () => {
     markMutated();
@@ -837,7 +905,11 @@ export function CareerMemoryWorkspace({
     problem: string | null;
     action: string | null;
     outcome: string | null;
-  }): Promise<{ ok: boolean; error?: string }> => {
+  }): Promise<{
+    ok: boolean;
+    detail?: WorkEventDetailResponse;
+    error?: string;
+  }> => {
     markMutated();
     const targetProjectId = activeProject?.id;
     setBusyAction(true);
@@ -867,7 +939,7 @@ export function CareerMemoryWorkspace({
           },
         });
       }
-      return { ok: res.ok, error: res.error };
+      return { ok: res.ok, detail: res.detail, error: res.error };
     } finally {
       setBusyAction(false);
     }
@@ -1230,15 +1302,21 @@ export function CareerMemoryWorkspace({
 
   const handleExtractFacts = async (eventId: string) => {
     const reqId = ++factReqIdRef.current;
+    const hadExistingFacts =
+      factDrawer.proposal?.eventId === eventId && factDrawer.facts.length > 0;
     setFactDrawer((prev) => ({ ...prev, loading: true, error: null }));
     try {
       const res = await adapter.extractEventFacts(eventId);
       if (factReqIdRef.current !== reqId) return;
       if (res.ok) {
-        // Re-fetch authoritative full list so pre-existing user-edited/rejected facts are preserved
-        const fullList = await adapter.listEventFacts(eventId);
-        if (factReqIdRef.current !== reqId) return;
-        const authoritativeFacts = fullList.ok ? fullList.facts : res.facts;
+        // When drawer was empty, use newly extracted facts directly (1 RTT);
+        // otherwise re-fetch full list to preserve pre-existing user-edited/rejected facts.
+        let authoritativeFacts = res.facts;
+        if (hadExistingFacts || res.facts.length === 0) {
+          const fullList = await adapter.listEventFacts(eventId);
+          if (factReqIdRef.current !== reqId) return;
+          authoritativeFacts = fullList.ok ? fullList.facts : res.facts;
+        }
         setFactDrawer((prev) => ({
           ...prev,
           facts: authoritativeFacts,
@@ -1998,6 +2076,11 @@ export function CareerMemoryWorkspace({
         return;
       }
       const fmt = res.format ?? receipt.format;
+      dispatch({
+        type: "CACHE_EXPORT_CONTENT",
+        exportId: receipt.exportId,
+        renderedContent: res.renderedContent,
+      });
       triggerFileDownload(
         `${repoSlug}-career-memory.${fmt === "JSON" ? "json" : "md"}`,
         res.renderedContent,
@@ -2042,6 +2125,16 @@ export function CareerMemoryWorkspace({
     }
   };
 
+  const switchToPipelineView = () => {
+    if (typeof window !== "undefined" && window.location.pathname === "/search") {
+      window.history.replaceState(null, "", "/");
+    }
+    dispatch({ type: "SET_VIEW", view: "pipeline" });
+    if (!pipelineHydratedRef.current && mode !== "demo") {
+      void runHydrate("/");
+    }
+  };
+
   // =========================================================================
   // 1. Calm v2 Loading Shell (No awkward full-width legacy skeleton)
   // =========================================================================
@@ -2049,7 +2142,7 @@ export function CareerMemoryWorkspace({
     return (
       <WorkspaceLoadingView
         message="워크스페이스를 불러오고 있습니다"
-        onRetry={runHydrate}
+        onRetry={() => void runHydrate()}
       />
     );
   }
@@ -2067,7 +2160,7 @@ export function CareerMemoryWorkspace({
           authError={state.authError}
           busy={busyAction}
           onDemoSignIn={handleDemoSignIn}
-          onRetrySessionCheck={runHydrate}
+          onRetrySessionCheck={() => void runHydrate()}
         />
       </div>
     );
@@ -2096,7 +2189,7 @@ export function CareerMemoryWorkspace({
           <button
             type="button"
             className="cm-brand-btn"
-            onClick={() => dispatch({ type: "SET_VIEW", view: "pipeline" })}
+            onClick={switchToPipelineView}
           >
             <BrandMark size={20} />
             <span>Career Memory</span>
@@ -2115,12 +2208,13 @@ export function CareerMemoryWorkspace({
             type="button"
             variant={state.view === "memory-ops" ? "secondary" : "ghost"}
             size="sm"
-            onClick={() =>
-              dispatch({
-                type: "SET_VIEW",
-                view: state.view === "memory-ops" ? "pipeline" : "memory-ops",
-              })
-            }
+            onClick={() => {
+              if (state.view === "memory-ops") {
+                switchToPipelineView();
+              } else {
+                dispatch({ type: "SET_VIEW", view: "memory-ops" });
+              }
+            }}
             data-testid="topbar-memory-ops-btn"
           >
             <Search className="ui-icon-xs" aria-hidden="true" />
@@ -2131,12 +2225,16 @@ export function CareerMemoryWorkspace({
             type="button"
             variant={state.view === "hub" ? "secondary" : "ghost"}
             size="sm"
-            onClick={() =>
-              dispatch({
-                type: "SET_VIEW",
-                view: state.view === "hub" ? "pipeline" : "hub",
-              })
-            }
+            onClick={() => {
+              if (state.view === "hub") {
+                switchToPipelineView();
+              } else {
+                dispatch({ type: "SET_VIEW", view: "hub" });
+                if (!pipelineHydratedRef.current && mode !== "demo") {
+                  void runHydrate("/");
+                }
+              }
+            }}
             data-testid="topbar-projects-btn"
           >
             <FolderKanban className="ui-icon-xs" aria-hidden="true" />
@@ -2283,36 +2381,25 @@ export function CareerMemoryWorkspace({
             <MemoryOpsView
               adapter={memoryOpsAdapter}
               repositories={state.repositories}
-              onBackToPipeline={() => {
-                if (
-                  typeof window !== "undefined" &&
-                  window.location.pathname === "/search"
-                ) {
-                  window.history.replaceState(null, "", "/");
-                }
-                dispatch({ type: "SET_VIEW", view: "pipeline" });
-              }}
+              onBackToPipeline={switchToPipelineView}
               onSourceDeleted={async (deletedRepoId) => {
-                if (mode === "demo") {
-                  markMutated();
-                  dispatch({
-                    type: "SET_REPOSITORIES",
-                    repositories: state.repositories.filter(
-                      (r) => r.repoId !== deletedRepoId
-                    ),
-                  });
-                  const affected = state.projects.filter(
-                    (p) => p.lockedRepository?.repoId === deletedRepoId
-                  );
-                  for (const proj of affected) {
-                    dispatch({ type: "DELETE_PROJECT", projectId: proj.id });
-                  }
-                } else {
+                markMutated();
+                if (mode !== "demo") {
                   await adapter.syncPipelineState?.({
                     deleteRepoId: deletedRepoId,
                   });
-                  await runHydrate();
-                  dispatch({ type: "SET_VIEW", view: "memory-ops" });
+                }
+                dispatch({
+                  type: "SET_REPOSITORIES",
+                  repositories: state.repositories.filter(
+                    (r) => r.repoId !== deletedRepoId
+                  ),
+                });
+                const affected = state.projects.filter(
+                  (p) => p.lockedRepository?.repoId === deletedRepoId
+                );
+                for (const proj of affected) {
+                  dispatch({ type: "DELETE_PROJECT", projectId: proj.id });
                 }
               }}
             />
@@ -2516,6 +2603,7 @@ export function CareerMemoryWorkspace({
         llm={state.llm}
         busySignOut={busyAction}
         onSaveLlm={handleSaveLlm}
+        onListAiModels={handleListAiModels}
         onDisconnectLlm={handleDisconnectLlm}
         onSignOut={handleSignOut}
       />

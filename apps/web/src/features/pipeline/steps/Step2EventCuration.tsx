@@ -67,7 +67,7 @@ export interface Step2EventCurationProps {
     problem: string | null;
     action: string | null;
     outcome: string | null;
-  }) => Promise<{ ok: boolean; error?: string } | void>;
+  }) => Promise<{ ok: boolean; detail?: WorkEventDetailResponse; error?: string } | void>;
   onMergeEvents: (input: {
     members: WorkEventSummaryItem[];
     title: string;
@@ -546,11 +546,18 @@ export function Step2EventCuration({
       setEditError(res.error ?? "작업 단위 수정에 실패했습니다.");
       return;
     }
-    setDetailCache((prev) => {
-      const next = { ...prev };
-      delete next[ev.event_id];
-      return next;
-    });
+    if (res?.detail) {
+      setDetailCache((prev) => ({
+        ...prev,
+        [ev.event_id]: res.detail!,
+      }));
+    } else {
+      setDetailCache((prev) => {
+        const next = { ...prev };
+        delete next[ev.event_id];
+        return next;
+      });
+    }
     setEditingId(null);
     setEditError(null);
   };
@@ -600,6 +607,25 @@ export function Step2EventCuration({
     const suggestedPaths = ev.activity_summary?.top_paths ?? [];
     setSplitPathsA(suggestedPaths[0] ?? "");
     setSplitPathsB(suggestedPaths.slice(1).join(", "));
+    const cached = detailCache[ev.event_id];
+    if (cached && cached.version === ev.version) {
+      setSplitDetail(cached);
+      const uniqueItems = Array.from(
+        new Map(
+          cached.evidence_memberships.map((m) => [m.source_object_id, m])
+        ).values()
+      );
+      if (uniqueItems.length >= 2) {
+        const half = Math.ceil(uniqueItems.length / 2);
+        const nextAssign: Record<string, boolean> = {};
+        uniqueItems.forEach((m, idx) => {
+          nextAssign[m.source_object_id] = idx >= half;
+        });
+        setSplitAssignB(nextAssign);
+      }
+      setSplitLoading(false);
+      return;
+    }
     setSplitLoading(true);
     try {
       const res = await onLoadEventDetail(ev.event_id);
@@ -609,6 +635,7 @@ export function Step2EventCuration({
         return;
       }
       setSplitDetail(res.detail);
+      setDetailCache((prev) => ({ ...prev, [ev.event_id]: res.detail! }));
       const uniqueItems = Array.from(
         new Map(
           res.detail.evidence_memberships.map((m) => [m.source_object_id, m])

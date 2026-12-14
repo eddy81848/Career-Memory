@@ -2256,26 +2256,33 @@ class PostgresFactService:
     ) -> None:
         cur.execute(
             """
+            WITH linked_resources AS (
+                SELECT so.source_resource_id AS rid
+                FROM public.work_events we
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = we.workspace_id
+                   AND so.id = we.primary_anchor_source_object_id
+                WHERE we.workspace_id = %s::uuid
+                  AND we.id = %s::uuid
+                UNION
+                SELECT so.source_resource_id AS rid
+                FROM public.event_memberships em
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = em.workspace_id
+                   AND so.id = em.source_object_id
+                WHERE em.workspace_id = %s::uuid
+                  AND em.event_id = %s::uuid
+                  AND em.status = 'ACTIVE'
+            )
             SELECT 1
             FROM public.deletion_jobs dj
-            INNER JOIN public.source_objects so
-                ON so.workspace_id = dj.workspace_id
-               AND so.source_resource_id = dj.source_resource_id
-            LEFT JOIN public.work_events we
-                ON we.workspace_id = so.workspace_id
-               AND we.primary_anchor_source_object_id = so.id
-               AND we.id = %s::uuid
-            LEFT JOIN public.event_memberships em
-                ON em.workspace_id = so.workspace_id
-               AND em.source_object_id = so.id
-               AND em.event_id = %s::uuid
-               AND em.status = 'ACTIVE'
+            INNER JOIN linked_resources lr
+                ON lr.rid = dj.source_resource_id
             WHERE dj.workspace_id = %s::uuid
               AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL')
-              AND (we.id IS NOT NULL OR em.id IS NOT NULL)
             LIMIT 1
             """,
-            (event_id, event_id, workspace_id),
+            (workspace_id, event_id, workspace_id, event_id, workspace_id),
         )
         if cur.fetchone() is not None:
             raise FactError(

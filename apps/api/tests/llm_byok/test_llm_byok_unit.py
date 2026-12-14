@@ -536,3 +536,201 @@ def test_client_bounded_429_retry_on_complete_json_and_fast_fail_on_test_connect
     assert test_res.ok is False
     assert test_res.error_code == ByokErrorCode.AI_RATE_LIMITED.value
     assert test_attempts["count"] == 1
+
+
+def test_discover_models_filters_deprecated_non_chat_and_route_contract() -> None:
+    from career_memory_api.llm_byok import (
+        BYOK_PROVIDER_MODELS_ENDPOINTS,
+        BYOK_PROVIDER_PRESET_MODELS,
+        is_known_deprecated_model,
+    )
+
+    # Known deprecated models across all 4 providers are recognized deterministically
+    assert is_known_deprecated_model(ByokProvider.GEMINI, "gemini-2.5-flash") is True
+    assert is_known_deprecated_model(ByokProvider.GEMINI, "gemini-4-argon") is True
+    assert is_known_deprecated_model(ByokProvider.GEMINI, "gemini-3.5-flash-lite") is False
+    assert is_known_deprecated_model(ByokProvider.GROQ, "llama-3.3-70b-versatile") is True
+    assert is_known_deprecated_model(ByokProvider.GROQ, "openai/gpt-oss-120b") is False
+    assert is_known_deprecated_model(ByokProvider.CEREBRAS, "gemma-4-31b") is True
+    assert is_known_deprecated_model(ByokProvider.CEREBRAS, "gpt-oss-120b") is False
+    assert is_known_deprecated_model(ByokProvider.OPENAI, "gpt-5") is True
+    assert is_known_deprecated_model(ByokProvider.OPENAI, "gpt-6-luna") is False
+
+    secret_key = "AIzaSyDiscoverModelsSecretKey987654"
+
+    def _models_transport(
+        url: str, headers: dict[str, str], body: bytes, timeout: float
+    ) -> ByokWireResponse:
+        del timeout
+        assert headers["Authorization"] == f"Bearer {secret_key}"
+        assert body == b""
+        if url == BYOK_PROVIDER_MODELS_ENDPOINTS[ByokProvider.GEMINI]:
+            return ByokWireResponse(
+                200,
+                json.dumps(
+                    {
+                        "object": "list",
+                        "data": [
+                            {"id": "models/gemini-2.5-flash"},
+                            {"id": "models/gemini-2.5-flash-lite"},
+                            {"id": "models/gemini-4-argon"},
+                            {"id": "models/nano-banana-pro-preview"},
+                            {"id": "models/gemini-3.5-flash-image"},
+                            {"id": "models/gemini-3.5-live"},
+                            {"id": "models/groq/compound-beta"},
+                            {"id": "models/gemini-custom-retired", "deprecated": True},
+                            {"id": "models/gemini-disabled", "active": False},
+                            {"id": "models/gemini-sunset", "status": "decommissioned"},
+                            {"id": "models/gemini-3.8-flash"},
+                            {"id": "models/gemini-3.1-flash-lite"},
+                            {"id": "models/gemini-3.5-flash-lite"},
+                        ],
+                    }
+                ).encode("utf-8"),
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    client = ByokOpenAiCompatibleClient(wire_transport=_models_transport)
+    app = FastAPI()
+    app.include_router(create_ai_connections_router(client=client, resolve_access=_fake_access))
+
+    # Must NOT leak into immutable OpenAPI schema
+    schema = app.openapi()
+    assert "/v1/ai-connections/models" not in schema.get("paths", {})
+
+    tc = TestClient(app)
+    r = tc.post(
+        "/v1/ai-connections/models",
+        headers={
+            BYOK_PROVIDER_HEADER: "gemini",
+            BYOK_MODEL_HEADER: "gemini-2.5-flash",
+            BYOK_API_KEY_HEADER: secret_key,
+        },
+        json={},
+    )
+    assert r.status_code == 200
+    assert r.headers["cache-control"] == "private, no-store"
+    assert secret_key not in r.text
+    body = r.json()
+    assert body["ok"] is True
+    assert body["source"] == "live"
+    assert body["models"] == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.8-flash",
+    ]
+    assert body["default_model"] == "gemini-3.5-flash-lite"
+    assert body["recommended_model"] == "gemini-3.5-flash-lite"
+    assert body["current_model"] == "gemini-2.5-flash"
+    assert body["current_model_available"] is False
+    for retired in (
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-4-argon",
+        "gemini-custom-retired",
+        "gemini-disabled",
+        "gemini-sunset",
+    ):
+        assert retired in body["deprecated_removed"]
+        assert retired not in body["models"]
+
+    # Auth failure falls back to presets safely without flagging model deprecated
+    auth_fail_client = ByokOpenAiCompatibleClient(
+        wire_transport=lambda _u, _h, _b, _t: ByokWireResponse(
+            401,
+            f'{{"error":{{"message":"Bad key {secret_key}"}}}}'.encode("utf-8"),
+        )
+    )
+    fail_report = auth_fail_client.discover_models_report(
+        ByokLlmConfig(
+            provider=ByokProvider.GROQ,
+            model="openai/gpt-oss-120b",
+            api_key=secret_key,
+            consent_acknowledged=True,
+        ),
+        current_model="openai/gpt-oss-120b",
+    )
+    assert fail_report.ok is False
+    assert fail_report.source == "fallback"
+    assert fail_report.error_code == ByokErrorCode.AI_AUTH_INVALID.value
+    assert fail_report.current_model_available is None
+    assert fail_report.models == list(BYOK_PROVIDER_PRESET_MODELS[ByokProvider.GROQ])
+    assert secret_key not in fail_report.message
+
+
+def test_groq_decommissioned_400_and_503_overload_return_live_alternatives() -> None:
+    from career_memory_api.llm_byok import BYOK_PROVIDER_MODELS_ENDPOINTS
+
+    secret_key = "gsk_groq_decommissioned_secret_999"
+
+    def _groq_transport(
+        url: str, headers: dict[str, str], body: bytes, timeout: float
+    ) -> ByokWireResponse:
+        del headers, body, timeout
+        if url == BYOK_PROVIDER_ENDPOINTS[ByokProvider.GROQ]:
+            return ByokWireResponse(
+                400,
+                b'{"error":{"code":"model_decommissioned","message":"The model llama-3.3-70b-versatile has been decommissioned and is no longer supported."}}',
+            )
+        if url == BYOK_PROVIDER_MODELS_ENDPOINTS[ByokProvider.GROQ]:
+            return ByokWireResponse(
+                200,
+                json.dumps(
+                    {
+                        "data": [
+                            {"id": "llama-3.3-70b-versatile", "active": False},
+                            {"id": "whisper-large-v3", "active": True},
+                            {"id": "openai/gpt-oss-20b", "active": True},
+                            {"id": "openai/gpt-oss-120b", "active": True},
+                        ]
+                    }
+                ).encode("utf-8"),
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    cfg = ByokLlmConfig(
+        provider=ByokProvider.GROQ,
+        model="llama-3.3-70b-versatile",
+        api_key=secret_key,
+        consent_acknowledged=True,
+    )
+    res = ByokOpenAiCompatibleClient(wire_transport=_groq_transport).test_connection(cfg)
+    assert res.ok is False
+    assert res.error_code == ByokErrorCode.AI_MODEL_NOT_FOUND.value
+    assert res.available_models == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+    assert secret_key not in res.message
+
+    # 503 overload also attaches healthy live alternatives
+    def _overload_503_transport(
+        url: str, headers: dict[str, str], body: bytes, timeout: float
+    ) -> ByokWireResponse:
+        del headers, body, timeout
+        if url == BYOK_PROVIDER_ENDPOINTS[ByokProvider.GEMINI]:
+            return ByokWireResponse(503, b'{"error":{"message":"Service temporarily unavailable"}}')
+        if url == BYOK_PROVIDER_MODELS_ENDPOINTS[ByokProvider.GEMINI]:
+            return ByokWireResponse(
+                200,
+                json.dumps(
+                    {
+                        "data": [
+                            {"id": "models/gemini-3.5-flash-lite"},
+                            {"id": "models/gemini-3.1-flash-lite"},
+                            {"id": "models/gemini-2.5-flash"},
+                        ]
+                    }
+                ).encode("utf-8"),
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    gem_cfg = ByokLlmConfig(
+        provider=ByokProvider.GEMINI,
+        model="gemini-3.8-flash",
+        api_key="AIzaSyOverload503Secret12345",
+        consent_acknowledged=True,
+    )
+    res_503 = ByokOpenAiCompatibleClient(wire_transport=_overload_503_transport).test_connection(
+        gem_cfg
+    )
+    assert res_503.ok is False
+    assert res_503.error_code == ByokErrorCode.AI_UPSTREAM_ERROR.value
+    assert res_503.available_models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]

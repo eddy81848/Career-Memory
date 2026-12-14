@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from career_memory_api.auth.http import install_auth_error_handlers
@@ -154,7 +155,8 @@ def create_github_connect_router(
                 message="ttl_seconds must be an integer.",
             )
 
-        result = service.start_oauth(
+        result = await run_in_threadpool(
+            service.start_oauth,
             access,
             return_path=return_path,
             redirect_uri=redirect_uri,
@@ -210,7 +212,8 @@ def create_github_connect_router(
                 message="error must be a string when provided.",
             )
 
-        result = service.complete_oauth_callback(
+        result = await run_in_threadpool(
+            service.complete_oauth_callback,
             access,
             idempotency_key=idempotency_key or "",
             state=state,
@@ -249,7 +252,8 @@ def create_github_connect_router(
                 message="repository_full_name must be a non-empty string.",
             )
 
-        resource = service.register_source_resource(
+        resource = await run_in_threadpool(
+            service.register_source_resource,
             access,
             source_account_id=source_account_id,
             repository_full_name=repository_full_name,

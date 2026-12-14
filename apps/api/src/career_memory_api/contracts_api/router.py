@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Protocol
 
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
@@ -429,7 +430,7 @@ def create_contracts_router(
                 details={"errors": exc.errors()},
             ) from exc
         response.headers["Cache-Control"] = PRIVATE_NO_STORE_HEADER
-        return bound_service.create_claim_draft(access, parsed)
+        return await run_in_threadpool(bound_service.create_claim_draft, access, parsed)
 
     @router.patch(
         "/v1/claims/{claim_id}",
@@ -482,7 +483,7 @@ def create_contracts_router(
                 details={"errors": exc.errors()},
             ) from exc
         response.headers["Cache-Control"] = PRIVATE_NO_STORE_HEADER
-        return bound_service.edit_claim(access, claim_id, parsed)
+        return await run_in_threadpool(bound_service.edit_claim, access, claim_id, parsed)
 
     @router.post(
         "/v1/claims/{claim_id}/approve",
@@ -532,7 +533,7 @@ def create_contracts_router(
                 details={"errors": exc.errors()},
             ) from exc
         response.headers["Cache-Control"] = PRIVATE_NO_STORE_HEADER
-        return bound_service.approve_claim(access, claim_id, parsed)
+        return await run_in_threadpool(bound_service.approve_claim, access, claim_id, parsed)
 
     # -------------------------------------------------------------------------
     # OD-008 Search Contract (Workspace + optional source_resource_id, NO project_id)
@@ -554,7 +555,7 @@ def create_contracts_router(
             },
         },
     )
-    async def search_route(
+    def search_route(
         request: Request,
         response: Response,
         q: Annotated[str, Query(min_length=1, description="Search query text.")],
@@ -612,7 +613,7 @@ def create_contracts_router(
             404: {"model": ErrorEnvelope, "description": "Source resource not found or concealed."},
         },
     )
-    async def preview_source_deletion_route(
+    def preview_source_deletion_route(
         source_resource_id: str,
         response: Response,
         access: WorkspaceAccessContext = Depends(_get_access),
@@ -689,7 +690,8 @@ def create_contracts_router(
             ) from exc
 
         response.headers["Cache-Control"] = PRIVATE_NO_STORE_HEADER
-        return bound_service.confirm_source_deletion(
+        return await run_in_threadpool(
+            bound_service.confirm_source_deletion,
             access,
             source_resource_id=source_resource_id,
             idempotency_key=normalized_key,

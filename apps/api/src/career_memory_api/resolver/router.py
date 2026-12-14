@@ -146,7 +146,7 @@ def create_resolver_router(resolver: RefetchResolverPort) -> APIRouter:
     router = APIRouter(tags=["content-units"])
 
     @router.get("/v1/content-units/{content_unit_id}/content")
-    async def get_content_unit_content(
+    def get_content_unit_content(
         content_unit_id: str,
         request: Request,
         guard: Annotated[WorkspaceAccessGuard, Depends(get_workspace_access_guard)],

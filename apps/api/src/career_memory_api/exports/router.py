@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Protocol
 
 from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
@@ -204,7 +205,7 @@ def create_exports_router(
             422: {"model": ErrorEnvelope, "description": "Validation error or PROHIBITED_PROJECT_ID_SCOPE."},
         },
     )
-    async def list_exports_route(
+    def list_exports_route(
         request: Request,
         response: Response,
         source_resource_id: Annotated[
@@ -291,7 +292,8 @@ def create_exports_router(
             ) from exc
 
         request_id = _resolve_request_id(request)
-        result = bound_service.create_export(
+        result = await run_in_threadpool(
+            bound_service.create_export,
             access,
             idempotency_key=normalized_key,
             request=parsed,
@@ -315,7 +317,7 @@ def create_exports_router(
             503: {"model": ErrorEnvelope, "description": "SOURCE_UNAVAILABLE."},
         },
     )
-    async def get_export_route(
+    def get_export_route(
         export_id: str,
         request: Request,
         response: Response,
@@ -341,7 +343,7 @@ def create_exports_router(
             422: {"model": ErrorEnvelope, "description": "INVALID_IDEMPOTENCY_KEY or PROHIBITED_PROJECT_ID_SCOPE."},
         },
     )
-    async def delete_export_route(
+    def delete_export_route(
         export_id: str,
         request: Request,
         response: Response,

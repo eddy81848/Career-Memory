@@ -76,16 +76,31 @@ def _row_to_target(
     )
 
 
+_DELETION_JOBS_PRESENT_CACHE: set[tuple[str, int, str]] = set()
+
+
+def _conn_cache_key(cur: psycopg.Cursor) -> tuple[str, int, str] | None:
+    try:
+        info = cur.connection.info
+        return (str(info.host), int(info.port), str(info.dbname))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _query_deletion_fence_active(
     cur: psycopg.Cursor,
     workspace_id: str,
     source_resource_id: str,
 ) -> bool:
     """Check public.deletion_jobs fence when 0040+ schema is present (safe on 0010+0020 clusters)."""
-    cur.execute("SELECT to_regclass('public.deletion_jobs') IS NOT NULL")
-    reg_row = cur.fetchone()
-    if not reg_row or not bool(reg_row[0]):
-        return False
+    ckey = _conn_cache_key(cur)
+    if ckey is None or ckey not in _DELETION_JOBS_PRESENT_CACHE:
+        cur.execute("SELECT to_regclass('public.deletion_jobs') IS NOT NULL")
+        reg_row = cur.fetchone()
+        if not reg_row or not bool(reg_row[0]):
+            return False
+        if ckey is not None:
+            _DELETION_JOBS_PRESENT_CACHE.add(ckey)
     cur.execute(
         """
         SELECT EXISTS (

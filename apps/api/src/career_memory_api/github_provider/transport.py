@@ -163,54 +163,36 @@ def _check_content_length_mismatch(headers: Mapping[str, str], body_len: int) ->
 
 
 class UrllibGitHubWireTransport:
-    """Stdlib ``urllib.request`` wire transport with no-redirect and bounded streaming."""
+    """Pooled HTTP/1.1 Keep-Alive stdlib wire transport with no-redirect and bounded streaming."""
 
     def __init__(self) -> None:
-        self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        from career_memory_api.hosted_runtime.http_pool import get_shared_github_http_pool
+
+        self._pool = get_shared_github_http_pool()
 
     def send(self, request: WireHttpRequest) -> WireHttpResponse:
-        urllib_req = urllib.request.Request(
-            url=request.url,
-            headers=dict(request.headers),
-            method="GET",
-        )
         try:
-            with self._opener.open(urllib_req, timeout=request.timeout_seconds) as resp:
-                status = int(getattr(resp, "status", resp.getcode()))
-                headers = {str(k): str(v) for k, v in resp.headers.items()}
-                body, truncated = _read_bounded_stream(resp, request.max_bytes)
-                mismatch = (not truncated) and _check_content_length_mismatch(headers, len(body))
-                return WireHttpResponse(
-                    status_code=status,
-                    headers=headers,
-                    body=body,
-                    truncated=truncated,
-                    content_length_mismatch=mismatch,
-                )
-        except urllib.error.HTTPError as err:
-            status = int(err.code)
-            headers = {str(k): str(v) for k, v in err.headers.items()} if err.headers else {}
-            try:
-                body, truncated = _read_bounded_stream(err, request.max_bytes)
-            except Exception:  # noqa: BLE001
-                body, truncated = b"", False
-            finally:
-                try:
-                    err.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            resp = self._pool.request(
+                method="GET",
+                url=request.url,
+                headers=dict(request.headers),
+                timeout_seconds=request.timeout_seconds,
+                max_bytes=request.max_bytes,
+            )
+            mismatch = (
+                (not resp.truncated)
+                and _check_content_length_mismatch(resp.headers, len(resp.body))
+            )
             return WireHttpResponse(
-                status_code=status,
-                headers=headers,
-                body=body,
-                truncated=truncated,
-                content_length_mismatch=False,
+                status_code=resp.status_code,
+                headers=resp.headers,
+                body=resp.body,
+                truncated=resp.truncated,
+                content_length_mismatch=mismatch,
             )
         except (TimeoutError, socket.timeout) as exc:
             raise TimeoutError("GitHub wire request timed out.") from exc
-        except urllib.error.URLError as exc:
-            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-                raise TimeoutError("GitHub wire request timed out.") from exc
+        except Exception as exc:
             raise ConnectionError("GitHub wire connection failed.") from exc
 
 

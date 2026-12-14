@@ -42,8 +42,11 @@ from career_memory_api.authz import (
     AuthSubject,
     SessionTerminatedError,
     UnauthenticatedError,
+    WorkspaceAccessContext,
     WorkspaceMembership,
+    WorkspaceMembershipDeniedError,
 )
+from career_memory_api.hosted_runtime.http_pool import get_shared_auth_http_pool
 from career_memory_api.hosted_runtime.models import HostedConfigurationError
 from career_memory_api.hosted_runtime.pooler import HostedTransactionPool
 
@@ -128,24 +131,17 @@ def _default_no_redirect_http_get(
     headers: dict[str, str],
     timeout_seconds: float,
 ) -> tuple[int, bytes]:
-    """Perform a bounded GET request with redirects strictly disabled."""
-    opener = urllib.request.build_opener(_NoRedirectHandler())
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with opener.open(req, timeout=timeout_seconds) as resp:
-            status = int(resp.status)
-            body = resp.read(_MAX_AUTH_RESPONSE_BYTES + 1)
-            if len(body) > _MAX_AUTH_RESPONSE_BYTES:
-                raise OSError("Pinned auth endpoint response exceeded maximum byte cap.")
-            return status, body
-    except urllib.error.HTTPError as exc:
-        body = b""
-        try:
-            if exc.fp is not None:
-                body = exc.fp.read(8192)
-        except Exception:  # noqa: BLE001
-            body = b""
-        return int(exc.code), body
+    """Perform a bounded pooled keep-alive GET request with redirects strictly disabled."""
+    resp = get_shared_auth_http_pool().request(
+        method="GET",
+        url=url,
+        headers=headers,
+        timeout_seconds=timeout_seconds,
+        max_bytes=_MAX_AUTH_RESPONSE_BYTES,
+    )
+    if resp.truncated:
+        raise OSError("Pinned auth endpoint response exceeded maximum byte cap.")
+    return resp.status_code, resp.body
 
 
 HttpGetFn = Callable[[str, dict[str, str], float], tuple[int, bytes]]
@@ -393,8 +389,15 @@ class HostedPostgresWorkspaceAccessProvider:
             with self._pool.connection() as conn:
                 with conn.transaction():
                     with conn.cursor() as cur:
-                        cur.execute("SET TRANSACTION READ ONLY")
-                        bind_postgres_identity_lookup_context(cur, claims.auth_subject)
+                        cur.execute(
+                            """
+                            SELECT
+                                set_config('transaction_read_only', 'on', true),
+                                set_config('app.current_auth_issuer', %s, true),
+                                set_config('app.current_auth_subject', %s, true)
+                            """,
+                            (claims.auth_subject.issuer, claims.auth_subject.subject),
+                        )
                         cur.execute(
                             """
                             SELECT id::text, auth_issuer, auth_subject, email, name
@@ -427,6 +430,112 @@ class HostedPostgresWorkspaceAccessProvider:
             display_name=str(row[4] or claims.name or ""),
         )
 
+    def verify_workspace_access(
+        self,
+        credentials: AuthCredentials,
+        target_workspace_id: str,
+    ) -> WorkspaceAccessContext:
+        """Single-checkout identity + active workspace membership verification.
+
+        Preserves OD-006/T-007D: remote JWKS + GoTrue verification ALWAYS completes
+        with ``connections_in_use == 0`` BEFORE entering ``self._pool.connection()``.
+        Merges the ``public.users`` and ``public.workspace_memberships`` reads into ONE
+        pooled read-only transaction (cutting 1 pool checkout + 5 WAN SQL RTTs per request).
+        """
+        # Step 1: Remote JWKS / GoTrue verification with 0 pooled DB connections checked out!
+        claims = self.verify_claims(credentials)
+
+        normalized_ws_id = target_workspace_id.strip() if isinstance(target_workspace_id, str) else ""
+        workspace_uuid: str | None = None
+        if normalized_ws_id:
+            try:
+                workspace_uuid = _normalize_uuid(normalized_ws_id, "target_workspace_id")
+            except ValueError:
+                workspace_uuid = None
+
+        # Step 2: Single short read-only transaction resolving enrolled user + membership
+        try:
+            with self._pool.connection() as conn:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            SELECT
+                                set_config('transaction_read_only', 'on', true),
+                                set_config('app.current_auth_issuer', %s, true),
+                                set_config('app.current_auth_subject', %s, true)
+                            """,
+                            (claims.auth_subject.issuer, claims.auth_subject.subject),
+                        )
+                        cur.execute(
+                            """
+                            SELECT id::text, auth_issuer, auth_subject
+                            FROM public.users
+                            WHERE auth_issuer = %s
+                              AND auth_subject = %s
+                            """,
+                            (claims.auth_subject.issuer, claims.auth_subject.subject),
+                        )
+                        u_row = cur.fetchone()
+                        if u_row is None:
+                            raise UnauthenticatedError("Credentials could not be authenticated.")
+
+                        user_uuid = _normalize_uuid(str(u_row[0]), "user_id")
+                        auth_user = AuthenticatedUser(
+                            user_id=user_uuid,
+                            auth_subject=AuthSubject(
+                                issuer=str(u_row[1]), subject=str(u_row[2])
+                            ),
+                        )
+
+                        if not normalized_ws_id:
+                            raise WorkspaceMembershipDeniedError(
+                                "A target workspace_id is required."
+                            )
+                        if workspace_uuid is None:
+                            raise WorkspaceMembershipDeniedError(
+                                "User does not have membership in the target Workspace."
+                            )
+
+                        cur.execute(
+                            "SELECT set_config('app.current_user_id', %s, true)",
+                            (user_uuid,),
+                        )
+                        cur.execute(
+                            """
+                            SELECT workspace_id::text, user_id::text, role
+                            FROM public.workspace_memberships
+                            WHERE workspace_id = %s::uuid
+                              AND user_id = %s::uuid
+                              AND revoked_at IS NULL
+                            """,
+                            (workspace_uuid, user_uuid),
+                        )
+                        m_row = cur.fetchone()
+                        if m_row is None:
+                            raise WorkspaceMembershipDeniedError(
+                                "User does not have membership in the target Workspace."
+                            )
+
+                        membership = WorkspaceMembership(
+                            workspace_id=str(m_row[0]),
+                            user_id=str(m_row[1]),
+                            role=str(m_row[2]),
+                        )
+        except (
+            UnauthenticatedError,
+            SessionTerminatedError,
+            WorkspaceMembershipDeniedError,
+            AccessVerificationUnavailableError,
+        ):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise AccessVerificationUnavailableError(
+                "Workspace access verification failed due to database unavailability."
+            ) from exc
+
+        return WorkspaceAccessContext(user=auth_user, membership=membership)
+
     def verify_identity(
         self, credentials: AuthCredentials
     ) -> AuthenticatedUser | None:
@@ -454,9 +563,12 @@ class HostedPostgresWorkspaceAccessProvider:
             with self._pool.connection() as conn:
                 with conn.transaction():
                     with conn.cursor() as cur:
-                        cur.execute("SET TRANSACTION READ ONLY")
                         cur.execute(
-                            "SELECT set_config('app.current_user_id', %s, true)",
+                            """
+                            SELECT
+                                set_config('transaction_read_only', 'on', true),
+                                set_config('app.current_user_id', %s, true)
+                            """,
                             (user_uuid,),
                         )
                         cur.execute(
@@ -509,9 +621,12 @@ class HostedPostgresWorkspaceAccessProvider:
             with self._pool.connection() as conn:
                 with conn.transaction():
                     with conn.cursor() as cur:
-                        cur.execute("SET TRANSACTION READ ONLY")
                         cur.execute(
-                            "SELECT set_config('app.current_user_id', %s, true)",
+                            """
+                            SELECT
+                                set_config('transaction_read_only', 'on', true),
+                                set_config('app.current_user_id', %s, true)
+                            """,
                             (user_uuid,),
                         )
                         if target_ws_uuid is not None:

@@ -83,10 +83,24 @@ def _truncate_clean(text: str, max_len: int) -> str:
     return cleaned[:max_len].rstrip()
 
 
+_SEARCH_ENTRIES_PRESENT_CACHE: set[tuple[str, int, str]] = set()
+
+
 def _search_entries_table_exists(cur: psycopg.Cursor) -> bool:
+    ckey: tuple[str, int, str] | None = None
+    try:
+        info = cur.connection.info
+        ckey = (str(info.host), int(info.port), str(info.dbname))
+    except Exception:  # noqa: BLE001
+        ckey = None
+    if ckey is not None and ckey in _SEARCH_ENTRIES_PRESENT_CACHE:
+        return True
     cur.execute("SELECT to_regclass('public.search_entries') IS NOT NULL")
     row = cur.fetchone()
-    return bool(row and row[0])
+    exists = bool(row and row[0])
+    if exists and ckey is not None:
+        _SEARCH_ENTRIES_PRESENT_CACHE.add(ckey)
+    return exists
 
 
 def _get_work_event_linked_resources_and_tokens(

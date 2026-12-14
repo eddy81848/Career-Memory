@@ -7,6 +7,7 @@ import type { MemoryOpsAdapter } from "@/adapters/memory-ops-adapter";
 import {
   DEFAULT_AI_PROVIDER_PRESETS,
   type AiProviderId,
+  type FetchAiModelsResult,
   type SaveAiConfigResult,
 } from "@/domain/ai-connection-models";
 import type {
@@ -496,6 +497,10 @@ export class DemoPipelineAdapter implements PipelineAdapter {
         latencyMs: saved.demoLlmConfigured ? 210 : null,
         presets: DEFAULT_AI_PROVIDER_PRESETS,
       };
+      if (saved.demoLlmConfigured && saved.demoLlmProvider && saved.demoLlmKeyHint) {
+        this.demoSavedLlmProvider = saved.demoLlmProvider;
+        this.demoSavedLlmKeyHint = saved.demoLlmKeyHint;
+      }
       return {
         authStatus: "authenticated",
         csrfToken: "demo-csrf-token",
@@ -570,22 +575,34 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     this.demoFactsByEvent.clear();
   }
 
+  private demoSavedLlmProvider: AiProviderId | null = null;
+  private demoSavedLlmKeyHint: string | null = null;
+
   public async saveLlmConfig(input: {
     provider: AiProviderId;
     model: string;
-    apiKey: string;
+    apiKey?: string;
+    useSavedKey?: boolean;
   }): Promise<SaveAiConfigResult> {
     await sleep(Math.min(this.stepDelayMs, 140));
-    const trimmedKey = input.apiKey.trim();
+    const trimmedKey = (input.apiKey ?? "").trim();
     const trimmedModel = input.model.trim();
+    const reusingSaved =
+      Boolean(input.useSavedKey) &&
+      trimmedKey.length === 0 &&
+      this.demoSavedLlmProvider === input.provider &&
+      Boolean(this.demoSavedLlmKeyHint);
 
-    if (trimmedKey.length < 8 || trimmedKey.toLowerCase().startsWith("invalid")) {
-      return {
-        ok: false,
-        error_code: "AI_AUTH_FAILED",
-        message:
-          "API 키 인증에 실패했습니다(401). 공급자 콘솔에서 발급한 유효한 키인지 확인해 주세요.",
-      };
+    if (!reusingSaved) {
+      if (trimmedKey.length < 8 || trimmedKey.toLowerCase().startsWith("invalid")) {
+        return {
+          ok: false,
+          error_code: input.useSavedKey ? "SAVED_API_KEY_UNAVAILABLE" : "AI_AUTH_FAILED",
+          message: input.useSavedKey
+            ? "저장된 동일 공급자의 API 키를 찾을 수 없습니다. API 키를 새로 입력해 주세요."
+            : "API 키 인증에 실패했습니다(401). 공급자 콘솔에서 발급한 유효한 키인지 확인해 주세요.",
+        };
+      }
     }
 
     if (
@@ -598,19 +615,23 @@ export class DemoPipelineAdapter implements PipelineAdapter {
         message: `선택한 모델(${trimmedModel})을 현재 API 키에서 찾을 수 없습니다(404). 아래 실시간 조회된 사용 가능 모델을 클릭해 바로 선택하세요.`,
         available_models: [
           "gemini-3.5-flash-lite",
-          "gemini-2.5-flash",
-          "gemini-2.5-pro",
+          "gemini-3.1-flash-lite",
         ],
       };
     }
 
     const now = new Date().toISOString();
+    const keyHint = reusingSaved
+      ? this.demoSavedLlmKeyHint!
+      : maskApiKey(trimmedKey);
+    this.demoSavedLlmProvider = input.provider;
+    this.demoSavedLlmKeyHint = keyHint;
     return {
       ok: true,
       configured: true,
       provider: input.provider,
       model: trimmedModel,
-      key_hint: maskApiKey(trimmedKey),
+      key_hint: keyHint,
       consent_acknowledged: true,
       updated_at: now,
       latency_ms: 194,
@@ -618,7 +639,73 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     };
   }
 
+  public async listAvailableAiModels(input: {
+    provider: AiProviderId;
+    apiKey?: string;
+    model?: string;
+  }): Promise<FetchAiModelsResult> {
+    await sleep(Math.min(this.stepDelayMs, 80));
+    const preset =
+      DEFAULT_AI_PROVIDER_PRESETS.find((p) => p.provider === input.provider) ??
+      DEFAULT_AI_PROVIDER_PRESETS[0];
+    const trimmedKey = (input.apiKey ?? "").trim();
+    const trimmedModel = (input.model ?? "").trim() || null;
+
+    if (trimmedKey && trimmedKey.toLowerCase().startsWith("invalid")) {
+      return {
+        ok: false,
+        provider: input.provider,
+        models: [...preset.models],
+        default_model: preset.default_model,
+        deprecated_removed: [],
+        current_model: trimmedModel,
+        current_model_available: null,
+        recommended_model: preset.default_model,
+        source: "fallback",
+        latency_ms: 42,
+        error_code: "AI_AUTH_INVALID",
+        message: "API 키 인증에 실패했습니다. 키를 확인해 주세요.",
+      };
+    }
+
+    const demoDeprecatedByProvider: Record<AiProviderId, string[]> = {
+      gemini: ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+      groq: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+      cerebras: ["gemma-4-31b", "llama3.1-8b"],
+      openai: ["gpt-5", "gpt-5-mini"],
+    };
+
+    const models = [...preset.models];
+    const deprecatedRemoved = [...demoDeprecatedByProvider[input.provider]];
+    const currentAvailable =
+      trimmedModel === null ? null : models.includes(trimmedModel);
+    if (
+      trimmedModel &&
+      currentAvailable === false &&
+      !deprecatedRemoved.includes(trimmedModel)
+    ) {
+      deprecatedRemoved.unshift(trimmedModel);
+    }
+
+    return {
+      ok: true,
+      provider: input.provider,
+      models,
+      default_model: preset.default_model,
+      deprecated_removed: deprecatedRemoved,
+      current_model: trimmedModel,
+      current_model_available: currentAvailable,
+      recommended_model: preset.default_model,
+      source: "live",
+      latency_ms: 68,
+      error_code: null,
+      message: `실시간 사용 가능한 모델 ${models.length}개를 불러왔습니다. (중단·비추천 모델 ${deprecatedRemoved.length}건 자동 제외)`,
+    };
+  }
+
   public async disconnectLlmConfig(): Promise<DisconnectLlmResult> {
+    this.demoSavedLlmProvider = null;
+    this.demoSavedLlmKeyHint = null;
     return {
       ok: true,
       llm: {

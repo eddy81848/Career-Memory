@@ -80,6 +80,7 @@ export interface ImportServiceAdapter {
   bootstrapSession(options?: {
     simulateReload?: boolean;
     selectedRepoId?: string | null;
+    skipRecoverLatestRun?: boolean;
   }): Promise<AdapterResult<BootstrapPayload>>;
 
   selectRepository?(repoId: string): void;

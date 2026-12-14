@@ -32,7 +32,8 @@ export interface AiConnectionStatus {
 export interface SaveAiConfigInput {
   provider: AiProviderId;
   model: string;
-  api_key: string;
+  api_key?: string;
+  use_saved_key?: boolean;
   consent_acknowledged: true;
   verify_before_save: true;
 }
@@ -60,6 +61,27 @@ export interface DeleteAiConfigSuccessResponse extends AiConnectionStatus {
 export type DeleteAiConfigResult =
   | DeleteAiConfigSuccessResponse
   | SaveAiConfigErrorResponse;
+
+export interface FetchAiModelsInput {
+  provider: AiProviderId;
+  api_key?: string;
+  model?: string;
+}
+
+export interface FetchAiModelsResult {
+  ok: boolean;
+  provider: AiProviderId;
+  models: string[];
+  default_model: string;
+  deprecated_removed: string[];
+  current_model: string | null;
+  current_model_available: boolean | null;
+  recommended_model: string;
+  source: "live" | "fallback";
+  latency_ms: number;
+  error_code: string | null;
+  message: string;
+}
 
 export interface AiProviderKeyPortal {
   url: string;
@@ -104,32 +126,32 @@ export const DEFAULT_AI_PROVIDER_PRESETS: AiProviderPreset[] = [
     provider: "gemini",
     label: "Google Gemini (AI Studio)",
     default_model: "gemini-3.5-flash-lite",
-    models: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"],
+    models: [
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+      "gemini-3.8-flash",
+    ],
     free_tier_hint: "분당 25만 토큰 · 한국어·JSON 안정성 최상",
   },
   {
     provider: "groq",
     label: "Groq",
-    default_model: "llama-3.3-70b-versatile",
-    models: [
-      "llama-3.3-70b-versatile",
-      "openai/gpt-oss-120b",
-      "llama-3.1-8b-instant",
-    ],
+    default_model: "openai/gpt-oss-120b",
+    models: ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
     free_tier_hint: "일 1,000회 · 초고속 응답",
   },
   {
     provider: "cerebras",
     label: "Cerebras",
     default_model: "gpt-oss-120b",
-    models: ["gpt-oss-120b", "qwen-3.8-27b"],
+    models: ["gpt-oss-120b", "qwen-3.8-27b", "inkling-2-small"],
     free_tier_hint: "일 100만 토큰 · 초고속 추론",
   },
   {
     provider: "openai",
     label: "OpenAI",
-    default_model: "gpt-4.1-mini",
-    models: ["gpt-4.1-mini", "gpt-4o-mini"],
+    default_model: "gpt-6-luna",
+    models: ["gpt-6-luna", "gpt-6.2-sol"],
     free_tier_hint: "OpenAI Platform API 키 사용",
   },
 ];

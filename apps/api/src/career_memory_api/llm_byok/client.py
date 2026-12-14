@@ -16,13 +16,17 @@ from urllib.parse import urlsplit
 
 from .models import (
     ALLOWED_BYOK_ENDPOINT_URLS,
+    BYOK_PROVIDER_DEFAULT_MODELS,
     BYOK_PROVIDER_MODELS_ENDPOINTS,
+    BYOK_PROVIDER_PRESET_MODELS,
     _MODEL_ID_RE,
+    AiConnectionModelsResponse,
     AiConnectionTestResponse,
     ByokErrorCode,
     ByokLlmConfig,
     ByokLlmError,
     ByokProvider,
+    is_known_deprecated_model,
     redact_byok_secrets,
 )
 
@@ -30,7 +34,7 @@ DEFAULT_BYOK_TIMEOUT_SECONDS = 20.0
 DEFAULT_BYOK_TEST_TIMEOUT_SECONDS = 12.0
 DEFAULT_BYOK_MODELS_TIMEOUT_SECONDS = 8.0
 DEFAULT_BYOK_MAX_RESPONSE_BYTES = 512 * 1024
-_MAX_DISCOVERED_MODELS = 15
+_MAX_DISCOVERED_MODELS = 40
 
 _NON_CHAT_MODEL_SUBSTRINGS: tuple[str, ...] = (
     "embed",
@@ -38,9 +42,12 @@ _NON_CHAT_MODEL_SUBSTRINGS: tuple[str, ...] = (
     "tts",
     "dall-e",
     "imagen",
+    "image",
+    "nano-banana",
     "audio",
     "moderation",
     "realtime",
+    "live",
     "transcribe",
     "guard",
     "veo",
@@ -51,7 +58,150 @@ _NON_CHAT_MODEL_SUBSTRINGS: tuple[str, ...] = (
     "rerank",
     "computer-use",
     "deep-research",
+    "robotics",
+    "translate",
+    "decision",
+    "customtools",
+    "omni",
+    "sora",
+    "search",
+    "codex",
+    "compound",
 )
+
+_INACTIVE_MODEL_STATUSES: frozenset[str] = frozenset(
+    {
+        "deprecated",
+        "decommissioned",
+        "retired",
+        "sunset",
+        "disabled",
+        "inactive",
+        "shutdown",
+    }
+)
+
+_DEPRECATED_DESCRIPTION_MARKERS: tuple[str, ...] = (
+    "deprecated",
+    "decommissioned",
+    "no longer available",
+    "discontinued",
+    "has been retired",
+    "will be shut down",
+)
+
+
+def _is_model_missing_or_deprecated_detail(lower_detail: str) -> bool:
+    return (
+        "model_not_found" in lower_detail
+        or "model_decommissioned" in lower_detail
+        or "decommissioned" in lower_detail
+        or "no longer available" in lower_detail
+        or "discontinued" in lower_detail
+        or (
+            "model" in lower_detail
+            and (
+                "not found" in lower_detail
+                or "does not exist" in lower_detail
+                or "deprecated" in lower_detail
+            )
+        )
+    )
+
+
+def _is_entry_deprecated_or_inactive(entry: Mapping[str, Any]) -> bool:
+    if entry.get("active") is False:
+        return True
+    if (
+        entry.get("deprecated") is True
+        or entry.get("is_deprecated") is True
+        or entry.get("decommissioned") is True
+    ):
+        return True
+    for status_key in ("status", "lifecycle_status", "state"):
+        raw_status = entry.get(status_key)
+        if isinstance(raw_status, str) and raw_status.strip().lower() in _INACTIVE_MODEL_STATUSES:
+            return True
+    desc = entry.get("description")
+    if isinstance(desc, str):
+        lower_desc = desc.lower()
+        if any(marker in lower_desc for marker in _DEPRECATED_DESCRIPTION_MARKERS):
+            return True
+    return False
+
+
+def _is_entry_non_chat_by_metadata(entry: Mapping[str, Any]) -> bool:
+    methods = entry.get("supportedGenerationMethods")
+    if isinstance(methods, list) and methods:
+        normalized_methods = {str(m).strip() for m in methods}
+        if "generateContent" not in normalized_methods:
+            return True
+    return False
+
+
+def _rank_discovered_models(provider: ByokProvider, candidates: list[str]) -> list[str]:
+    preset_order = {
+        model_id.lower(): idx
+        for idx, model_id in enumerate(BYOK_PROVIDER_PRESET_MODELS.get(provider, ()))
+    }
+
+    if provider is ByokProvider.GEMINI:
+        def _gemini_key(m: str) -> tuple[int, int, int, int, str]:
+            low = m.lower()
+            if low in preset_order:
+                return (0, preset_order[low], 0, 0, low)
+            is_gemini = 0 if low.startswith("gemini-") else 1
+            is_flash = 0 if "flash" in low else 1
+            is_unstable = (
+                1
+                if ("preview" in low or "exp" in low or "latest" in low)
+                else 0
+            )
+            # Keep Gemini 3.x flash models above experimental/paid-only 4.x codenames
+            tier = 0 if low.startswith("gemini-3") else (1 if low.startswith("gemini-") else 2)
+            return (1, is_gemini, tier, is_flash * 2 + is_unstable, low)
+
+        return sorted(candidates, key=_gemini_key)
+
+    if provider is ByokProvider.GROQ:
+        def _groq_key(m: str) -> tuple[int, int, str]:
+            low = m.lower()
+            if low in preset_order:
+                return (0, preset_order[low], low)
+            if low.startswith("openai/gpt-oss"):
+                return (1, 0, low)
+            if low.startswith("qwen/"):
+                return (1, 1, low)
+            return (2, 0, low)
+
+        return sorted(candidates, key=_groq_key)
+
+    if provider is ByokProvider.CEREBRAS:
+        def _cerebras_key(m: str) -> tuple[int, int, str]:
+            low = m.lower()
+            if low in preset_order:
+                return (0, preset_order[low], low)
+            return (1, 0, low)
+
+        return sorted(candidates, key=_cerebras_key)
+
+    if provider is ByokProvider.OPENAI:
+        def _openai_key(m: str) -> tuple[int, int, int, str]:
+            low = m.lower()
+            if low in preset_order:
+                return (0, preset_order[low], 0, low)
+            is_dated = 1 if re.search(r"-202\d-", low) else 0
+            if low.startswith("gpt-6"):
+                return (1, 0, is_dated, low)
+            if low.startswith("o4-"):
+                return (1, 1, is_dated, low)
+            if low.startswith(("gpt-4.1", "gpt-4o")):
+                return (1, 2, is_dated, low)
+            return (2, 0, is_dated, low)
+
+        return sorted(candidates, key=_openai_key)
+
+    return candidates
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
@@ -378,15 +528,12 @@ def _classify_http_error(
             retryable=False,
             api_key_to_redact=api_key,
         )
-    # Some providers (e.g. OpenAI/Groq) return 400 with "model ... does not exist"
+    # Some providers (e.g. OpenAI/Groq) return 400 with "model ... does not exist" / "model_decommissioned"
     lower_detail = safe_detail.lower()
-    if status_code == 400 and (
-        "model_not_found" in lower_detail
-        or ("model" in lower_detail and ("not found" in lower_detail or "does not exist" in lower_detail))
-    ):
+    if status_code == 400 and _is_model_missing_or_deprecated_detail(lower_detail):
         return ByokLlmError(
             error_code=ByokErrorCode.AI_MODEL_NOT_FOUND,
-            message="Requested AI model was not found.",
+            message="Requested AI model was not found or has been deprecated.",
             http_status=404,
             retryable=False,
             api_key_to_redact=api_key,
@@ -518,10 +665,7 @@ class ByokOpenAiCompatibleClient:
         # Auto-retry ONCE without response_format (and temperature if rejected) on HTTP 400
         if resp.status_code == 400:
             err_preview = resp.body.decode("utf-8", errors="replace").lower()
-            is_model_missing = "model_not_found" in err_preview or (
-                "model" in err_preview
-                and ("not found" in err_preview or "does not exist" in err_preview)
-            )
+            is_model_missing = _is_model_missing_or_deprecated_detail(err_preview)
             if not is_model_missing:
                 retry_payload = dict(base_payload)
                 if "temperature" in err_preview:
@@ -611,22 +755,27 @@ class ByokOpenAiCompatibleClient:
             total_tokens=total_tok,
         )
 
-    def list_available_models(
+    def _fetch_and_filter_models(
         self,
         config: ByokLlmConfig,
         *,
         timeout_seconds: float = DEFAULT_BYOK_MODELS_TIMEOUT_SECONDS,
-    ) -> list[str]:
-        """Query the allowlisted provider ``/models`` endpoint and return chat-capable model IDs."""
+    ) -> tuple[list[str], list[str], int]:
+        """Query allowlisted provider ``/models`` and return ``(active_ranked, deprecated_removed, latency_ms)``."""
         models_url = BYOK_PROVIDER_MODELS_ENDPOINTS.get(config.provider)
         if not models_url:
-            return []
+            raise ByokLlmError(
+                error_code=ByokErrorCode.AI_PROVIDER_UNSUPPORTED,
+                message=f"Unsupported AI provider: {config.provider.value}.",
+                api_key_to_redact=config.api_key,
+            )
 
         headers = {
             "Authorization": f"Bearer {config.api_key}",
             "Accept": "application/json",
             "User-Agent": "CareerMemory-BYOK/1.0",
         }
+        t0 = time.perf_counter()
         resp = self._send(
             url=models_url,
             headers=headers,
@@ -634,27 +783,42 @@ class ByokOpenAiCompatibleClient:
             timeout_seconds=timeout_seconds,
             api_key=config.api_key,
         )
+        latency_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+
         if resp.status_code < 200 or resp.status_code >= 300:
-            return []
+            raise _classify_http_error(resp.status_code, resp.body, api_key=config.api_key)
 
         try:
             payload = json.loads(resp.body.decode("utf-8", errors="replace"))
-        except ValueError:
-            return []
+        except ValueError as exc:
+            raise ByokLlmError(
+                error_code=ByokErrorCode.AI_RESPONSE_INVALID,
+                message="AI provider models endpoint returned non-JSON response.",
+                api_key_to_redact=config.api_key,
+            ) from exc
         if not isinstance(payload, Mapping):
-            return []
+            raise ByokLlmError(
+                error_code=ByokErrorCode.AI_RESPONSE_INVALID,
+                message="AI provider models endpoint returned non-object payload.",
+                api_key_to_redact=config.api_key,
+            )
 
         raw_items = payload.get("data")
         if not isinstance(raw_items, list):
             raw_items = payload.get("models")
         if not isinstance(raw_items, list):
-            return []
+            return [], [], latency_ms
 
         seen: set[str] = set()
+        seen_deprecated: set[str] = set()
         candidates: list[str] = []
+        deprecated_removed: list[str] = []
+
         for entry in raw_items:
             raw_id: Any = None
+            entry_map: Mapping[str, Any] | None = None
             if isinstance(entry, Mapping):
+                entry_map = entry
                 raw_id = entry.get("id") or entry.get("name")
             elif isinstance(entry, str):
                 raw_id = entry
@@ -670,30 +834,129 @@ class ByokOpenAiCompatibleClient:
             lower = cleaned.lower()
             if any(substr in lower for substr in _NON_CHAT_MODEL_SUBSTRINGS):
                 continue
+            if entry_map is not None and _is_entry_non_chat_by_metadata(entry_map):
+                continue
+
+            is_deprecated = is_known_deprecated_model(config.provider, cleaned) or (
+                entry_map is not None and _is_entry_deprecated_or_inactive(entry_map)
+            )
+            if is_deprecated:
+                if cleaned not in seen_deprecated:
+                    seen_deprecated.add(cleaned)
+                    deprecated_removed.append(cleaned)
+                continue
+
             if cleaned in seen:
                 continue
             seen.add(cleaned)
             candidates.append(cleaned)
 
-        if config.provider is ByokProvider.GEMINI:
-            candidates.sort(
-                key=lambda m: (
-                    0 if m.lower().startswith("gemini-") else 1,
-                    0 if "flash" in m.lower() else 1,
-                    1 if ("preview" in m.lower() or "exp" in m.lower()) else 0,
-                )
+        ranked = _rank_discovered_models(config.provider, candidates)
+        return ranked, deprecated_removed, latency_ms
+
+    def list_available_models(
+        self,
+        config: ByokLlmConfig,
+        *,
+        timeout_seconds: float = DEFAULT_BYOK_MODELS_TIMEOUT_SECONDS,
+    ) -> list[str]:
+        """Query the allowlisted provider ``/models`` endpoint and return active chat-capable model IDs."""
+        try:
+            ranked, _, _ = self._fetch_and_filter_models(
+                config, timeout_seconds=timeout_seconds
             )
-        elif config.provider is ByokProvider.OPENAI:
-            candidates.sort(
-                key=lambda m: (
-                    0
-                    if m.lower().startswith(("gpt-4.1", "gpt-4o", "gpt-5", "o4-", "o3-"))
-                    else 1,
-                    1 if re.search(r"-202\d-", m) else 0,
-                )
+        except Exception:  # noqa: BLE001
+            return []
+        return ranked[:_MAX_DISCOVERED_MODELS]
+
+    def discover_models_report(
+        self,
+        config: ByokLlmConfig,
+        *,
+        current_model: str | None = None,
+        timeout_seconds: float = DEFAULT_BYOK_MODELS_TIMEOUT_SECONDS,
+    ) -> AiConnectionModelsResponse:
+        """Fetch live models from provider, strip deprecated/non-chat entries, and evaluate current model."""
+        requested_model = (current_model or "").strip() or None
+        fallback_models = list(BYOK_PROVIDER_PRESET_MODELS.get(config.provider, ()))
+        fallback_default = BYOK_PROVIDER_DEFAULT_MODELS[config.provider]
+        t0 = time.perf_counter()
+
+        try:
+            ranked, deprecated_removed, latency_ms = self._fetch_and_filter_models(
+                config, timeout_seconds=timeout_seconds
+            )
+        except ByokLlmError as exc:
+            elapsed_ms = max(0, int(round((time.perf_counter() - t0) * 1000.0)))
+            safe_detail = redact_byok_secrets(exc.message, api_key=config.api_key).strip()
+            safe_msg = _ERROR_MESSAGES_KO.get(exc.error_code, safe_detail)
+            if exc.error_code is ByokErrorCode.AI_UPSTREAM_ERROR and safe_detail:
+                safe_msg = f"{safe_msg} ({safe_detail[:140]})"
+            return AiConnectionModelsResponse(
+                ok=False,
+                provider=config.provider.value,
+                models=fallback_models,
+                default_model=fallback_default,
+                deprecated_removed=[],
+                current_model=requested_model,
+                current_model_available=None,
+                recommended_model=fallback_default,
+                source="fallback",
+                latency_ms=elapsed_ms,
+                error_code=exc.error_code.value,
+                message=safe_msg,
             )
 
-        return candidates[:_MAX_DISCOVERED_MODELS]
+        if not ranked:
+            return AiConnectionModelsResponse(
+                ok=True,
+                provider=config.provider.value,
+                models=fallback_models,
+                default_model=fallback_default,
+                deprecated_removed=deprecated_removed[:20],
+                current_model=requested_model,
+                current_model_available=None,
+                recommended_model=fallback_default,
+                source="fallback",
+                latency_ms=latency_ms,
+                error_code=None,
+                message="공급자에서 활성 채팅 모델을 찾지 못해 기본 추천 목록을 표시합니다.",
+            )
+
+        active_set = set(ranked)
+        displayed = ranked[:_MAX_DISCOVERED_MODELS]
+        current_available: bool | None = None
+        if requested_model is not None:
+            current_available = requested_model in active_set
+            if current_available and requested_model not in displayed:
+                displayed = [*displayed[:-1], requested_model]
+            elif not current_available and requested_model not in deprecated_removed:
+                deprecated_removed = [requested_model, *deprecated_removed]
+
+        recommended = displayed[0]
+        removed_count = len(deprecated_removed)
+        if removed_count > 0:
+            msg = (
+                f"실시간 사용 가능한 모델 {len(displayed)}개를 불러왔습니다. "
+                f"(중단·비추천 모델 {removed_count}건 자동 제외)"
+            )
+        else:
+            msg = f"실시간 사용 가능한 모델 {len(displayed)}개를 불러왔습니다."
+
+        return AiConnectionModelsResponse(
+            ok=True,
+            provider=config.provider.value,
+            models=displayed,
+            default_model=recommended,
+            deprecated_removed=deprecated_removed[:20],
+            current_model=requested_model,
+            current_model_available=current_available,
+            recommended_model=recommended,
+            source="live",
+            latency_ms=latency_ms,
+            error_code=None,
+            message=msg,
+        )
 
     def test_connection(
         self,
@@ -729,22 +992,25 @@ class ByokOpenAiCompatibleClient:
                 if exc.http_status == 503:
                     safe_msg = (
                         "AI 공급자 서버가 일시적으로 혼잡합니다(HTTP 503). "
-                        "잠시 후 다시 시도하거나 다른 모델(예: gemini-3.5-flash-lite)을 선택해 주세요."
+                        "잠시 후 다시 시도하거나 아래 사용 가능한 다른 모델을 선택해 주세요."
                     )
                 elif safe_detail:
                     safe_msg = f"{safe_msg} ({safe_detail[:180]})"
             elif exc.error_code is ByokErrorCode.AI_RESPONSE_INVALID and safe_detail:
                 safe_msg = f"{safe_msg} ({safe_detail[:140]})"
             discovered: list[str] = []
-            if exc.error_code is ByokErrorCode.AI_MODEL_NOT_FOUND:
+            if (
+                exc.error_code is ByokErrorCode.AI_MODEL_NOT_FOUND
+                or (exc.error_code is ByokErrorCode.AI_UPSTREAM_ERROR and exc.http_status == 503)
+            ):
                 try:
                     discovered = self.list_available_models(config)
                 except Exception:  # noqa: BLE001
                     discovered = []
-                if discovered:
+                if exc.error_code is ByokErrorCode.AI_MODEL_NOT_FOUND and discovered:
                     safe_msg = (
-                        f"요청한 모델({config.model})을 찾을 수 없습니다. "
-                        "아래 사용 가능한 모델 중 하나를 선택해 주세요."
+                        f"요청한 모델({config.model})을 찾을 수 없거나 지원이 종료되었습니다. "
+                        "아래 사용 가능한 최신 모델 중 하나를 선택해 주세요."
                     )
             return AiConnectionTestResponse(
                 ok=False,

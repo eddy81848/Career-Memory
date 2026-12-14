@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Callable
 
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from career_memory_api.authz import (
@@ -178,7 +179,8 @@ def create_sync_runs_router(
         except ValueError:
             raise SyncRunApiError(status_code=422) from None
 
-        receipt = service.create_initial_import(
+        receipt = await run_in_threadpool(
+            service.create_initial_import,
             access,
             idempotency_key=idem_key,
             request_payload=body,
@@ -240,7 +242,8 @@ def create_sync_runs_router(
         except ValueError:
             raise SyncRunApiError(status_code=422) from None
 
-        receipt = service.retry_sync_run(
+        receipt = await run_in_threadpool(
+            service.retry_sync_run,
             access,
             run_id=id,
             idempotency_key=idem_key,

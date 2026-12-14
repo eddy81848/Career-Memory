@@ -110,11 +110,16 @@ def test_pool_config_refuses_privileged_roles_and_enforces_caps_and_tls() -> Non
                 database_url=f"postgresql://{bad_role}:pw@db.example.supabase.co:6543/postgres?sslmode=verify-full",
             )
 
-    # max_size cap > 4 must fail
+    # max_size cap > 6 must fail (Supabase Free Nano: 2*6 + 1*2 = 14 <= 15 backend pool slots)
+    ok_cfg = HostedDbPoolConfig(
+        database_url="postgresql://cm_api_app.ref:pw@db.example.supabase.co:6543/postgres?sslmode=verify-full",
+        max_size=6,
+    )
+    assert ok_cfg.max_size == 6
     with pytest.raises(HostedConfigurationError):
         HostedDbPoolConfig(
             database_url="postgresql://cm_api_app.ref:pw@db.example.supabase.co:6543/postgres?sslmode=verify-full",
-            max_size=5,
+            max_size=7,
         )
 
     # Missing TLS sslmode must fail when require_tls=True
@@ -159,27 +164,27 @@ def test_pooler_zero_prepared_statements_cross_workspace_rollback_and_role_guard
                     """
                 )
 
-        # 1. Run migration_runner (first run applies all 8 migrations + revokes anon/authenticated)
+        # 1. Run migration_runner (first run applies all 9 migrations + revokes anon/authenticated)
         first_report = run_staging_migrations(
             admin_dsn,
             migrations_dir=MIGRATIONS_DIR,
             allow_insecure_local_test=True,
         )
-        assert len(first_report.applied_migrations) == 8
+        assert len(first_report.applied_migrations) == 9
         assert first_report.skipped_already_applied == ()
         assert set(first_report.revoked_supabase_data_api_roles) == {"anon", "authenticated"}
         assert first_report.audit.passed is True
         assert first_report.audit.public_table_count == 46
         assert first_report.audit.supabase_data_api_leaks == ()
 
-        # 2. Idempotent re-apply skips all 8 migrations & preserves 0 catalog drift!
+        # 2. Idempotent re-apply skips all 9 migrations & preserves 0 catalog drift!
         second_report = run_staging_migrations(
             admin_dsn,
             migrations_dir=MIGRATIONS_DIR,
             allow_insecure_local_test=True,
         )
         assert second_report.applied_migrations == ()
-        assert len(second_report.skipped_already_applied) == 8
+        assert len(second_report.skipped_already_applied) == 9
         assert second_report.audit.passed is True
 
         expected_catalog = json.loads(EXPECTED_CATALOG_PATH.read_text(encoding="utf-8"))

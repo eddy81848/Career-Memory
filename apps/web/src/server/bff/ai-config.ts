@@ -43,35 +43,42 @@ export const AI_PROVIDER_PRESETS: readonly AiProviderPreset[] = [
     provider: "gemini",
     label: "Google Gemini (AI Studio)",
     default_model: "gemini-3.5-flash-lite",
-    models: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"],
+    models: [
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+      "gemini-3.8-flash",
+    ],
     free_tier_hint: "분당 25만 토큰 · 한국어·JSON 안정성 최상",
   },
   {
     provider: "groq",
     label: "Groq",
-    default_model: "llama-3.3-70b-versatile",
-    models: [
-      "llama-3.3-70b-versatile",
-      "openai/gpt-oss-120b",
-      "llama-3.1-8b-instant",
-    ],
+    default_model: "openai/gpt-oss-120b",
+    models: ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
     free_tier_hint: "일 1,000회 · 초고속 응답",
   },
   {
     provider: "cerebras",
     label: "Cerebras",
     default_model: "gpt-oss-120b",
-    models: ["gpt-oss-120b", "qwen-3.8-27b"],
+    models: ["gpt-oss-120b", "qwen-3.8-27b", "inkling-2-small"],
     free_tier_hint: "일 100만 토큰 · 초고속 추론",
   },
   {
     provider: "openai",
     label: "OpenAI",
-    default_model: "gpt-4.1-mini",
-    models: ["gpt-4.1-mini", "gpt-4o-mini"],
+    default_model: "gpt-6-luna",
+    models: ["gpt-6-luna", "gpt-6.2-sol"],
     free_tier_hint: "OpenAI Platform API 키 사용",
   },
 ] as const;
+
+export function getAiProviderPreset(provider: AiProviderId): AiProviderPreset {
+  return (
+    AI_PROVIDER_PRESETS.find((preset) => preset.provider === provider) ??
+    AI_PROVIDER_PRESETS[0]
+  );
+}
 
 export interface AiConfigStatusPayload {
   configured: boolean;
@@ -88,7 +95,8 @@ export type SaveAiConfigValidationResult =
       ok: true;
       provider: AiProviderId;
       model: string;
-      apiKey: string;
+      apiKey: string | null;
+      useSavedKey: boolean;
       consentAcknowledged: true;
       verifyBeforeSave: boolean;
     }
@@ -182,16 +190,19 @@ export function validateSaveAiConfigInput(
   }
 
   const rawApiKey = typeof raw.api_key === "string" ? raw.api_key.trim() : "";
-  if (
-    rawApiKey.length < AI_API_KEY_MIN_LENGTH ||
-    rawApiKey.length > AI_API_KEY_MAX_LENGTH ||
-    /\s/.test(rawApiKey)
-  ) {
-    return {
-      ok: false,
-      error_code: "INVALID_AI_API_KEY",
-      message: "API 키 형식이 올바르지 않습니다.",
-    };
+  const useSavedKey = raw.use_saved_key === true && rawApiKey.length === 0;
+  if (!useSavedKey) {
+    if (
+      rawApiKey.length < AI_API_KEY_MIN_LENGTH ||
+      rawApiKey.length > AI_API_KEY_MAX_LENGTH ||
+      /\s/.test(rawApiKey)
+    ) {
+      return {
+        ok: false,
+        error_code: "INVALID_AI_API_KEY",
+        message: "API 키 형식이 올바르지 않습니다.",
+      };
+    }
   }
 
   const verifyBeforeSave = raw.verify_before_save !== false;
@@ -200,7 +211,8 @@ export function validateSaveAiConfigInput(
     ok: true,
     provider: rawProvider,
     model: rawModel,
-    apiKey: rawApiKey,
+    apiKey: useSavedKey ? null : rawApiKey,
+    useSavedKey,
     consentAcknowledged: true,
     verifyBeforeSave,
   };

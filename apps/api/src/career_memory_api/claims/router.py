@@ -296,7 +296,7 @@ def create_claims_router(
             503: {"model": ErrorEnvelope, "description": "AUTH_VERIFICATION_UNAVAILABLE."},
         },
     )
-    async def list_claims_route(
+    def list_claims_route(
         request: Request,
         response: Response,
         event_id: Annotated[str | None, Query(description="Optional WorkEvent UUID filter.")] = None,
@@ -450,7 +450,7 @@ def create_claims_router(
             422: {"model": ErrorEnvelope, "description": "PROHIBITED_PROJECT_ID_SCOPE."},
         },
     )
-    async def get_claim_detail_route(
+    def get_claim_detail_route(
         claim_id: str,
         request: Request,
         response: Response,
@@ -476,7 +476,7 @@ def create_claims_router(
             422: {"model": ErrorEnvelope, "description": "PROHIBITED_PROJECT_ID_SCOPE."},
         },
     )
-    async def get_claim_supports_route(
+    def get_claim_supports_route(
         claim_id: str,
         request: Request,
         response: Response,
@@ -546,7 +546,8 @@ def create_claims_router(
             ) from exc
 
         request_id = _resolve_request_id(request)
-        result = bound_service.revalidate_claim_version(
+        result = await run_in_threadpool(
+            bound_service.revalidate_claim_version,
             access,
             claim_id=claim_id,
             idempotency_key=normalized_key,
@@ -614,7 +615,8 @@ def create_claims_router(
             ) from exc
 
         request_id = _resolve_request_id(request)
-        result = bound_service.approve_claim_action(
+        result = await run_in_threadpool(
+            bound_service.approve_claim_action,
             access,
             claim_id=claim_id,
             idempotency_key=normalized_key,
@@ -681,7 +683,8 @@ def create_claims_router(
             ) from exc
 
         request_id = _resolve_request_id(request)
-        result = bound_service.reject_claim_action(
+        result = await run_in_threadpool(
+            bound_service.reject_claim_action,
             access,
             claim_id=claim_id,
             idempotency_key=normalized_key,

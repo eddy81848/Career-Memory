@@ -123,9 +123,13 @@ class HostedDbPoolConfig:
             raise HostedConfigurationError("database_url must be a non-empty string.")
         if self.min_size < 0:
             raise HostedConfigurationError("min_size must be >= 0.")
-        if not (1 <= self.max_size <= 4):
+        # Supabase Free Tier (Nano compute) Supavisor :6543 budget:
+        # 200 max pooled clients / 15 default backend PG pool slots.
+        # With OD-015 Cloud Run caps (cm-api max-instances=2, cm-worker max-instances=1, worker<=2):
+        # 2 * 6 + 1 * 2 = 14 <= 15 backend slots at 100% simultaneous peak!
+        if not (1 <= self.max_size <= 6):
             raise HostedConfigurationError(
-                f"max_size must be between 1 and 4 for Supabase Free Supavisor safety (got {self.max_size})."
+                f"max_size must be between 1 and 6 for Supabase Free Supavisor safety (got {self.max_size})."
             )
         if self.min_size > self.max_size:
             raise HostedConfigurationError("min_size must be <= max_size.")
@@ -256,7 +260,7 @@ class HostedApiServiceConfig:
                 "API_DATABASE_URL or DATABASE_URL must be set for hosted API service."
             )
         allow_insecure = _parse_bool_env("CAREER_MEMORY_ALLOW_INSECURE_LOCAL_TEST", False)
-        max_pool = int(os.environ.get("CAREER_MEMORY_DB_MAX_POOL_SIZE", "4"))
+        max_pool = int(os.environ.get("CAREER_MEMORY_DB_MAX_POOL_SIZE", "6"))
         min_pool = int(os.environ.get("CAREER_MEMORY_DB_MIN_POOL_SIZE", "0"))
         stmt_timeout_ms = int(os.environ.get("CAREER_MEMORY_DB_STATEMENT_TIMEOUT_MS", "10000"))
         lock_timeout_ms = int(os.environ.get("CAREER_MEMORY_DB_LOCK_TIMEOUT_MS", "3000"))

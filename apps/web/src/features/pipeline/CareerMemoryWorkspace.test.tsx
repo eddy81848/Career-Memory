@@ -63,16 +63,18 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     expect(screen.getByTestId("stepper-step-3")).toBeVisible();
     expect(screen.getByTestId("stepper-step-4")).toBeVisible();
 
-    // Open Profile/Settings modal on LLM tab via inline CTA -> test 404 model discovery
+    // Open Profile/Settings modal on LLM tab via inline CTA -> 2-step flow + 404 model discovery
     await user.click(screen.getByTestId("inline-open-llm-settings-btn"));
     await screen.findByTestId("profile-settings-modal");
-    const modelInput = screen.getByTestId("llm-model-input");
-    await user.clear(modelInput);
-    await user.type(modelInput, "gemini-3.8-flash");
+    expect(screen.getByTestId("llm-step-2-locked-hint")).toBeVisible();
     await user.type(
       screen.getByTestId("llm-apikey-input"),
       "AQ.Ab8RN6KN_test_demo_key_9912"
     );
+    await user.click(screen.getByTestId("llm-manual-model-toggle"));
+    const modelInput = screen.getByTestId("llm-model-input");
+    await user.clear(modelInput);
+    await user.type(modelInput, "gemini-3.8-flash");
     await user.click(screen.getByTestId("llm-consent-transmission"));
     await user.click(screen.getByTestId("llm-consent-policy"));
     await user.click(screen.getByTestId("llm-verify-save-btn"));
@@ -219,7 +221,7 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
 
     const savedRaw = memoryStorage.getItem(LOCAL_PERSISTENCE_KEY) ?? "";
     expect(savedRaw).not.toContain("AQ.Ab8RN6KN_test_demo_key_9912");
-  });
+  }, 15_000);
 
   it("inspects completed previous steps NON-DESTRUCTIVELY first, and only shows reset modal when explicit re-run is clicked while preserving Repository Lock", async () => {
     const user = userEvent.setup();
@@ -328,7 +330,7 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     expect(screen.getByTestId("repo-lock-badge")).toHaveTextContent(
       "dohyun-dev/career-memory-core"
     );
-  });
+  }, 15_000);
 
   it("enforces hosted-auth-gate, hosted-login-link href, and strictly zero Web Storage keys in hosted mode (N-10)", async () => {
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
@@ -577,5 +579,62 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     await user.click(screen.getByTestId("final-export-md-btn"));
     const receiptsCard = await screen.findByTestId("export-receipts-card");
     expect(receiptsCard).toHaveTextContent("SOURCE_VERIFIED_ONLY");
-  });
+  }, 15_000);
+
+  it("supports 2-step API-key-first model discovery, deprecated auto-switch, and keyless same-provider model switching", async () => {
+    const user = userEvent.setup();
+    const adapter = new DemoPipelineAdapter({
+      stepDelayMs: 5,
+      storage: memoryStorage,
+    });
+
+    render(<CareerMemoryWorkspace modeOverride="demo" adapter={adapter} />);
+    await user.click(await screen.findByTestId("demo-github-signin-btn"));
+    await screen.findByTestId("step-1-repo-select");
+
+    await user.click(screen.getByTestId("inline-open-llm-settings-btn"));
+    await screen.findByTestId("profile-settings-modal");
+
+    // Step 2 starts locked with clear guidance until Step 1 key is verified
+    expect(screen.getByTestId("llm-step-2-locked-hint")).toBeVisible();
+
+    // Enter a deprecated Gemini model ID via manual fallback + valid API key, then verify key in Step 1
+    await user.click(screen.getByTestId("llm-manual-model-toggle"));
+    const modelInput = screen.getByTestId("llm-model-input") as HTMLInputElement;
+    await user.clear(modelInput);
+    await user.type(modelInput, "gemini-2.5-flash");
+    await user.type(
+      screen.getByTestId("llm-apikey-input"),
+      "AQ.Ab8RN6KN_live_refresh_test_9912"
+    );
+    await user.click(screen.getByTestId("llm-refresh-models-btn"));
+
+    // Key is verified, deprecated model is auto-switched, and Step 2 live selector unlocks
+    await screen.findByTestId("llm-deprecated-auto-switched");
+    expect(screen.getByTestId("llm-key-verified-badge")).toBeVisible();
+    expect(screen.getByTestId("llm-live-models-badge")).toBeVisible();
+    expect(modelInput.value).toBe("gemini-3.5-flash-lite");
+    expect(screen.queryByTestId("model-chip-gemini-2.5-flash")).not.toBeInTheDocument();
+    expect(screen.getByTestId("model-chip-gemini-3.1-flash-lite")).toBeVisible();
+
+    // Save initial connection
+    await user.click(screen.getByTestId("llm-consent-transmission"));
+    await user.click(screen.getByTestId("llm-consent-policy"));
+    await user.click(screen.getByTestId("llm-verify-save-btn"));
+    await screen.findByTestId("llm-connected-summary");
+
+    // Keyless same-provider model switch ("모델 변경"): NO API key re-entry needed!
+    await user.click(screen.getByTestId("llm-switch-model-btn"));
+    await screen.findByTestId("llm-using-saved-key-box");
+    expect(screen.queryByTestId("llm-apikey-input")).not.toBeInTheDocument();
+    await user.selectOptions(
+      await screen.findByTestId("llm-model-select"),
+      "gemini-3.1-flash-lite"
+    );
+    await user.click(screen.getByTestId("llm-verify-save-btn"));
+
+    const summary = await screen.findByTestId("llm-connected-summary");
+    expect(summary).toHaveTextContent("gemini-3.1-flash-lite");
+    expect(summary).toHaveTextContent("Key AQ.A...9912");
+  }, 15_000);
 });

@@ -279,6 +279,7 @@ class PostgresSyncRunService:
                     ):
                         raise SyncRunApiError(status_code=404, code="RESOURCE_NOT_FOUND")
 
+                    limit_rows = max(10, len(unreadable_run_ids) + 1)
                     cur.execute(
                         f"""
                         SELECT {_SYNC_RUN_COLUMNS}
@@ -289,8 +290,9 @@ class PostgresSyncRunService:
                             CASE WHEN status IN ('PENDING', 'RUNNING') THEN 0 ELSE 1 END ASC,
                             last_terminal_transition_at DESC NULLS LAST,
                             created_at DESC
+                        LIMIT %s
                         """,
-                        (access.workspace_id, resource_uuid),
+                        (access.workspace_id, resource_uuid, limit_rows),
                     )
                     selected = next(
                         (r for r in cur.fetchall() if str(r[0]) not in unreadable_run_ids),

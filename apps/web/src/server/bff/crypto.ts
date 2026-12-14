@@ -90,8 +90,16 @@ function assertValidSecret(secret: string): void {
   }
 }
 
+const DERIVED_KEY_CACHE_MAX = 64;
+const derivedKeyCache = new Map<string, Buffer>();
+
 function deriveKey(secret: string, info: Buffer): Buffer {
   assertValidSecret(secret);
+  const cacheKey = `${info.toString("utf8")}\0${secret}`;
+  const cached = derivedKeyCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
   const derived = crypto.hkdfSync(
     "sha256",
     Buffer.from(secret, "utf8"),
@@ -99,7 +107,13 @@ function deriveKey(secret: string, info: Buffer): Buffer {
     info,
     32
   );
-  return Buffer.from(derived);
+  const buf = Buffer.from(derived);
+  if (derivedKeyCache.size >= DERIVED_KEY_CACHE_MAX) {
+    const oldest = derivedKeyCache.keys().next().value;
+    if (oldest !== undefined) derivedKeyCache.delete(oldest);
+  }
+  derivedKeyCache.set(cacheKey, buf);
+  return buf;
 }
 
 export function encryptEnvelope<T extends object>(

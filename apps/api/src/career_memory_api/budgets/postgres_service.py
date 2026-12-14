@@ -207,16 +207,19 @@ class PostgresQuotaBudgetService:
         *,
         source_resource_id: str | None = None,
     ) -> QuotaStatusResponse:
-        """Read current workspace quota meters, admission state, pause state, and circuit state."""
+        """Read current workspace quota meters, admission state, pause state, and circuit state.
+
+        Strictly read-only (ZERO INSERT writes on GET); synthesizes default zero-usage meters
+        for metrics that have not been written to ``workspace_quota_ledgers`` yet this period.
+        """
         res_uuid = _parse_uuid_or_none(source_resource_id) if source_resource_id else None
         now = self._now_fn()
         period_key = format_period_key(now)
 
         with self._api_connection_factory() as conn:
             with workspace_scoped_transaction(conn, access) as cur:
+                cur.execute("SELECT set_config('transaction_read_only', 'on', true)")
                 self._assert_live_workspace_membership(cur, access)
-                self._ensure_period_ledgers(cur, access.workspace_id, period_key, now)
-                self._ensure_workspace_pause_control(cur, access.workspace_id, now)
                 meters = self._load_meters(cur, access.workspace_id, period_key, for_update=False)
                 pause_state, pause_reason = self._load_effective_pause_state(
                     cur,
@@ -805,7 +808,22 @@ class PostgresQuotaBudgetService:
                 soft_warning_limit=int(soft_lim),
                 hard_cutoff_limit=int(hard_lim),
             )
-        return [by_kind[k] for k in _ORDERED_METRIC_KINDS if k in by_kind]
+        result: list[QuotaMeterItem] = []
+        for kind in _ORDERED_METRIC_KINDS:
+            existing = by_kind.get(kind)
+            if existing is not None:
+                result.append(existing)
+            else:
+                lim = self._policy.limit_for(kind)
+                result.append(
+                    compute_meter_item(
+                        metric_kind=kind,
+                        used_value=0,
+                        soft_warning_limit=lim.soft_warning_limit,
+                        hard_cutoff_limit=lim.hard_cutoff_limit,
+                    )
+                )
+        return result
 
     def _load_effective_pause_state(
         self,

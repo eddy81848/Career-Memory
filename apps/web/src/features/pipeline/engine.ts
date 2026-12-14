@@ -604,6 +604,11 @@ export type PipelineAction =
       nowIso?: string;
     }
   | {
+      type: "CACHE_EXPORT_CONTENT";
+      exportId: string;
+      renderedContent: string;
+    }
+  | {
       type: "REMOVE_EXPORT_RECEIPT";
       exportId: string;
       nowIso?: string;
@@ -1958,6 +1963,17 @@ export function pipelineReducer(
         ...project,
         exportReceipts: [action.receipt, ...project.exportReceipts].slice(0, 10),
         updatedAt: now,
+      }));
+    }
+
+    case "CACHE_EXPORT_CONTENT": {
+      return updateActiveProject(state, (project) => ({
+        ...project,
+        exportReceipts: project.exportReceipts.map((r) =>
+          r.exportId === action.exportId
+            ? { ...r, renderedContent: action.renderedContent }
+            : r
+        ),
       }));
     }
 

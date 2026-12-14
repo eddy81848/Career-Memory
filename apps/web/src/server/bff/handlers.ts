@@ -18,13 +18,19 @@ import {
   type BffConfig,
 } from "@/server/bff/config";
 import {
+  AI_API_KEY_MAX_LENGTH,
+  AI_API_KEY_MIN_LENGTH,
   buildClearAiConfigCookieHeader,
   buildConfiguredAiConfigPayload,
   buildSetAiConfigCookieHeader,
   buildUnconfiguredAiConfigPayload,
+  getAiProviderPreset,
+  isSupportedAiProvider,
+  isValidAiModelName,
   readAiConfigForSession,
   validateSaveAiConfigInput,
   type AiConfigEnvelope,
+  type AiProviderId,
 } from "@/server/bff/ai-config";
 import {
   buildClearPipelineStateCookieHeader,
@@ -124,6 +130,30 @@ function getDefaultSingletons(): {
   };
 }
 
+let cachedProcessEnvSig: string | null = null;
+let cachedProcessEnvConfig: BffConfig | null = null;
+
+function getProcessEnvConfig(): BffConfig {
+  const e = process.env;
+  const sig = [
+    e.SUPABASE_URL ?? "",
+    e.SUPABASE_ANON_KEY ?? "",
+    e.CAREER_MEMORY_API_ORIGIN ?? "",
+    e.CAREER_MEMORY_PUBLIC_WEB_ORIGIN ?? "",
+    e.CAREER_MEMORY_BFF_COOKIE_SECRET ?? "",
+    e.CAREER_MEMORY_ORIGIN_HMAC_SECRET ?? "",
+    e.CAREER_MEMORY_ALLOW_INSECURE_LOCAL_HTTP ?? "",
+    e.NODE_ENV ?? "",
+  ].join("\0");
+  if (cachedProcessEnvConfig && cachedProcessEnvSig === sig) {
+    return cachedProcessEnvConfig;
+  }
+  const loaded = loadBffConfig(e);
+  cachedProcessEnvSig = sig;
+  cachedProcessEnvConfig = loaded;
+  return loaded;
+}
+
 function resolveDeps(deps?: BffDependencies): {
   config: BffConfig;
   fetchImpl: typeof fetch;
@@ -132,7 +162,9 @@ function resolveDeps(deps?: BffDependencies): {
   consumedPkceStates: ConsumedPkceStateStore;
 } {
   const defaults = getDefaultSingletons();
-  const config = deps?.config ?? loadBffConfig(deps?.env ?? process.env);
+  const config =
+    deps?.config ??
+    (deps?.env ? loadBffConfig(deps.env) : getProcessEnvConfig());
   return {
     config,
     fetchImpl: deps?.fetchImpl ?? globalThis.fetch.bind(globalThis),
@@ -753,6 +785,14 @@ export async function handleAuthSession(
     Accept: "application/json",
     "X-Request-ID": requestId,
   };
+  if (
+    activeSession.provider_token &&
+    activeSession.provider_token.trim().length > 0 &&
+    !/\s/.test(activeSession.provider_token.trim())
+  ) {
+    upstreamHeaders[EPHEMERAL_GITHUB_PUBLIC_TOKEN_HEADER] =
+      activeSession.provider_token.trim();
+  }
   if (config.originHmacSecret) {
     upstreamHeaders[ORIGIN_AUTH_HEADER] = signOriginAuthHeader({
       secret: config.originHmacSecret,
@@ -762,9 +802,22 @@ export async function handleAuthSession(
     });
   }
 
+  let sessionUpstreamUrl = `${config.apiOrigin}/v1/session`;
+  try {
+    const incomingEnrich = new URL(request.url).searchParams
+      .get("enrich_github")
+      ?.trim()
+      .toLowerCase();
+    if (incomingEnrich === "cache_only" || incomingEnrich === "none") {
+      sessionUpstreamUrl = `${config.apiOrigin}/v1/session?enrich_github=${incomingEnrich}`;
+    }
+  } catch {
+    // Ignore malformed URL; fall back to base /v1/session
+  }
+
   let backendResp: Response;
   try {
-    backendResp = await fetchImpl(`${config.apiOrigin}/v1/session`, {
+    backendResp = await fetchImpl(sessionUpstreamUrl, {
       method: "GET",
       cache: "no-store",
       headers: upstreamHeaders,
@@ -1040,7 +1093,6 @@ export async function handleBffProxy(
     );
   }
 
-  const respBytes = await upstreamResp.arrayBuffer();
   const respHeaders = buildBasePrivateHeaders();
   for (const name of SAFE_FORWARDED_RESPONSE_HEADERS) {
     const val = upstreamResp.headers.get(name);
@@ -1050,7 +1102,9 @@ export async function handleBffProxy(
   }
 
   // 7. OD010-5 response cookie discipline
+  // Stream non-401 upstream response bodies directly without full arrayBuffer buffering.
   if (upstreamResp.status === 401) {
+    const respBytes = await upstreamResp.arrayBuffer();
     const text = new TextDecoder().decode(respBytes);
     const parsed = parseOptionalJsonObject(text);
     if (extractErrorCode(parsed) === "SESSION_TERMINATED") {
@@ -1061,14 +1115,22 @@ export async function handleBffProxy(
         respHeaders.append("Set-Cookie", cookie);
       }
     }
-  } else {
-    // Includes 503 AUTH_VERIFICATION_UNAVAILABLE: session cookie is preserved (never cleared!)
-    for (const cookie of setCookies) {
-      respHeaders.append("Set-Cookie", cookie);
-    }
+    return new Response(respBytes, {
+      status: upstreamResp.status,
+      headers: respHeaders,
+    });
   }
 
-  return new Response(respBytes, {
+  // Includes 503 AUTH_VERIFICATION_UNAVAILABLE: session cookie is preserved (never cleared!)
+  for (const cookie of setCookies) {
+    respHeaders.append("Set-Cookie", cookie);
+  }
+
+  const streamBody =
+    upstreamResp.body !== null
+      ? upstreamResp.body
+      : await upstreamResp.arrayBuffer();
+  return new Response(streamBody, {
     status: upstreamResp.status,
     headers: respHeaders,
   });
@@ -1190,6 +1252,26 @@ export async function handleSaveAiConfig(
     );
   }
 
+  let effectiveApiKey = validation.apiKey ?? "";
+  if (validation.useSavedKey) {
+    const existingAi = readAiConfigForSession(request, config, session.user_sub);
+    if (!existingAi || existingAi.provider !== validation.provider) {
+      return jsonPrivateResponse(
+        {
+          ok: false,
+          error_code: "SAVED_API_KEY_UNAVAILABLE",
+          message:
+            "저장된 동일 공급자의 API 키를 찾을 수 없습니다. API 키를 새로 입력해 주세요.",
+          latency_ms: null,
+        },
+        400,
+        [],
+        { Vary: AI_CONFIG_VARY }
+      );
+    }
+    effectiveApiKey = existingAi.api_key;
+  }
+
   const now = nowSeconds();
   const refreshOutcome = await refreshCoordinator.ensureFreshSession({
     session,
@@ -1254,7 +1336,7 @@ export async function handleSaveAiConfig(
 
     upstreamHeaders.set(AI_PROVIDER_HEADER, validation.provider);
     upstreamHeaders.set(AI_MODEL_HEADER, validation.model);
-    upstreamHeaders.set(AI_API_KEY_HEADER, validation.apiKey);
+    upstreamHeaders.set(AI_API_KEY_HEADER, effectiveApiKey);
     upstreamHeaders.set(AI_CONSENT_ACK_HEADER, "true");
 
     let upstreamResp: Response;
@@ -1313,7 +1395,7 @@ export async function handleSaveAiConfig(
                 /^[A-Za-z0-9._:/-]+$/.test(m.trim())
             )
             .map((m) => m.trim())
-            .slice(0, 15)
+            .slice(0, 40)
         : [];
 
       return jsonPrivateResponse(
@@ -1338,7 +1420,7 @@ export async function handleSaveAiConfig(
   const envelope: AiConfigEnvelope = {
     provider: validation.provider,
     model: validation.model,
-    api_key: validation.apiKey,
+    api_key: effectiveApiKey,
     consent_acknowledged: true,
     user_sub: activeSession.user_sub,
     updated_at: new Date(now * 1000).toISOString(),
@@ -1351,6 +1433,412 @@ export async function handleSaveAiConfig(
       ok: true,
       ...buildConfiguredAiConfigPayload(envelope),
       latency_ms: latencyMs,
+    },
+    200,
+    setCookies,
+    { Vary: AI_CONFIG_VARY, "X-Request-ID": requestId }
+  );
+}
+
+function sanitizeAiModelIdList(raw: unknown, maxItems = 20): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!isValidAiModelName(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+/**
+ * `POST /auth/ai-config/models` — Discovers live chat-capable models for a
+ * provider via backend `POST /v1/ai-connections/models`, stripping deprecated
+ * or retired models automatically. Uses either a transient `api_key` in the
+ * request body or the user-bound encrypted `cm_ai_cfg` cookie when the provider
+ * matches. NEVER echoes raw API keys.
+ */
+export async function handleListAiModels(
+  request: Request,
+  deps?: BffDependencies
+): Promise<Response> {
+  let resolved: ReturnType<typeof resolveDeps>;
+  try {
+    resolved = resolveDeps(deps);
+  } catch (err) {
+    return handleConfigError(err);
+  }
+  const { config, fetchImpl, nowSeconds, refreshCoordinator } = resolved;
+
+  if (!verifyOriginAndFetchSite(request, config)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Cross-origin or invalid Origin header rejected.",
+      false
+    );
+  }
+
+  const { session, hadCookie } = readSessionFromRequest(request, config);
+  if (!session) {
+    return errorResponse(
+      401,
+      "SESSION_TERMINATED",
+      "Authentication session is missing or invalid.",
+      false,
+      hadCookie ? [buildClearSessionCookieHeader(config)] : []
+    );
+  }
+
+  const providedCsrf = request.headers.get("x-csrf-token");
+  if (!verifySessionCsrfToken(config.cookieSecret, session, providedCsrf)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Missing or invalid X-CSRF-Token header.",
+      false
+    );
+  }
+
+  let rawBodyText = "";
+  try {
+    rawBodyText = await request.text();
+  } catch {
+    return jsonPrivateResponse(
+      {
+        ok: false,
+        provider: null,
+        models: [],
+        default_model: null,
+        deprecated_removed: [],
+        current_model: null,
+        current_model_available: null,
+        recommended_model: null,
+        source: "fallback",
+        latency_ms: 0,
+        error_code: "INVALID_REQUEST_BODY",
+        message: "요청 본문을 읽을 수 없습니다.",
+      },
+      400,
+      [],
+      { Vary: AI_CONFIG_VARY }
+    );
+  }
+
+  const parsedInput = rawBodyText.trim()
+    ? parseOptionalJsonObject(rawBodyText)
+    : {};
+  if (!parsedInput) {
+    return jsonPrivateResponse(
+      {
+        ok: false,
+        provider: null,
+        models: [],
+        default_model: null,
+        deprecated_removed: [],
+        current_model: null,
+        current_model_available: null,
+        recommended_model: null,
+        source: "fallback",
+        latency_ms: 0,
+        error_code: "INVALID_REQUEST_BODY",
+        message: "요청 본문이 올바른 JSON 형식이 아닙니다.",
+      },
+      400,
+      [],
+      { Vary: AI_CONFIG_VARY }
+    );
+  }
+
+  const savedAiConfig = readAiConfigForSession(request, config, session.user_sub);
+  const rawProvider =
+    typeof parsedInput.provider === "string"
+      ? parsedInput.provider.trim().toLowerCase()
+      : savedAiConfig?.provider ?? "";
+  if (!isSupportedAiProvider(rawProvider)) {
+    return jsonPrivateResponse(
+      {
+        ok: false,
+        provider: null,
+        models: [],
+        default_model: null,
+        deprecated_removed: [],
+        current_model: null,
+        current_model_available: null,
+        recommended_model: null,
+        source: "fallback",
+        latency_ms: 0,
+        error_code: "INVALID_AI_PROVIDER",
+        message: "지원하지 않는 AI 제공자입니다.",
+      },
+      400,
+      [],
+      { Vary: AI_CONFIG_VARY }
+    );
+  }
+
+  const provider: AiProviderId = rawProvider;
+  const preset = getAiProviderPreset(provider);
+
+  let requestedModel: string | null = null;
+  if (typeof parsedInput.model === "string" && parsedInput.model.trim()) {
+    const trimmedModel = parsedInput.model.trim();
+    if (!isValidAiModelName(trimmedModel)) {
+      return jsonPrivateResponse(
+        {
+          ok: false,
+          provider,
+          models: [...preset.models],
+          default_model: preset.default_model,
+          deprecated_removed: [],
+          current_model: null,
+          current_model_available: null,
+          recommended_model: preset.default_model,
+          source: "fallback",
+          latency_ms: 0,
+          error_code: "INVALID_AI_MODEL",
+          message: "유효하지 않은 AI 모델 이름입니다.",
+        },
+        400,
+        [],
+        { Vary: AI_CONFIG_VARY }
+      );
+    }
+    requestedModel = trimmedModel;
+  } else if (savedAiConfig && savedAiConfig.provider === provider) {
+    requestedModel = savedAiConfig.model;
+  }
+
+  let effectiveApiKey: string | null = null;
+  if (typeof parsedInput.api_key === "string" && parsedInput.api_key.trim()) {
+    const trimmedKey = parsedInput.api_key.trim();
+    if (
+      trimmedKey.length < AI_API_KEY_MIN_LENGTH ||
+      trimmedKey.length > AI_API_KEY_MAX_LENGTH ||
+      /\s/.test(trimmedKey)
+    ) {
+      return jsonPrivateResponse(
+        {
+          ok: false,
+          provider,
+          models: [...preset.models],
+          default_model: preset.default_model,
+          deprecated_removed: [],
+          current_model: requestedModel,
+          current_model_available: null,
+          recommended_model: preset.default_model,
+          source: "fallback",
+          latency_ms: 0,
+          error_code: "INVALID_AI_API_KEY",
+          message: "API 키 형식이 올바르지 않습니다.",
+        },
+        400,
+        [],
+        { Vary: AI_CONFIG_VARY }
+      );
+    }
+    effectiveApiKey = trimmedKey;
+  } else if (savedAiConfig && savedAiConfig.provider === provider) {
+    effectiveApiKey = savedAiConfig.api_key;
+  }
+
+  // Graceful fallback when user hasn't entered or saved an API key for this provider yet.
+  if (!effectiveApiKey) {
+    return jsonPrivateResponse(
+      {
+        ok: true,
+        provider,
+        models: [...preset.models],
+        default_model: preset.default_model,
+        deprecated_removed: [],
+        current_model: requestedModel,
+        current_model_available: null,
+        recommended_model: preset.default_model,
+        source: "fallback",
+        latency_ms: 0,
+        error_code: null,
+        message:
+          "API 키를 입력하면 공급자에서 실시간 사용 가능한 최신 모델 목록을 자동으로 조회합니다.",
+      },
+      200,
+      [],
+      { Vary: AI_CONFIG_VARY }
+    );
+  }
+
+  const now = nowSeconds();
+  const refreshOutcome = await refreshCoordinator.ensureFreshSession({
+    session,
+    config,
+    fetchImpl,
+    nowSeconds: now,
+  });
+
+  if (refreshOutcome.status === "expired") {
+    refreshCoordinator.clearSession(session.session_id);
+    return errorResponse(
+      401,
+      "SESSION_TERMINATED",
+      "Session expired. Please sign in again.",
+      false,
+      [buildClearSessionCookieHeader(config)]
+    );
+  }
+
+  if (refreshOutcome.status === "unavailable") {
+    return errorResponse(
+      503,
+      "AUTH_VERIFICATION_UNAVAILABLE",
+      "Authentication verification is temporarily unavailable.",
+      true
+    );
+  }
+
+  const activeSession = refreshOutcome.session;
+  const setCookies = refreshOutcome.rotated
+    ? [buildSetSessionCookieHeader(activeSession, config)]
+    : [];
+
+  const requestId =
+    request.headers.get("x-request-id")?.trim() || crypto.randomUUID();
+  const modelsPathname = "/v1/ai-connections/models";
+  const upstreamHeaders = new Headers();
+  upstreamHeaders.set("Authorization", `Bearer ${activeSession.access_token}`);
+  upstreamHeaders.set("Accept", "application/json");
+  upstreamHeaders.set("Content-Type", "application/json");
+  upstreamHeaders.set("X-Request-ID", requestId);
+
+  const workspaceId = request.headers.get("x-workspace-id")?.trim();
+  if (workspaceId) {
+    upstreamHeaders.set("X-Workspace-ID", workspaceId);
+  }
+
+  if (config.originHmacSecret) {
+    upstreamHeaders.set(
+      ORIGIN_AUTH_HEADER,
+      signOriginAuthHeader({
+        secret: config.originHmacSecret,
+        method: "POST",
+        pathname: modelsPathname,
+        timestampSeconds: now,
+      })
+    );
+  }
+
+  upstreamHeaders.set(AI_PROVIDER_HEADER, provider);
+  upstreamHeaders.set(AI_API_KEY_HEADER, effectiveApiKey);
+  upstreamHeaders.set(AI_CONSENT_ACK_HEADER, "true");
+  if (requestedModel) {
+    upstreamHeaders.set(AI_MODEL_HEADER, requestedModel);
+  }
+
+  let upstreamResp: Response;
+  try {
+    upstreamResp = await fetchImpl(`${config.apiOrigin}${modelsPathname}`, {
+      method: "POST",
+      cache: "no-store",
+      headers: upstreamHeaders,
+      body: "{}",
+    });
+  } catch {
+    return jsonPrivateResponse(
+      {
+        ok: false,
+        provider,
+        models: [...preset.models],
+        default_model: preset.default_model,
+        deprecated_removed: [],
+        current_model: requestedModel,
+        current_model_available: null,
+        recommended_model: preset.default_model,
+        source: "fallback",
+        latency_ms: 0,
+        error_code: "AI_UPSTREAM_ERROR",
+        message: "최신 모델 목록 조회 서버에 연결하지 못했습니다. 기본 추천 모델을 표시합니다.",
+      },
+      502,
+      setCookies,
+      { Vary: AI_CONFIG_VARY, "X-Request-ID": requestId }
+    );
+  }
+
+  const respText = await upstreamResp.text();
+  const data = parseOptionalJsonObject(respText);
+  const sanitizedModels = sanitizeAiModelIdList(data?.models, 40);
+  const sanitizedDeprecated = sanitizeAiModelIdList(data?.deprecated_removed, 40);
+  const effectiveModels =
+    sanitizedModels.length > 0 ? sanitizedModels : [...preset.models];
+  const recommendedModel =
+    typeof data?.recommended_model === "string" &&
+    isValidAiModelName(data.recommended_model.trim())
+      ? data.recommended_model.trim()
+      : effectiveModels[0] ?? preset.default_model;
+  const defaultModel =
+    typeof data?.default_model === "string" &&
+    isValidAiModelName(data.default_model.trim())
+      ? data.default_model.trim()
+      : recommendedModel;
+  const latencyMs =
+    typeof data?.latency_ms === "number" && Number.isFinite(data.latency_ms)
+      ? Math.max(0, Math.round(data.latency_ms))
+      : 0;
+
+  if (!upstreamResp.ok || data?.ok === false) {
+    const errorCode =
+      (typeof data?.error_code === "string" && data.error_code.trim()) ||
+      extractErrorCode(data) ||
+      "AI_UPSTREAM_ERROR";
+    const message =
+      (typeof data?.message === "string" && data.message.trim()) ||
+      "공급자에서 최신 모델 목록을 조회하지 못했습니다. API 키를 확인해 주세요.";
+
+    return jsonPrivateResponse(
+      {
+        ok: false,
+        provider,
+        models: effectiveModels,
+        default_model: defaultModel,
+        deprecated_removed: sanitizedDeprecated,
+        current_model: requestedModel,
+        current_model_available:
+          typeof data?.current_model_available === "boolean"
+            ? data.current_model_available
+            : null,
+        recommended_model: recommendedModel,
+        source: "fallback",
+        latency_ms: latencyMs,
+        error_code: errorCode,
+        message,
+      },
+      upstreamResp.status >= 500 ? 502 : 200,
+      setCookies,
+      { Vary: AI_CONFIG_VARY, "X-Request-ID": requestId }
+    );
+  }
+
+  return jsonPrivateResponse(
+    {
+      ok: true,
+      provider,
+      models: effectiveModels,
+      default_model: defaultModel,
+      deprecated_removed: sanitizedDeprecated,
+      current_model: requestedModel,
+      current_model_available:
+        typeof data?.current_model_available === "boolean"
+          ? data.current_model_available
+          : null,
+      recommended_model: recommendedModel,
+      source: data?.source === "live" ? "live" : "fallback",
+      latency_ms: latencyMs,
+      error_code: null,
+      message:
+        (typeof data?.message === "string" && data.message.trim()) ||
+        `실시간 사용 가능한 모델 ${effectiveModels.length}개를 불러왔습니다.`,
     },
     200,
     setCookies,

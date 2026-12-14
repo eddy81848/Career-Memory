@@ -16,6 +16,7 @@ export const AI_PROXY_ALLOWED_PATHNAMES: ReadonlySet<string> = new Set<string>([
   "/v1/claims/generations",
   "/v1/facts/extractions",
   "/v1/ai-connections/test",
+  "/v1/ai-connections/models",
 ]);
 export const PRIVATE_NO_STORE_CACHE_CONTROL = "private, no-store";
 export const PUBLIC_HEALTH_CACHE_CONTROL = "no-store";

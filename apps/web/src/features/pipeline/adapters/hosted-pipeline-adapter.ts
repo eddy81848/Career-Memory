@@ -1,6 +1,7 @@
 import {
   deleteAiConnectionConfig,
   fetchAiConnectionStatus,
+  fetchLiveAiModels,
   saveAiConnectionConfig,
 } from "@/adapters/ai-connection-client";
 import {
@@ -34,6 +35,7 @@ import type { MemoryOpsAdapter } from "@/adapters/memory-ops-adapter";
 import {
   DEFAULT_AI_PROVIDER_PRESETS,
   type AiProviderId,
+  type FetchAiModelsResult,
   type SaveAiConfigResult,
 } from "@/domain/ai-connection-models";
 import type {
@@ -524,6 +526,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   private eventAdapter: EventReviewAdapter | null = null;
   private claimAdapter: ClaimReviewAdapter | null = null;
   private memoryOpsAdapter: MemoryOpsAdapter | null = null;
+  private activeEventsByRepo = new Map<string, WorkEventSummaryItem[]>();
   private rejectedEventsByRepo = new Map<string, WorkEventSummaryItem[]>();
   private eventIdToRepoId = new Map<string, string>();
   private pipelineState: PipelineStateWirePayload | null = null;
@@ -531,6 +534,69 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   private maxExportTsByRepo = new Map<string, string>();
   private maxClaimTsGlobal: string | null = null;
   private maxExportTsGlobal: string | null = null;
+
+  private toSummaryItem(
+    detail: WorkEventDetailResponse,
+    fallback?: WorkEventSummaryItem
+  ): WorkEventSummaryItem {
+    return {
+      event_id: detail.event_id,
+      workspace_id: detail.workspace_id,
+      source_resource_id:
+        detail.source_resource_id || fallback?.source_resource_id || "",
+      anchor_mode: detail.anchor_mode,
+      status: detail.status,
+      version: detail.version,
+      etag: detail.etag,
+      is_active_top_level: detail.is_active_top_level,
+      title: detail.title,
+      problem: detail.problem,
+      action: detail.action,
+      outcome: detail.outcome,
+      created_by: detail.created_by,
+      occurred_start_at: detail.occurred_start_at,
+      occurred_end_at: detail.occurred_end_at,
+      reviewed_at: detail.reviewed_at,
+      updated_at: detail.updated_at,
+      review_flags: detail.review_flags,
+      allowed_actions: detail.allowed_actions,
+      evidence_count: detail.evidence_count,
+      context_count: detail.context_count,
+      direct_commit_badge:
+        detail.direct_commit_badge ?? fallback?.direct_commit_badge ?? null,
+      composite_summary:
+        detail.composite_summary ?? fallback?.composite_summary ?? null,
+      activity_summary:
+        detail.activity_summary ?? fallback?.activity_summary ?? null,
+      policy_state: detail.policy_state,
+    };
+  }
+
+  private mergeCachedRepoEvents(repoId: string): WorkEventSummaryItem[] {
+    const active = this.activeEventsByRepo.get(repoId) ?? [];
+    const rejected = this.rejectedEventsByRepo.get(repoId) ?? [];
+    const merged: WorkEventSummaryItem[] = [];
+    const seen = new Set<string>();
+    for (const item of [...active, ...rejected]) {
+      if (!seen.has(item.event_id)) {
+        seen.add(item.event_id);
+        this.eventIdToRepoId.set(item.event_id, repoId);
+        merged.push(item);
+      }
+    }
+    return merged;
+  }
+
+  private isEventNotConfirmedError(err: {
+    code?: string;
+    httpStatus?: number;
+  }): boolean {
+    return (
+      err.code === "EVENT_NOT_CONFIRMED" ||
+      err.code === "INVALID_STATE_TRANSITION" ||
+      err.httpStatus === 409
+    );
+  }
 
   private recordClaimTimestamp(eventId: string, ts?: string | null): void {
     if (!ts) return;
@@ -564,14 +630,20 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     this.fetchImpl = resolveSafeFetch(options.fetchImpl);
   }
 
-  public async hydrate(): Promise<RuntimeHydrationResult> {
+  public async hydrate(options?: {
+    routePath?: string;
+    signal?: AbortSignal;
+  }): Promise<RuntimeHydrationResult> {
     if (this.mode === "hosted") {
-      return this.hydrateHosted();
+      return this.hydrateHosted(options);
     }
-    return this.hydrateLive();
+    return this.hydrateLive(options);
   }
 
-  private async hydrateHosted(): Promise<RuntimeHydrationResult> {
+  private async hydrateHosted(options?: {
+    routePath?: string;
+    signal?: AbortSignal;
+  }): Promise<RuntimeHydrationResult> {
     // Parallelize independent /auth/session, /auth/ai-config, and /auth/pipeline-state on Wave 1
     const aiStatusPromise = fetchAiConnectionStatus({
       fetchImpl: this.fetchImpl,
@@ -582,8 +654,17 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
     let authRes;
     try {
-      authRes = await fetchHostedAuthSession(this.fetchImpl);
+      authRes = await fetchHostedAuthSession(this.fetchImpl, {
+        fast: true,
+        signal: options?.signal,
+      });
     } catch (err) {
+      if (
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        throw err;
+      }
       if (err instanceof HostedAuthUnavailableError) {
         return {
           authStatus: "auth_unavailable_503",
@@ -722,7 +803,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     this.pipelineState = await pipelineStatePromise;
     const [aiStatus, projects] = await Promise.all([
       aiStatusPromise,
-      this.reconstructProjectsFromServer(repositories),
+      this.reconstructProjectsFromServer(repositories, {
+        routePath: options?.routePath,
+      }),
     ]);
     const llm: LlmConnectionConfig = aiStatus
       ? mapAiStatusToLlmConfig(aiStatus)
@@ -756,7 +839,10 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     };
   }
 
-  private async hydrateLive(): Promise<RuntimeHydrationResult> {
+  private async hydrateLive(options?: {
+    routePath?: string;
+    signal?: AbortSignal;
+  }): Promise<RuntimeHydrationResult> {
     let bootstrap: LocalDevBootstrapResponse;
     try {
       bootstrap = await fetchLocalDevBootstrap(this.fetchImpl);
@@ -817,7 +903,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       .filter((r) => r.status !== "DELETED")
       .map((r) => mapRepoOptionToCandidate(mapBootstrapResourceToPublicOption(r)));
 
-    const projects = await this.reconstructProjectsFromServer(repositories);
+    const projects = await this.reconstructProjectsFromServer(repositories, {
+      routePath: options?.routePath,
+    });
     // Live local PG18 stack uses built-in local deterministic claim generator (no BFF cookie required)
     const llm: LlmConnectionConfig = {
       configured: true,
@@ -883,8 +971,14 @@ export class HostedPipelineAdapter implements PipelineAdapter {
    * Throttles repo event fetches to stay well within EdgeGuard concurrency & rate limits.
    */
   private async reconstructProjectsFromServer(
-    repositories: RepositoryCandidate[]
+    repositories: RepositoryCandidate[],
+    options?: { routePath?: string }
   ): Promise<PipelineProject[]> {
+    // Landing directly on /search (MemoryOps) skips Wave 2 pipeline data until user switches back to pipeline
+    if (options?.routePath === "/search") {
+      return [createNewPipelineProject({ id: "proj_primary", initialStep: 1 })];
+    }
+
     const importedRepos = repositories
       .filter((r) => r.latestImportReady)
       .slice(0, 6);
@@ -892,12 +986,35 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       return [createNewPipelineProject({ id: "proj_primary", initialStep: 1 })];
     }
 
+    const preferredRepoId = this.pipelineState?.active_repo_id;
+    const primaryRepoId =
+      preferredRepoId && importedRepos.some((r) => r.repoId === preferredRepoId)
+        ? preferredRepoId
+        : importedRepos[0].repoId;
+
+    // If every imported repo has an authoritative checkpoint at Step 1 or Step 2,
+    // proposals and exports are not displayed on boot -> skip fetching them on Wave 2.
+    const allReposPinnedAtOrBeforeStep2 = importedRepos.every((repo) => {
+      const entry = this.pipelineState?.repos[repo.repoId];
+      return Boolean(entry && entry.step <= 2);
+    });
+
     const [{ allClaims, claimIdToEventId }, exportsRes, repoEventLists] =
       await Promise.all([
-        this.fetchAllWorkspaceClaims(8),
-        this.claimAdapter.listExports().catch(() => null),
-        runWithConcurrency(importedRepos, 2, async (repo) => {
-          const res = await this.refreshWorkEventsSafe(repo.repoId);
+        allReposPinnedAtOrBeforeStep2
+          ? Promise.resolve({
+              allClaims: [] as ClaimSummaryItem[],
+              claimsByEvent: new Map<string, ClaimSummaryItem>(),
+              claimIdToEventId: new Map<string, string>(),
+            })
+          : this.fetchAllWorkspaceClaims(8),
+        allReposPinnedAtOrBeforeStep2
+          ? Promise.resolve(null)
+          : this.claimAdapter.listExports().catch(() => null),
+        runWithConcurrency(importedRepos, 3, async (repo) => {
+          const res = await this.refreshWorkEventsSafe(repo.repoId, {
+            includeRejected: repo.repoId === primaryRepoId,
+          });
           return res.ok ? res.workEvents ?? [] : [];
         }),
       ]);
@@ -1108,6 +1225,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     deleteRepoId?: string;
   }): Promise<{ ok: boolean; error?: string }> {
     if (input.deleteRepoId) {
+      this.activeEventsByRepo.delete(input.deleteRepoId);
       this.rejectedEventsByRepo.delete(input.deleteRepoId);
       this.maxClaimTsByRepo.delete(input.deleteRepoId);
       this.maxExportTsByRepo.delete(input.deleteRepoId);
@@ -1232,6 +1350,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     this.eventAdapter = null;
     this.claimAdapter = null;
     this.memoryOpsAdapter = null;
+    this.activeEventsByRepo.clear();
     this.rejectedEventsByRepo.clear();
     this.eventIdToRepoId.clear();
     this.pipelineState = null;
@@ -1244,19 +1363,63 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   public async saveLlmConfig(input: {
     provider: AiProviderId;
     model: string;
-    apiKey: string;
+    apiKey?: string;
+    useSavedKey?: boolean;
     csrfToken: string | null;
   }): Promise<SaveAiConfigResult> {
     return saveAiConnectionConfig(
       {
         provider: input.provider,
         model: input.model,
-        api_key: input.apiKey,
+        ...(input.useSavedKey
+          ? { use_saved_key: true }
+          : { api_key: input.apiKey ?? "" }),
         consent_acknowledged: true,
         verify_before_save: true,
       },
       {
         csrfToken: input.csrfToken ?? this.csrfToken,
+        workspaceId: this.workspaceId,
+        fetchImpl: this.fetchImpl,
+      }
+    );
+  }
+
+  public async listAvailableAiModels(input: {
+    provider: AiProviderId;
+    apiKey?: string;
+    model?: string;
+    csrfToken?: string | null;
+  }): Promise<FetchAiModelsResult> {
+    if (this.mode !== "hosted") {
+      const preset =
+        DEFAULT_AI_PROVIDER_PRESETS.find((p) => p.provider === input.provider) ??
+        DEFAULT_AI_PROVIDER_PRESETS[0];
+      return {
+        ok: true,
+        provider: input.provider,
+        models: [...preset.models],
+        default_model: preset.default_model,
+        deprecated_removed: [],
+        current_model: input.model?.trim() || null,
+        current_model_available: null,
+        recommended_model: preset.default_model,
+        source: "fallback",
+        latency_ms: 0,
+        error_code: null,
+        message: "로컬 런타임에서는 기본 추천 모델 목록을 표시합니다.",
+      };
+    }
+
+    return fetchLiveAiModels(
+      {
+        provider: input.provider,
+        api_key: input.apiKey,
+        model: input.model,
+      },
+      {
+        csrfToken: input.csrfToken ?? this.csrfToken,
+        workspaceId: this.workspaceId,
         fetchImpl: this.fetchImpl,
       }
     );
@@ -1287,7 +1450,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     if (!this.importAdapter) {
       return { ok: false, error: "저장소 서비스에 연결되지 않았습니다." };
     }
-    const boot = await this.importAdapter.bootstrapSession();
+    const boot = await this.importAdapter.bootstrapSession({
+      skipRecoverLatestRun: true,
+    });
     if (!boot.ok) {
       return { ok: false, error: boot.fault.message };
     }
@@ -1338,9 +1503,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       return { ok: true, items: out };
     };
 
-    const shouldFetchRejected =
-      options?.includeRejected !== false ||
-      !this.rejectedEventsByRepo.has(repoId);
+    const shouldFetchRejected = options?.includeRejected !== false;
 
     const [activeRes, rejectedRes] = await Promise.all([
       collectByStatus("ALL", 5),
@@ -1354,24 +1517,12 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     if (!activeRes.ok) {
       return { ok: false, error: activeRes.error };
     }
+    this.activeEventsByRepo.set(repoId, activeRes.items);
     if (shouldFetchRejected && rejectedRes.ok) {
       this.rejectedEventsByRepo.set(repoId, rejectedRes.items);
     }
 
-    const merged: WorkEventSummaryItem[] = [];
-    const seen = new Set<string>();
-    const rejectedItems = rejectedRes.ok
-      ? rejectedRes.items
-      : this.rejectedEventsByRepo.get(repoId) ?? [];
-    const combined = [...activeRes.items, ...rejectedItems];
-    for (const item of combined) {
-      if (!seen.has(item.event_id)) {
-        seen.add(item.event_id);
-        this.eventIdToRepoId.set(item.event_id, repoId);
-        merged.push(item);
-      }
-    }
-    return { ok: true, workEvents: merged };
+    return { ok: true, workEvents: this.mergeCachedRepoEvents(repoId) };
   }
 
   public async getWorkEventDetail(
@@ -1401,7 +1552,10 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     if (candidates.length === 0) {
       return {
         ok: true,
-        workEvents: await safeRefresh(repoId),
+        workEvents:
+          repoId && this.activeEventsByRepo.has(repoId)
+            ? this.mergeCachedRepoEvents(repoId)
+            : await safeRefresh(repoId),
       };
     }
     const res = await this.eventAdapter.bulkConfirmWorkEvents({
@@ -1410,11 +1564,12 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         expected_version: e.version,
       })),
     });
-    const refreshed = await safeRefresh(repoId);
     if (!res.ok) {
+      const refreshed = await safeRefresh(repoId);
       return { ok: false, workEvents: refreshed, error: res.error.message };
     }
     if (res.data.failed_count > 0) {
+      const refreshed = await safeRefresh(repoId);
       return {
         ok: false,
         workEvents: refreshed,
@@ -1428,6 +1583,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       (r) => r.outcome === "SKIPPED" && Boolean(r.error_code)
     );
     if (blockedSkips.length > 0) {
+      const refreshed = await safeRefresh(repoId);
       return {
         ok: false,
         workEvents: refreshed,
@@ -1442,6 +1598,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       res.data.confirmed_count === 0 &&
       res.data.skipped_count > 0
     ) {
+      const refreshed = await safeRefresh(repoId);
       return {
         ok: false,
         workEvents: refreshed,
@@ -1449,7 +1606,36 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           "정책 제한 또는 이미 처리된 상태로 인해 새로 확정된 작업 단위가 없습니다. 목록을 새로고침했습니다.",
       };
     }
-    return { ok: true, workEvents: refreshed };
+    if (repoId && this.activeEventsByRepo.has(repoId)) {
+      const versionByEventId = new Map<string, number>();
+      for (const item of res.data.results) {
+        if (
+          (item.outcome === "CONFIRMED" || item.outcome === "ALREADY_CONFIRMED") &&
+          typeof item.version === "number"
+        ) {
+          versionByEventId.set(item.event_id, item.version);
+        }
+      }
+      const nowIso = new Date().toISOString();
+      const updatedActive = (this.activeEventsByRepo.get(repoId) ?? []).map(
+        (ev) => {
+          const nextVersion = versionByEventId.get(ev.event_id);
+          if (nextVersion === undefined) return ev;
+          return {
+            ...ev,
+            status: "CONFIRMED" as const,
+            version: nextVersion,
+            etag: `"v${nextVersion}"`,
+            reviewed_at: nowIso,
+            updated_at: nowIso,
+            allowed_actions: ev.allowed_actions.filter((a) => a !== "CONFIRM"),
+          };
+        }
+      );
+      this.activeEventsByRepo.set(repoId, updatedActive);
+      return { ok: true, workEvents: this.mergeCachedRepoEvents(repoId) };
+    }
+    return { ok: true, workEvents: await safeRefresh(repoId) };
   }
 
   public async editWorkEvent(input: {
@@ -1458,8 +1644,14 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     problem: string | null;
     action: string | null;
     outcome: string | null;
-  }): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
+  }): Promise<{
+    ok: boolean;
+    workEvents?: WorkEventSummaryItem[];
+    detail?: WorkEventDetailResponse;
+    error?: string;
+  }> {
     if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
+    const repoId = input.event.source_resource_id;
     const res = await this.eventAdapter.editWorkEvent({
       event_id: input.event.event_id,
       expected_version: input.event.version,
@@ -1468,15 +1660,36 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       action: input.action,
       outcome: input.outcome,
     });
-    const refreshRes = await this.refreshWorkEventsSafe(
-      input.event.source_resource_id,
-      { includeRejected: false }
-    );
-    const refreshed = refreshRes.ok ? refreshRes.workEvents : undefined;
     if (!res.ok) {
-      return { ok: false, workEvents: refreshed, error: res.error.message };
+      const refreshRes = await this.refreshWorkEventsSafe(repoId, {
+        includeRejected: false,
+      });
+      return {
+        ok: false,
+        workEvents: refreshRes.ok ? refreshRes.workEvents : undefined,
+        error: res.error.message,
+      };
     }
-    return { ok: true, workEvents: refreshed };
+    if (this.activeEventsByRepo.has(repoId)) {
+      const patched = this.toSummaryItem(res.data, input.event);
+      const nextActive = (this.activeEventsByRepo.get(repoId) ?? []).map((ev) =>
+        ev.event_id === patched.event_id ? patched : ev
+      );
+      this.activeEventsByRepo.set(repoId, nextActive);
+      return {
+        ok: true,
+        workEvents: this.mergeCachedRepoEvents(repoId),
+        detail: res.data,
+      };
+    }
+    const refreshRes = await this.refreshWorkEventsSafe(repoId, {
+      includeRejected: false,
+    });
+    return {
+      ok: true,
+      workEvents: refreshRes.ok ? refreshRes.workEvents : undefined,
+      detail: res.data,
+    };
   }
 
   public async excludeWorkEvents(
@@ -1500,16 +1713,42 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       };
     }
     let firstError: string | undefined;
+    const rejectedItems: WorkEventSummaryItem[] = [];
     await runWithConcurrency(targets, 3, async (ev) => {
       const res = await this.eventAdapter!.rejectWorkEvent({
         event_id: ev.event_id,
         expected_version: ev.version,
         reason: "USER_EXCLUDED_IN_EVENT_INBOX",
       });
-      if (!res.ok && !firstError) {
-        firstError = res.error.message;
+      if (!res.ok) {
+        if (!firstError) firstError = res.error.message;
+        return;
       }
+      rejectedItems.push(this.toSummaryItem(res.data, ev));
     });
+    if (!firstError && repoId && this.activeEventsByRepo.has(repoId)) {
+      const rejectedIds = new Set(rejectedItems.map((item) => item.event_id));
+      const nextActive = (this.activeEventsByRepo.get(repoId) ?? []).filter(
+        (ev) => !rejectedIds.has(ev.event_id)
+      );
+      const existingRejected = (
+        this.rejectedEventsByRepo.get(repoId) ?? []
+      ).filter((ev) => !rejectedIds.has(ev.event_id));
+      this.activeEventsByRepo.set(repoId, nextActive);
+      this.rejectedEventsByRepo.set(repoId, [
+        ...rejectedItems,
+        ...existingRejected,
+      ]);
+      const merged = this.mergeCachedRepoEvents(repoId);
+      if (compositeSkipped.length > 0) {
+        return {
+          ok: false,
+          workEvents: merged,
+          error: `${targets.length}건 제외 완료 · 병합된 작업(USER_COMPOSITE) ${compositeSkipped.length}건은 '병합 해제' 후 제외할 수 있습니다.`,
+        };
+      }
+      return { ok: true, workEvents: merged };
+    }
     const refreshRes = repoId
       ? await this.refreshWorkEventsSafe(repoId)
       : undefined;
@@ -1536,16 +1775,31 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     const targets = events.filter((e) => e.status === "REJECTED");
     const repoId = events[0]?.source_resource_id;
     let firstError: string | undefined;
+    const reopenedItems: WorkEventSummaryItem[] = [];
     await runWithConcurrency(targets, 3, async (ev) => {
       const res = await this.eventAdapter!.reopenWorkEvent!({
         event_id: ev.event_id,
         expected_version: ev.version,
         reason: "USER_RESTORED_IN_EVENT_INBOX",
       });
-      if (!res.ok && !firstError) {
-        firstError = res.error.message;
+      if (!res.ok) {
+        if (!firstError) firstError = res.error.message;
+        return;
       }
+      reopenedItems.push(this.toSummaryItem(res.data, ev));
     });
+    if (!firstError && repoId && this.activeEventsByRepo.has(repoId)) {
+      const reopenedIds = new Set(reopenedItems.map((item) => item.event_id));
+      const existingActive = (this.activeEventsByRepo.get(repoId) ?? []).filter(
+        (ev) => !reopenedIds.has(ev.event_id)
+      );
+      const nextRejected = (
+        this.rejectedEventsByRepo.get(repoId) ?? []
+      ).filter((ev) => !reopenedIds.has(ev.event_id));
+      this.activeEventsByRepo.set(repoId, [...reopenedItems, ...existingActive]);
+      this.rejectedEventsByRepo.set(repoId, nextRejected);
+      return { ok: true, workEvents: this.mergeCachedRepoEvents(repoId) };
+    }
     const refreshRes = repoId
       ? await this.refreshWorkEventsSafe(repoId)
       : undefined;
@@ -1567,21 +1821,59 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     error?: string;
   }> {
     if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
+    const repoId = input.event.source_resource_id;
     const res = await this.eventAdapter.splitWorkEvent({
       event_id: input.event.event_id,
       expected_version: input.event.version,
       partitions: input.partitions,
       reason: input.reason ?? "User split mixed-purpose event into focused scopes",
     });
-    const refreshRes = await this.refreshWorkEventsSafe(
-      input.event.source_resource_id,
-      { includeRejected: false }
-    );
-    const refreshed = refreshRes.ok ? refreshRes.workEvents : undefined;
     if (!res.ok) {
-      return { ok: false, workEvents: refreshed, error: res.error.message };
+      const refreshRes = await this.refreshWorkEventsSafe(repoId, {
+        includeRejected: false,
+      });
+      return {
+        ok: false,
+        workEvents: refreshRes.ok ? refreshRes.workEvents : undefined,
+        error: res.error.message,
+      };
     }
-    return { ok: true, result: res.data, workEvents: refreshed };
+    if (
+      this.activeEventsByRepo.has(repoId) &&
+      res.data.created_segments.length > 0
+    ) {
+      const segments = res.data.created_segments.map((seg) =>
+        this.toSummaryItem(seg, input.event)
+      );
+      const prevActive = this.activeEventsByRepo.get(repoId) ?? [];
+      const nextActive: WorkEventSummaryItem[] = [];
+      let replaced = false;
+      for (const ev of prevActive) {
+        if (ev.event_id === input.event.event_id) {
+          nextActive.push(...segments);
+          replaced = true;
+        } else {
+          nextActive.push(ev);
+        }
+      }
+      if (!replaced) {
+        nextActive.unshift(...segments);
+      }
+      this.activeEventsByRepo.set(repoId, nextActive);
+      return {
+        ok: true,
+        result: res.data,
+        workEvents: this.mergeCachedRepoEvents(repoId),
+      };
+    }
+    const refreshRes = await this.refreshWorkEventsSafe(repoId, {
+      includeRejected: false,
+    });
+    return {
+      ok: true,
+      result: res.data,
+      workEvents: refreshRes.ok ? refreshRes.workEvents : undefined,
+    };
   }
 
   public async mergeWorkEvents(input: {
@@ -1610,14 +1902,57 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       title: input.title,
       reason: input.reason ?? "User merged related work events into one deliverable",
     });
+    if (!res.ok) {
+      const refreshRes = await this.refreshWorkEventsSafe(repoId, {
+        includeRejected: false,
+      });
+      return {
+        ok: false,
+        workEvents: refreshRes.ok ? refreshRes.workEvents : undefined,
+        error: res.error.message,
+      };
+    }
+    if (this.activeEventsByRepo.has(repoId) && res.data.composite_event) {
+      const compositeItem = this.toSummaryItem(
+        res.data.composite_event,
+        input.members[0]
+      );
+      const superseded = new Set(
+        res.data.superseded_member_ids.length > 0
+          ? res.data.superseded_member_ids
+          : input.members.map((m) => m.event_id)
+      );
+      const prevActive = this.activeEventsByRepo.get(repoId) ?? [];
+      const nextActive: WorkEventSummaryItem[] = [];
+      let inserted = false;
+      for (const ev of prevActive) {
+        if (superseded.has(ev.event_id)) {
+          if (!inserted) {
+            nextActive.push(compositeItem);
+            inserted = true;
+          }
+        } else if (ev.event_id !== compositeItem.event_id) {
+          nextActive.push(ev);
+        }
+      }
+      if (!inserted) {
+        nextActive.unshift(compositeItem);
+      }
+      this.activeEventsByRepo.set(repoId, nextActive);
+      return {
+        ok: true,
+        result: res.data,
+        workEvents: this.mergeCachedRepoEvents(repoId),
+      };
+    }
     const refreshRes = await this.refreshWorkEventsSafe(repoId, {
       includeRejected: false,
     });
-    const refreshed = refreshRes.ok ? refreshRes.workEvents : undefined;
-    if (!res.ok) {
-      return { ok: false, workEvents: refreshed, error: res.error.message };
-    }
-    return { ok: true, result: res.data, workEvents: refreshed };
+    return {
+      ok: true,
+      result: res.data,
+      workEvents: refreshRes.ok ? refreshRes.workEvents : undefined,
+    };
   }
 
   public async dissolveWorkEvent(input: {
@@ -1630,20 +1965,59 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     error?: string;
   }> {
     if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
+    const repoId = input.event.source_resource_id;
     const res = await this.eventAdapter.dissolveWorkEvent({
       event_id: input.event.event_id,
       expected_version: input.event.version,
       reason: input.reason ?? "User dissolved USER_COMPOSITE event",
     });
-    const refreshRes = await this.refreshWorkEventsSafe(
-      input.event.source_resource_id,
-      { includeRejected: false }
-    );
-    const refreshed = refreshRes.ok ? refreshRes.workEvents : undefined;
     if (!res.ok) {
-      return { ok: false, workEvents: refreshed, error: res.error.message };
+      const refreshRes = await this.refreshWorkEventsSafe(repoId, {
+        includeRejected: false,
+      });
+      return {
+        ok: false,
+        workEvents: refreshRes.ok ? refreshRes.workEvents : undefined,
+        error: res.error.message,
+      };
     }
-    return { ok: true, result: res.data, workEvents: refreshed };
+    if (
+      this.activeEventsByRepo.has(repoId) &&
+      res.data.restored_members.length > 0
+    ) {
+      const restored = res.data.restored_members.map((m) =>
+        this.toSummaryItem(m, input.event)
+      );
+      const restoredIds = new Set(restored.map((m) => m.event_id));
+      const prevActive = this.activeEventsByRepo.get(repoId) ?? [];
+      const nextActive: WorkEventSummaryItem[] = [];
+      let replaced = false;
+      for (const ev of prevActive) {
+        if (ev.event_id === input.event.event_id) {
+          nextActive.push(...restored);
+          replaced = true;
+        } else if (!restoredIds.has(ev.event_id)) {
+          nextActive.push(ev);
+        }
+      }
+      if (!replaced) {
+        nextActive.unshift(...restored);
+      }
+      this.activeEventsByRepo.set(repoId, nextActive);
+      return {
+        ok: true,
+        result: res.data,
+        workEvents: this.mergeCachedRepoEvents(repoId),
+      };
+    }
+    const refreshRes = await this.refreshWorkEventsSafe(repoId, {
+      includeRejected: false,
+    });
+    return {
+      ok: true,
+      result: res.data,
+      workEvents: refreshRes.ok ? refreshRes.workEvents : undefined,
+    };
   }
 
   public async listEventFacts(
@@ -1665,8 +2039,13 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     if (!this.claimAdapter?.extractEventFacts) {
       return { ok: false, facts: [], error: "연결되지 않음" };
     }
-    await this.ensureWorkEventConfirmed(eventId);
-    const res = await this.claimAdapter.extractEventFacts({ event_id: eventId });
+    let res = await this.claimAdapter.extractEventFacts({ event_id: eventId });
+    if (!res.ok && this.isEventNotConfirmedError(res.error)) {
+      const confirmedOk = await this.ensureWorkEventConfirmed(eventId);
+      if (confirmedOk) {
+        res = await this.claimAdapter.extractEventFacts({ event_id: eventId });
+      }
+    }
     if (!res.ok) return { ok: false, facts: [], error: res.error.message };
     if (res.data.extraction_status !== "SUCCEEDED" && res.data.facts.length === 0) {
       return {
@@ -2063,6 +2442,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         allRejected.push(...nextRejRes.data.items);
       }
     }
+    this.activeEventsByRepo.set(options.repository.repoId, allActive);
     if (rejectedRes.ok) {
       this.rejectedEventsByRepo.set(options.repository.repoId, allRejected);
     }
@@ -2691,9 +3071,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       nextVersion = patchRes.data.version;
       fallbackVerification = mapVerification(patchRes.data.computed_verification);
     } else {
-      // No claim existed yet for this event -> confirm event & create fresh draft claim
-      const confirmedOk = await this.ensureWorkEventConfirmed(proposal.eventId);
-      if (!confirmedOk || !this.claimAdapter.createClaimDraft) {
+      // No claim existed yet for this event -> try creating a fresh draft directly,
+      // confirming the WorkEvent lazily ONLY if the backend rejects with EVENT_NOT_CONFIRMED.
+      if (!this.claimAdapter.createClaimDraft) {
         return {
           ok: false,
           error:
@@ -2702,11 +3082,29 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       }
       let inputFactIds = await this.resolveEventInputFactIds(proposal.eventId);
       if (inputFactIds.length === 0 && this.claimAdapter.extractEventFacts) {
-        const extRes = await this.claimAdapter.extractEventFacts({
+        let extRes = await this.claimAdapter.extractEventFacts({
           event_id: proposal.eventId,
         });
+        if (!extRes.ok && this.isEventNotConfirmedError(extRes.error)) {
+          const confirmedOk = await this.ensureWorkEventConfirmed(
+            proposal.eventId
+          );
+          if (confirmedOk) {
+            extRes = await this.claimAdapter.extractEventFacts({
+              event_id: proposal.eventId,
+            });
+          }
+        }
         if (extRes.ok && extRes.data.facts.length > 0) {
-          inputFactIds = await this.resolveEventInputFactIds(proposal.eventId);
+          inputFactIds = extRes.data.facts
+            .filter(
+              (f) => f.status === "SUPPORTED" || f.status === "USER_CONFIRMED"
+            )
+            .map((f) => f.fact_id)
+            .filter(Boolean);
+          if (inputFactIds.length === 0) {
+            inputFactIds = await this.resolveEventInputFactIds(proposal.eventId);
+          }
         }
       }
       if (inputFactIds.length === 0) {
@@ -2716,11 +3114,23 @@ export class HostedPipelineAdapter implements PipelineAdapter {
             "이 항목은 아직 검증 가능한 사실(Fact)이 추출되지 않았습니다. '추출 사실(Fact)'에서 사실을 추출하거나 'AI 문장 생성'을 먼저 실행해 주세요.",
         };
       }
-      const draftRes = await this.claimAdapter.createClaimDraft({
+      let draftRes = await this.claimAdapter.createClaimDraft({
         confirmed_event_id: proposal.eventId,
         input_fact_ids: inputFactIds,
         claim_text: trimmed,
       });
+      if (!draftRes.ok && this.isEventNotConfirmedError(draftRes.error)) {
+        const confirmedOk = await this.ensureWorkEventConfirmed(
+          proposal.eventId
+        );
+        if (confirmedOk) {
+          draftRes = await this.claimAdapter.createClaimDraft({
+            confirmed_event_id: proposal.eventId,
+            input_fact_ids: inputFactIds,
+            claim_text: trimmed,
+          });
+        }
+      }
       if (!draftRes.ok) {
         return { ok: false, error: draftRes.error.message };
       }
@@ -2840,19 +3250,22 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   }> {
     if (!this.claimAdapter) return { ok: false, error: "연결되지 않음" };
 
-    // Ensure the target WorkEvent is CONFIRMED before calling /v1/claims/generations
-    const confirmedOk = await this.ensureWorkEventConfirmed(proposal.eventId);
-    if (!confirmedOk) {
-      return {
-        ok: false,
-        error:
-          "대상 작업 단위를 확정 상태로 전환하지 못했습니다. Step 2에서 작업 상태를 확인해 주세요.",
-      };
-    }
-
-    const genRes = await this.claimAdapter.generateClaims({
+    let genRes = await this.claimAdapter.generateClaims({
       confirmed_event_id: proposal.eventId,
     });
+    if (!genRes.ok && this.isEventNotConfirmedError(genRes.error)) {
+      const confirmedOk = await this.ensureWorkEventConfirmed(proposal.eventId);
+      if (!confirmedOk) {
+        return {
+          ok: false,
+          error:
+            "대상 작업 단위를 확정 상태로 전환하지 못했습니다. Step 2에서 작업 상태를 확인해 주세요.",
+        };
+      }
+      genRes = await this.claimAdapter.generateClaims({
+        confirmed_event_id: proposal.eventId,
+      });
+    }
     if (!genRes.ok) {
       return { ok: false, error: genRes.error.message };
     }
@@ -2926,20 +3339,39 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           status: "excluded",
         });
       } else if (this.eventAdapter && prop.anchorType !== "USER_COMPOSITE") {
-        // Persist exclusion for ungenerated proposals by rejecting the underlying WorkEvent
-        const detailRes = await this.eventAdapter.getWorkEventDetail(prop.eventId);
-        if (detailRes.ok && detailRes.data.status !== "REJECTED") {
-          const rejRes = await this.eventAdapter.rejectWorkEvent({
-            event_id: prop.eventId,
-            expected_version: detailRes.data.version,
-            reason: "USER_EXCLUDED_UNGENERATED_PROPOSAL",
-          });
-          if (!rejRes.ok) {
-            failedItems.push({ proposalId: prop.id, error: rejRes.error.message });
-            return;
+        // Persist exclusion for ungenerated proposals by rejecting the underlying WorkEvent directly;
+        // fetch detail ONLY on 409/version_conflict instead of paying an extra pre-GET every time.
+        let rejRes = await this.eventAdapter.rejectWorkEvent({
+          event_id: prop.eventId,
+          expected_version: prop.eventVersion,
+          reason: "USER_EXCLUDED_UNGENERATED_PROPOSAL",
+        });
+        if (
+          !rejRes.ok &&
+          (rejRes.error.httpStatus === 409 ||
+            rejRes.error.kind === "version_conflict")
+        ) {
+          const detailRes = await this.eventAdapter.getWorkEventDetail(
+            prop.eventId
+          );
+          if (detailRes.ok && detailRes.data.status === "REJECTED") {
+            rejRes = detailRes;
+          } else if (detailRes.ok) {
+            rejRes = await this.eventAdapter.rejectWorkEvent({
+              event_id: prop.eventId,
+              expected_version: detailRes.data.version,
+              reason: "USER_EXCLUDED_UNGENERATED_PROPOSAL",
+            });
           }
-          const ownerRepo = this.eventIdToRepoId.get(prop.eventId);
-          if (ownerRepo) this.rejectedEventsByRepo.delete(ownerRepo);
+        }
+        if (!rejRes.ok) {
+          failedItems.push({ proposalId: prop.id, error: rejRes.error.message });
+          return;
+        }
+        const ownerRepo = this.eventIdToRepoId.get(prop.eventId);
+        if (ownerRepo) {
+          this.activeEventsByRepo.delete(ownerRepo);
+          this.rejectedEventsByRepo.delete(ownerRepo);
         }
         updatedItems.push({
           proposalId: prop.id,
@@ -2975,19 +3407,45 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     }
     if (!proposal.claimId || !this.claimAdapter.createClaimDraft) {
       if (this.eventAdapter?.reopenWorkEvent) {
-        const detailRes = await this.eventAdapter.getWorkEventDetail(proposal.eventId);
-        if (detailRes.ok && detailRes.data.status === "REJECTED") {
-          const reopenRes = await this.eventAdapter.reopenWorkEvent({
-            event_id: proposal.eventId,
-            expected_version: detailRes.data.version,
-            reason: "USER_RESTORED_UNGENERATED_PROPOSAL",
-          });
-          if (!reopenRes.ok) {
-            return { ok: false, error: reopenRes.error.message };
+        let reopenRes = await this.eventAdapter.reopenWorkEvent({
+          event_id: proposal.eventId,
+          expected_version: proposal.eventVersion,
+          reason: "USER_RESTORED_UNGENERATED_PROPOSAL",
+        });
+        if (
+          !reopenRes.ok &&
+          (reopenRes.error.httpStatus === 409 ||
+            reopenRes.error.kind === "version_conflict")
+        ) {
+          const detailRes = await this.eventAdapter.getWorkEventDetail(
+            proposal.eventId
+          );
+          if (detailRes.ok && detailRes.data.status === "REJECTED") {
+            reopenRes = await this.eventAdapter.reopenWorkEvent({
+              event_id: proposal.eventId,
+              expected_version: detailRes.data.version,
+              reason: "USER_RESTORED_UNGENERATED_PROPOSAL",
+            });
+          } else if (detailRes.ok) {
+            reopenRes = detailRes;
           }
-          const ownerRepo = this.eventIdToRepoId.get(proposal.eventId);
-          if (ownerRepo) this.rejectedEventsByRepo.delete(ownerRepo);
-          await this.ensureWorkEventConfirmed(proposal.eventId);
+        }
+        if (!reopenRes.ok) {
+          return { ok: false, error: reopenRes.error.message };
+        }
+        const ownerRepo = this.eventIdToRepoId.get(proposal.eventId);
+        if (ownerRepo) {
+          this.activeEventsByRepo.delete(ownerRepo);
+          this.rejectedEventsByRepo.delete(ownerRepo);
+        }
+        if (
+          reopenRes.data.status === "CANDIDATE" ||
+          reopenRes.data.status === "STALE"
+        ) {
+          await this.eventAdapter.confirmWorkEvent({
+            event_id: proposal.eventId,
+            expected_version: reopenRes.data.version,
+          });
         }
       }
       return { ok: true, updated: { status: "pending" } };
@@ -2995,7 +3453,6 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
     // Backend REJECTED claims are immutable -> create a fresh draft with the exact same text
     // and revalidate it so subsequent Confirm/Edit/Export work cleanly with 200 OK!
-    await this.ensureWorkEventConfirmed(proposal.eventId);
     const inputFactIds = await this.resolveEventInputFactIds(
       proposal.eventId,
       proposal.claimId
@@ -3007,11 +3464,21 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           "이 항목의 근거 사실(Fact)을 찾을 수 없어 복원할 수 없습니다. 'AI 재생성'을 시도해 주세요.",
       };
     }
-    const draftRes = await this.claimAdapter.createClaimDraft({
+    let draftRes = await this.claimAdapter.createClaimDraft({
       confirmed_event_id: proposal.eventId,
       input_fact_ids: inputFactIds,
       claim_text: proposal.claimText,
     });
+    if (!draftRes.ok && this.isEventNotConfirmedError(draftRes.error)) {
+      const confirmedOk = await this.ensureWorkEventConfirmed(proposal.eventId);
+      if (confirmedOk) {
+        draftRes = await this.claimAdapter.createClaimDraft({
+          confirmed_event_id: proposal.eventId,
+          input_fact_ids: inputFactIds,
+          claim_text: proposal.claimText,
+        });
+      }
+    }
     if (!draftRes.ok) {
       return { ok: false, error: draftRes.error.message };
     }

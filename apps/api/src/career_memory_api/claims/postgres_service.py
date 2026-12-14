@@ -369,8 +369,18 @@ class PostgresClaimService:
                 rows = cur.fetchall()
                 has_more = len(rows) > limit
                 page_rows = rows[:limit]
+                eval_by_id = self._verification.evaluate_claims_batch(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    claim_ids=[str(r[0]) for r in page_rows],
+                )
                 items = [
-                    self._build_claim_summary(cur, workspace_id=access.workspace_id, row=row)
+                    self._build_claim_summary(
+                        cur,
+                        workspace_id=access.workspace_id,
+                        row=row,
+                        evaluation=eval_by_id.get(str(row[0])),
+                    )
                     for row in page_rows
                 ]
                 next_cursor: str | None = None
@@ -1881,8 +1891,34 @@ class PostgresClaimService:
                     cur, workspace_id=access.workspace_id, event_id=event_id
                 )
 
+                # Reuse locked live_eval (only status transitioned SUPPORT_VALIDATED -> APPROVED)
+                # when no custom pre-commit mutation hook ran; saves an entire 8-query re-evaluation.
+                reused_eval: ClaimVerificationEvaluation | None = None
+                if self._before_commit_hook is None:
+                    reused_eval = ClaimVerificationEvaluation(
+                        claim_id=live_eval.claim_id,
+                        claim_version=live_eval.claim_version,
+                        claim_status=ClaimStatus.APPROVED,
+                        computed_verification=live_eval.computed_verification,
+                        atom_count=live_eval.atom_count,
+                        supported_atom_count=live_eval.supported_atom_count,
+                        user_confirmed_atom_count=live_eval.user_confirmed_atom_count,
+                        unsupported_atom_count=live_eval.unsupported_atom_count,
+                        stale_atom_count=live_eval.stale_atom_count,
+                        approvable=False,
+                        approval_block_reasons=("CLAIM_ALREADY_APPROVED",),
+                        support_graph_epoch=live_eval.support_graph_epoch,
+                        required_source_unit_ids=live_eval.required_source_unit_ids,
+                        has_identity_conflict=live_eval.has_identity_conflict,
+                        deletion_fenced=False,
+                        policy_blocked=live_eval.policy_blocked,
+                    )
+
                 return self._build_claim_detail(
-                    cur, workspace_id=access.workspace_id, row=updated_row
+                    cur,
+                    workspace_id=access.workspace_id,
+                    row=updated_row,
+                    evaluation=reused_eval,
                 )
 
     def reject_claim_action(
@@ -2459,9 +2495,14 @@ class PostgresClaimService:
         *,
         workspace_id: str,
         row: tuple[Any, ...],
+        evaluation: ClaimVerificationEvaluation | None = None,
     ) -> ClaimSummaryItem:
         cid = str(row[0])
-        ev = self._verification.evaluate_claim(cur, workspace_id=workspace_id, claim_id=cid)
+        ev = (
+            evaluation
+            if evaluation is not None
+            else self._verification.evaluate_claim(cur, workspace_id=workspace_id, claim_id=cid)
+        )
         return ClaimSummaryItem(
             claim_id=cid,
             workspace_id=str(row[1]),
@@ -2491,8 +2532,11 @@ class PostgresClaimService:
         *,
         workspace_id: str,
         row: tuple[Any, ...],
+        evaluation: ClaimVerificationEvaluation | None = None,
     ) -> ClaimDetailResponse:
-        summary = self._build_claim_summary(cur, workspace_id=workspace_id, row=row)
+        summary = self._build_claim_summary(
+            cur, workspace_id=workspace_id, row=row, evaluation=evaluation
+        )
         cid = summary.claim_id
         gen_run_id = str(row[3]) if row[3] is not None else None
         last_verif_run_id = str(row[10]) if row[10] is not None else None
@@ -2724,46 +2768,48 @@ class PostgresClaimService:
         workspace_id: str,
         event_id: str,
     ) -> bool:
+        # Inverted lookup: resolve event's linked resources first (O(event objects))
+        # instead of scanning all source_objects of every active deletion_job.
         cur.execute(
             """
+            WITH target_events AS (
+                SELECT %s::uuid AS eid
+                UNION
+                SELECT ecm.member_event_id AS eid
+                FROM public.event_composite_memberships ecm
+                WHERE ecm.workspace_id = %s::uuid
+                  AND ecm.composite_event_id = %s::uuid
+                  AND ecm.status = 'ACTIVE'
+            ),
+            linked_resources AS (
+                SELECT so.source_resource_id AS rid
+                FROM target_events te
+                INNER JOIN public.work_events we
+                    ON we.workspace_id = %s::uuid
+                   AND we.id = te.eid
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = we.workspace_id
+                   AND so.id = we.primary_anchor_source_object_id
+                UNION
+                SELECT so.source_resource_id AS rid
+                FROM target_events te
+                INNER JOIN public.event_memberships em
+                    ON em.workspace_id = %s::uuid
+                   AND em.event_id = te.eid
+                   AND em.status = 'ACTIVE'
+                INNER JOIN public.source_objects so
+                    ON so.workspace_id = em.workspace_id
+                   AND so.id = em.source_object_id
+            )
             SELECT 1
             FROM public.deletion_jobs dj
-            INNER JOIN public.source_objects so
-                ON so.workspace_id = dj.workspace_id
-               AND so.source_resource_id = dj.source_resource_id
-            LEFT JOIN public.work_events we
-                ON we.workspace_id = so.workspace_id
-               AND we.primary_anchor_source_object_id = so.id
-               AND we.id = %s::uuid
-            LEFT JOIN public.event_memberships em
-                ON em.workspace_id = so.workspace_id
-               AND em.source_object_id = so.id
-               AND em.event_id = %s::uuid
-               AND em.status = 'ACTIVE'
-            LEFT JOIN public.event_composite_memberships ecm
-                ON ecm.workspace_id = dj.workspace_id
-               AND ecm.composite_event_id = %s::uuid
-               AND ecm.status = 'ACTIVE'
-            LEFT JOIN public.work_events cwe
-                ON cwe.workspace_id = so.workspace_id
-               AND cwe.id = ecm.member_event_id
-               AND cwe.primary_anchor_source_object_id = so.id
-            LEFT JOIN public.event_memberships cem
-                ON cem.workspace_id = so.workspace_id
-               AND cem.event_id = ecm.member_event_id
-               AND cem.source_object_id = so.id
-               AND cem.status = 'ACTIVE'
+            INNER JOIN linked_resources lr
+                ON lr.rid = dj.source_resource_id
             WHERE dj.workspace_id = %s::uuid
               AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL')
-              AND (
-                  we.id IS NOT NULL
-                  OR em.id IS NOT NULL
-                  OR cwe.id IS NOT NULL
-                  OR cem.id IS NOT NULL
-              )
             LIMIT 1
             """,
-            (event_id, event_id, event_id, workspace_id),
+            (event_id, workspace_id, event_id, workspace_id, workspace_id, workspace_id),
         )
         return cur.fetchone() is not None
 

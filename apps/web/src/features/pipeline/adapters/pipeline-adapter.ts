@@ -1,5 +1,6 @@
 import type {
   AiProviderId,
+  FetchAiModelsResult,
   SaveAiConfigResult,
 } from "@/domain/ai-connection-models";
 import type {
@@ -159,7 +160,10 @@ export interface RefreshRepositoriesResult {
 export interface PipelineAdapter {
   readonly mode: PipelineRuntimeMode;
 
-  hydrate(): Promise<RuntimeHydrationResult>;
+  hydrate(options?: {
+    routePath?: string;
+    signal?: AbortSignal;
+  }): Promise<RuntimeHydrationResult>;
 
   signInAndConnectGitHub(): Promise<Step1AuthResult>;
 
@@ -168,9 +172,17 @@ export interface PipelineAdapter {
   saveLlmConfig(input: {
     provider: AiProviderId;
     model: string;
-    apiKey: string;
+    apiKey?: string;
+    useSavedKey?: boolean;
     csrfToken: string | null;
   }): Promise<SaveAiConfigResult>;
+
+  listAvailableAiModels?(input: {
+    provider: AiProviderId;
+    apiKey?: string;
+    model?: string;
+    csrfToken?: string | null;
+  }): Promise<FetchAiModelsResult>;
 
   disconnectLlmConfig(csrfToken: string | null): Promise<DisconnectLlmResult>;
 
@@ -197,7 +209,12 @@ export interface PipelineAdapter {
     problem: string | null;
     action: string | null;
     outcome: string | null;
-  }): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }>;
+  }): Promise<{
+    ok: boolean;
+    workEvents?: WorkEventSummaryItem[];
+    detail?: WorkEventDetailResponse;
+    error?: string;
+  }>;
   excludeWorkEvents(
     events: WorkEventSummaryItem[]
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }>;

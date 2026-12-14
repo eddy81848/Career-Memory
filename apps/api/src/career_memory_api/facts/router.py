@@ -340,7 +340,7 @@ def create_facts_router(
             503: {"model": ErrorEnvelope, "description": "AUTH_VERIFICATION_UNAVAILABLE."},
         },
     )
-    async def list_facts_route(
+    def list_facts_route(
         request: Request,
         response: Response,
         event_id: Annotated[str | None, Query(description="Optional WorkEvent UUID filter.")] = None,
@@ -388,7 +388,7 @@ def create_facts_router(
             503: {"model": ErrorEnvelope, "description": "AUTH_VERIFICATION_UNAVAILABLE."},
         },
     )
-    async def get_fact_supports_route(
+    def get_fact_supports_route(
         fact_id: str,
         request: Request,
         response: Response,
@@ -477,7 +477,8 @@ def create_facts_router(
             ) from exc
 
         request_id = _resolve_request_id(request)
-        result = bound_service.approve_fact(
+        result = await run_in_threadpool(
+            bound_service.approve_fact,
             access,
             fact_id=fact_id,
             idempotency_key=normalized_key,
@@ -564,7 +565,8 @@ def create_facts_router(
             ) from exc
 
         request_id = _resolve_request_id(request)
-        result = bound_service.reject_fact(
+        result = await run_in_threadpool(
+            bound_service.reject_fact,
             access,
             fact_id=fact_id,
             idempotency_key=normalized_key,
@@ -651,7 +653,8 @@ def create_facts_router(
             ) from exc
 
         request_id = _resolve_request_id(request)
-        result = bound_service.edit_fact(
+        result = await run_in_threadpool(
+            bound_service.edit_fact,
             access,
             fact_id=fact_id,
             idempotency_key=normalized_key,

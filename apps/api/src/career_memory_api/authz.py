@@ -242,6 +242,31 @@ class WorkspaceAccessGuard:
         ):
             raise UnauthenticatedError("Authentication credentials are required.")
 
+        # Fast-path: providers supporting atomic single-checkout identity + membership lookup
+        # eliminate a full DB pool checkout & transaction on every authenticated request.
+        combined_fn = getattr(self._provider, "verify_workspace_access", None)
+        if callable(combined_fn):
+            try:
+                access = combined_fn(credentials, target_workspace_id)
+            except (
+                UnauthenticatedError,
+                WorkspaceMembershipDeniedError,
+                AccessVerificationUnavailableError,
+            ):
+                raise
+            except Exception as exc:
+                raise AccessVerificationUnavailableError(
+                    "Workspace access verification failed unexpectedly."
+                ) from exc
+            if (
+                not isinstance(access, WorkspaceAccessContext)
+                or access.workspace_id != target_workspace_id.strip()
+            ):
+                raise WorkspaceMembershipDeniedError(
+                    "Verified membership does not match the authenticated user or target Workspace."
+                )
+            return access
+
         try:
             user = self._provider.verify_identity(credentials)
         except (UnauthenticatedError, AccessVerificationUnavailableError):

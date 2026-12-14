@@ -355,6 +355,7 @@ class HostedApiRuntime:
                 hmac_verifier=hmac_verifier,
                 allow_http_loopback_for_tests=config.allow_http_loopback_for_tests,
                 github_public_token_getter=lambda: self._ephemeral_public_github_token,
+                non_blocking_wake=True,
             )
         else:
             self.wake_notifier = NoopWakeNotifier()
@@ -691,192 +692,224 @@ class HostedApiRuntime:
                 self._repo_summary_cache[repo_key] = entry
         return entry
 
-    def build_session_payload(
+    def _query_session_tables_in_tx(
+        self,
+        cur: Any,
+        access: WorkspaceAccessContext,
+    ) -> tuple[str | None, str, str | None, list[tuple[Any, ...]]]:
+        """Execute the 2 batched read-only queries for session metadata & resources in an open tx."""
+        connected_account_id: str | None = None
+        github_login = ""
+        default_confirmed_event_id: str | None = None
+
+        cur.execute(
+            """
+            SELECT
+                (
+                    SELECT sa.id::text
+                    FROM public.source_accounts sa
+                    WHERE sa.workspace_id = %s::uuid
+                      AND sa.status = 'ACTIVE'
+                    ORDER BY sa.created_at DESC, sa.id ASC
+                    LIMIT 1
+                ) AS active_account_id,
+                (
+                    SELECT m.username
+                    FROM public.external_identity_mappings m
+                    JOIN public.identities i
+                      ON i.workspace_id = m.workspace_id
+                     AND i.id = m.identity_id
+                    WHERE m.workspace_id = %s::uuid
+                      AND i.canonical_user_id = %s::uuid
+                      AND i.status = 'ACTIVE'
+                      AND m.provider = 'GITHUB'
+                      AND m.status = 'VERIFIED'
+                    ORDER BY m.verified_at DESC NULLS LAST, m.created_at ASC
+                    LIMIT 1
+                ) AS github_login,
+                (
+                    SELECT we.id::text
+                    FROM public.work_events we
+                    WHERE we.workspace_id = %s::uuid
+                      AND we.status = 'CONFIRMED'
+                    ORDER BY we.updated_at DESC, we.created_at DESC
+                    LIMIT 1
+                ) AS default_confirmed_event_id
+            """,
+            (
+                access.workspace_id,
+                access.workspace_id,
+                access.user_id,
+                access.workspace_id,
+            ),
+        )
+        meta_row = cur.fetchone()
+        if meta_row is not None:
+            connected_account_id = str(meta_row[0]) if meta_row[0] is not None else None
+            github_login = str(meta_row[1]) if meta_row[1] is not None else ""
+            default_confirmed_event_id = str(meta_row[2]) if meta_row[2] is not None else None
+
+        cur.execute(
+            """
+            SELECT
+                sr.id::text,
+                sr.source_account_id::text,
+                sr.provider_resource_id,
+                sr.name,
+                sr.canonical_url,
+                sr.visibility,
+                sr.status,
+                EXISTS (
+                    SELECT 1
+                    FROM public.deletion_jobs dj
+                    WHERE dj.workspace_id = sr.workspace_id
+                      AND dj.source_resource_id = sr.id
+                      AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+                ) AS has_deletion_fence,
+                latest_run.id::text AS latest_sync_run_id,
+                latest_run.status AS latest_sync_run_status,
+                latest_run.processing_status AS latest_processing_status,
+                COALESCE(latest_run.import_ready, false) AS latest_import_ready,
+                EXISTS (
+                    SELECT 1
+                    FROM public.sync_runs ok_run
+                    WHERE ok_run.workspace_id = sr.workspace_id
+                      AND ok_run.source_resource_id = sr.id
+                      AND ok_run.status = 'SUCCESS'
+                ) AS has_successful_import,
+                COALESCE(obj_counts.commit_count, 0)::integer AS imported_commits,
+                COALESCE(obj_counts.pr_count, 0)::integer AS imported_prs
+            FROM public.source_resources sr
+            LEFT JOIN LATERAL (
+                SELECT
+                    r.id,
+                    r.status,
+                    r.processing_status,
+                    r.import_ready
+                FROM public.sync_runs r
+                WHERE r.workspace_id = sr.workspace_id
+                  AND r.source_resource_id = sr.id
+                ORDER BY
+                    CASE WHEN r.status IN ('PENDING', 'RUNNING') THEN 0 ELSE 1 END ASC,
+                    r.last_terminal_transition_at DESC NULLS LAST,
+                    r.created_at DESC
+                LIMIT 1
+            ) latest_run ON true
+            LEFT JOIN LATERAL (
+                SELECT
+                    COUNT(*) FILTER (WHERE so.object_type = 'COMMIT')::integer AS commit_count,
+                    COUNT(*) FILTER (WHERE so.object_type = 'PR')::integer AS pr_count
+                FROM public.source_objects so
+                WHERE so.workspace_id = sr.workspace_id
+                  AND so.source_resource_id = sr.id
+                  AND so.lifecycle_state = 'ACTIVE'
+            ) obj_counts ON true
+            WHERE sr.workspace_id = %s::uuid
+              AND sr.status <> 'DELETED'
+            ORDER BY sr.created_at DESC, sr.id ASC
+            """,
+            (access.workspace_id,),
+        )
+        repo_rows = list(cur.fetchall())
+        return connected_account_id, github_login, default_confirmed_event_id, repo_rows
+
+    def _assemble_session_payload(
         self,
         *,
         access: WorkspaceAccessContext,
         workspace_name: str,
         user_display_name: str,
         user_email: str,
+        connected_account_id: str | None,
+        github_login: str,
+        default_confirmed_event_id: str | None,
+        repo_rows: list[tuple[Any, ...]],
         ephemeral_github_token: str | None = None,
+        enrich_github_mode: str = "sync",
     ) -> HostedSessionPayload:
-        """Read-only batched SELECT building ``GET /v1/session`` under RLS (O(1) SQL round-trips)."""
-        connected_account_id: str | None = None
-        github_login = ""
-        default_confirmed_event_id: str | None = None
-        repo_rows: list[tuple[Any, ...]] = []
+        """Hydrate non-raw GitHub metadata (sync or cache_only+bg warm) after DB tx closes."""
+        sanitized_gh_token = _sanitize_ephemeral_github_token(ephemeral_github_token)
+        gh_summaries: dict[str, _CachedRepoGitHubSummary] = {}
+        fetch_targets: list[tuple[str, bool]] = []
+        now_mono = self._monotonic_clock()
+        uncached_budget = 8
+        for r in repo_rows:
+            repo_name = str(r[3])
+            visibility = str(r[5]).strip().upper()
+            if visibility != "PUBLIC":
+                continue
+            has_fence = bool(r[7])
+            has_success = (not has_fence) and bool(r[12])
+            need_est = not has_success
+            repo_key = repo_name.strip().lower()
+            with self._repo_summary_cache_lock:
+                cached = self._repo_summary_cache.get(repo_key)
+            if (
+                cached is not None
+                and (now_mono - cached.fetched_at_monotonic) < self._repo_summary_cache_ttl_seconds
+                and (not need_est or cached.has_estimates)
+            ):
+                gh_summaries[repo_name] = cached
+            elif uncached_budget > 0:
+                uncached_budget -= 1
+                fetch_targets.append((repo_name, need_est))
 
-        # Single pooled transaction for ALL workspace session data (eliminates N+1 recover_latest checkouts).
-        with self.pool.connection() as conn:
-            with workspace_scoped_transaction(conn, access) as cur:
-                cur.execute("SET TRANSACTION READ ONLY")
-                cur.execute(
-                    """
-                    SELECT
-                        (
-                            SELECT sa.id::text
-                            FROM public.source_accounts sa
-                            WHERE sa.workspace_id = %s::uuid
-                              AND sa.status = 'ACTIVE'
-                            ORDER BY sa.created_at DESC, sa.id ASC
-                            LIMIT 1
-                        ) AS active_account_id,
-                        (
-                            SELECT m.username
-                            FROM public.external_identity_mappings m
-                            JOIN public.identities i
-                              ON i.workspace_id = m.workspace_id
-                             AND i.id = m.identity_id
-                            WHERE m.workspace_id = %s::uuid
-                              AND i.canonical_user_id = %s::uuid
-                              AND m.provider = 'GITHUB'
-                              AND m.status = 'VERIFIED'
-                            ORDER BY m.verified_at DESC NULLS LAST, m.created_at ASC
-                            LIMIT 1
-                        ) AS github_login,
-                        (
-                            SELECT we.id::text
-                            FROM public.work_events we
-                            WHERE we.workspace_id = %s::uuid
-                              AND we.status = 'CONFIRMED'
-                            ORDER BY we.updated_at DESC, we.created_at DESC
-                            LIMIT 1
-                        ) AS default_confirmed_event_id
-                    """,
-                    (
-                        access.workspace_id,
-                        access.workspace_id,
-                        access.user_id,
-                        access.workspace_id,
-                    ),
-                )
-                meta_row = cur.fetchone()
-                if meta_row is not None:
-                    connected_account_id = str(meta_row[0]) if meta_row[0] is not None else None
-                    github_login = str(meta_row[1]) if meta_row[1] is not None else ""
-                    default_confirmed_event_id = (
-                        str(meta_row[2]) if meta_row[2] is not None else None
+        if fetch_targets and enrich_github_mode == "cache_only":
+            # Fast workspace boot: return cached metadata immediately and warm cache in background
+            # (with 0 DB connections held).
+            targets_copy = list(fetch_targets)
+
+            def _warm_cache_bg() -> None:
+                tok_bg = _REQUEST_EPHEMERAL_GITHUB_TOKEN.set(sanitized_gh_token)
+                try:
+                    with ThreadPoolExecutor(max_workers=min(4, len(targets_copy))) as ex:
+                        futs = [
+                            ex.submit(
+                                contextvars.copy_context().run,
+                                self._fetch_repo_github_summary,
+                                rname,
+                                need_estimates=need_est,
+                            )
+                            for rname, need_est in targets_copy
+                        ]
+                        for f in futs:
+                            try:
+                                f.result(timeout=self._repo_summary_budget_seconds + 0.5)
+                            except Exception:  # noqa: BLE001
+                                pass
+                finally:
+                    _REQUEST_EPHEMERAL_GITHUB_TOKEN.reset(tok_bg)
+
+            threading.Thread(target=_warm_cache_bg, daemon=True).start()
+        elif fetch_targets and enrich_github_mode != "none":
+            tok_reset = _REQUEST_EPHEMERAL_GITHUB_TOKEN.set(sanitized_gh_token)
+            try:
+                if len(fetch_targets) == 1:
+                    rname, need_est = fetch_targets[0]
+                    gh_summaries[rname] = self._fetch_repo_github_summary(
+                        rname, need_estimates=need_est
                     )
+                else:
+                    def _run_fetch(target: tuple[str, bool]) -> tuple[str, _CachedRepoGitHubSummary]:
+                        return target[0], self._fetch_repo_github_summary(
+                            target[0], need_estimates=target[1]
+                        )
 
-                cur.execute(
-                    """
-                    SELECT
-                        sr.id::text,
-                        sr.source_account_id::text,
-                        sr.provider_resource_id,
-                        sr.name,
-                        sr.canonical_url,
-                        sr.visibility,
-                        sr.status,
-                        EXISTS (
-                            SELECT 1
-                            FROM public.deletion_jobs dj
-                            WHERE dj.workspace_id = sr.workspace_id
-                              AND dj.source_resource_id = sr.id
-                              AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
-                        ) AS has_deletion_fence,
-                        latest_run.id::text AS latest_sync_run_id,
-                        latest_run.status AS latest_sync_run_status,
-                        latest_run.processing_status AS latest_processing_status,
-                        COALESCE(latest_run.import_ready, false) AS latest_import_ready,
-                        EXISTS (
-                            SELECT 1
-                            FROM public.sync_runs ok_run
-                            WHERE ok_run.workspace_id = sr.workspace_id
-                              AND ok_run.source_resource_id = sr.id
-                              AND ok_run.status = 'SUCCESS'
-                        ) AS has_successful_import,
-                        COALESCE(obj_counts.commit_count, 0)::integer AS imported_commits,
-                        COALESCE(obj_counts.pr_count, 0)::integer AS imported_prs
-                    FROM public.source_resources sr
-                    LEFT JOIN LATERAL (
-                        SELECT
-                            r.id,
-                            r.status,
-                            r.processing_status,
-                            r.import_ready
-                        FROM public.sync_runs r
-                        WHERE r.workspace_id = sr.workspace_id
-                          AND r.source_resource_id = sr.id
-                        ORDER BY
-                            CASE WHEN r.status IN ('PENDING', 'RUNNING') THEN 0 ELSE 1 END ASC,
-                            r.last_terminal_transition_at DESC NULLS LAST,
-                            r.created_at DESC
-                        LIMIT 1
-                    ) latest_run ON true
-                    LEFT JOIN LATERAL (
-                        SELECT
-                            COUNT(*) FILTER (WHERE so.object_type = 'COMMIT')::integer AS commit_count,
-                            COUNT(*) FILTER (WHERE so.object_type = 'PR')::integer AS pr_count
-                        FROM public.source_objects so
-                        WHERE so.workspace_id = sr.workspace_id
-                          AND so.source_resource_id = sr.id
-                          AND so.lifecycle_state = 'ACTIVE'
-                    ) obj_counts ON true
-                    WHERE sr.workspace_id = %s::uuid
-                      AND sr.status <> 'DELETED'
-                    ORDER BY sr.created_at DESC, sr.id ASC
-                    """,
-                    (access.workspace_id,),
-                )
-                repo_rows = list(cur.fetchall())
-
-        # DB connection is now released (connections_in_use == 0) BEFORE any GitHub API metadata calls.
-        tok_reset = _REQUEST_EPHEMERAL_GITHUB_TOKEN.set(
-            _sanitize_ephemeral_github_token(ephemeral_github_token)
-        )
-        try:
-            gh_summaries: dict[str, _CachedRepoGitHubSummary] = {}
-            fetch_targets: list[tuple[str, bool]] = []
-            now_mono = self._monotonic_clock()
-            uncached_budget = 8
-            for r in repo_rows:
-                repo_name = str(r[3])
-                visibility = str(r[5]).strip().upper()
-                if visibility != "PUBLIC":
-                    continue
-                has_fence = bool(r[7])
-                has_success = (not has_fence) and bool(r[12])
-                need_est = not has_success
-                repo_key = repo_name.strip().lower()
-                with self._repo_summary_cache_lock:
-                    cached = self._repo_summary_cache.get(repo_key)
-                if (
-                    cached is not None
-                    and (now_mono - cached.fetched_at_monotonic) < self._repo_summary_cache_ttl_seconds
-                    and (not need_est or cached.has_estimates)
-                ):
-                    gh_summaries[repo_name] = cached
-                elif uncached_budget > 0:
-                    uncached_budget -= 1
-                    fetch_targets.append((repo_name, need_est))
-
-            if len(fetch_targets) == 1:
-                rname, need_est = fetch_targets[0]
-                gh_summaries[rname] = self._fetch_repo_github_summary(
-                    rname, need_estimates=need_est
-                )
-            elif len(fetch_targets) > 1:
-                def _run_fetch(target: tuple[str, bool]) -> tuple[str, _CachedRepoGitHubSummary]:
-                    return target[0], self._fetch_repo_github_summary(
-                        target[0], need_estimates=target[1]
-                    )
-
-                overall_deadline = self._monotonic_clock() + self._repo_summary_budget_seconds + 0.5
-                with ThreadPoolExecutor(max_workers=min(4, len(fetch_targets))) as executor:
-                    futures = [
-                        executor.submit(contextvars.copy_context().run, _run_fetch, tgt)
-                        for tgt in fetch_targets
-                    ]
-                    for fut in futures:
-                        remaining = max(0.05, overall_deadline - self._monotonic_clock())
-                        try:
-                            rname, summary_obj = fut.result(timeout=remaining)
-                            gh_summaries[rname] = summary_obj
-                        except Exception:  # noqa: BLE001
-                            pass
-        finally:
-            _REQUEST_EPHEMERAL_GITHUB_TOKEN.reset(tok_reset)
+                    overall_deadline = self._monotonic_clock() + self._repo_summary_budget_seconds + 0.5
+                    with ThreadPoolExecutor(max_workers=min(4, len(fetch_targets))) as executor:
+                        futures = [
+                            executor.submit(contextvars.copy_context().run, _run_fetch, tgt)
+                            for tgt in fetch_targets
+                        ]
+                        for fut in futures:
+                            remaining = max(0.05, overall_deadline - self._monotonic_clock())
+                            try:
+                                rname, summary_obj = fut.result(timeout=remaining)
+                                gh_summaries[rname] = summary_obj
+                            except Exception:  # noqa: BLE001
+                                pass
+            finally:
+                _REQUEST_EPHEMERAL_GITHUB_TOKEN.reset(tok_reset)
 
         resource_summaries: list[BootstrapResourceSummary] = []
         for r in repo_rows:
@@ -962,6 +995,195 @@ class HostedApiRuntime:
             default_confirmed_event_id=default_confirmed_event_id,
             sample_repositories=(),
         )
+
+    def build_session_payload(
+        self,
+        *,
+        access: WorkspaceAccessContext,
+        workspace_name: str,
+        user_display_name: str,
+        user_email: str,
+        ephemeral_github_token: str | None = None,
+        enrich_github_mode: str = "sync",
+    ) -> HostedSessionPayload:
+        """Read-only batched SELECT building ``GET /v1/session`` under RLS (O(1) SQL round-trips)."""
+        from career_memory_api.auth.postgres_guard import _normalize_uuid
+
+        ws_uuid = _normalize_uuid(access.workspace_id, "workspace_id")
+        usr_uuid = _normalize_uuid(access.user_id, "user_id")
+        # Single pooled transaction for ALL workspace session data (eliminates N+1 recover_latest checkouts).
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT
+                            set_config('transaction_read_only', 'on', true),
+                            set_config('app.current_workspace_id', %s, true),
+                            set_config('app.current_user_id', %s, true)
+                        """,
+                        (ws_uuid, usr_uuid),
+                    )
+                    (
+                        connected_account_id,
+                        github_login,
+                        default_confirmed_event_id,
+                        repo_rows,
+                    ) = self._query_session_tables_in_tx(cur, access)
+
+        # DB connection is now released (connections_in_use == 0) BEFORE any GitHub API metadata calls.
+        return self._assemble_session_payload(
+            access=access,
+            workspace_name=workspace_name,
+            user_display_name=user_display_name,
+            user_email=user_email,
+            connected_account_id=connected_account_id,
+            github_login=github_login,
+            default_confirmed_event_id=default_confirmed_event_id,
+            repo_rows=repo_rows,
+            ephemeral_github_token=ephemeral_github_token,
+            enrich_github_mode=enrich_github_mode,
+        )
+
+    def resolve_and_build_session_payload(
+        self,
+        *,
+        claims: Any,
+        requested_workspace_id: str | None = None,
+        ephemeral_github_token: str | None = None,
+        enrich_github_mode: str = "sync",
+    ) -> tuple[str, HostedSessionPayload | None]:
+        """Resolve enrolled user + active workspace + full session payload in ONE DB checkout/tx.
+
+        Returns ``("OK", payload)``, ``("USER_NOT_ENROLLED", None)``, or ``("NO_WORKSPACE", None)``.
+        Raises ``AccessVerificationUnavailableError`` on DB failure.
+        """
+        from career_memory_api.auth.postgres_guard import _normalize_uuid
+
+        target_ws_uuid: str | None = None
+        if requested_workspace_id and requested_workspace_id.strip():
+            try:
+                target_ws_uuid = _normalize_uuid(requested_workspace_id, "requested_workspace_id")
+            except ValueError:
+                return "NO_WORKSPACE", None
+
+        try:
+            with self.pool.connection() as conn:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            SELECT
+                                set_config('transaction_read_only', 'on', true),
+                                set_config('app.current_auth_issuer', %s, true),
+                                set_config('app.current_auth_subject', %s, true)
+                            """,
+                            (claims.auth_subject.issuer, claims.auth_subject.subject),
+                        )
+                        cur.execute(
+                            """
+                            SELECT id::text, auth_issuer, auth_subject, email, name
+                            FROM public.users
+                            WHERE auth_issuer = %s
+                              AND auth_subject = %s
+                            """,
+                            (claims.auth_subject.issuer, claims.auth_subject.subject),
+                        )
+                        u_row = cur.fetchone()
+                        if u_row is None:
+                            return "USER_NOT_ENROLLED", None
+
+                        user_uuid = _normalize_uuid(str(u_row[0]), "user_id")
+                        auth_issuer = str(u_row[1])
+                        auth_subject = str(u_row[2])
+                        user_email = str(u_row[3] or claims.email or "")
+                        user_display_name = str(u_row[4] or claims.name or "")
+
+                        cur.execute(
+                            "SELECT set_config('app.current_user_id', %s, true)",
+                            (user_uuid,),
+                        )
+                        if target_ws_uuid is not None:
+                            cur.execute(
+                                """
+                                SELECT workspace_id::text, role
+                                FROM public.workspace_memberships
+                                WHERE workspace_id = %s::uuid
+                                  AND user_id = %s::uuid
+                                  AND revoked_at IS NULL
+                                LIMIT 1
+                                """,
+                                (target_ws_uuid, user_uuid),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                SELECT workspace_id::text, role
+                                FROM public.workspace_memberships
+                                WHERE user_id = %s::uuid
+                                  AND revoked_at IS NULL
+                                ORDER BY
+                                    CASE WHEN role = 'OWNER' THEN 0 ELSE 1 END ASC,
+                                    created_at ASC
+                                LIMIT 1
+                                """,
+                                (user_uuid,),
+                            )
+                        m_row = cur.fetchone()
+                        if m_row is None:
+                            return "NO_WORKSPACE", None
+
+                        ws_id = _normalize_uuid(str(m_row[0]), "workspace_id")
+                        role = str(m_row[1])
+
+                        cur.execute(
+                            "SELECT set_config('app.current_workspace_id', %s, true)",
+                            (ws_id,),
+                        )
+                        cur.execute(
+                            "SELECT name FROM public.workspaces WHERE id = %s::uuid",
+                            (ws_id,),
+                        )
+                        ws_row = cur.fetchone()
+                        ws_name = str(ws_row[0]) if ws_row is not None else "Career Memory Workspace"
+
+                        access = WorkspaceAccessContext(
+                            user=AuthenticatedUser(
+                                user_id=user_uuid,
+                                auth_subject=AuthSubject(issuer=auth_issuer, subject=auth_subject),
+                            ),
+                            membership=WorkspaceMembership(
+                                workspace_id=ws_id,
+                                user_id=user_uuid,
+                                role=role,
+                            ),
+                        )
+                        (
+                            connected_account_id,
+                            github_login,
+                            default_confirmed_event_id,
+                            repo_rows,
+                        ) = self._query_session_tables_in_tx(cur, access)
+        except AccessVerificationUnavailableError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise AccessVerificationUnavailableError(
+                "Session resolution failed due to database unavailability."
+            ) from exc
+
+        payload = self._assemble_session_payload(
+            access=access,
+            workspace_name=ws_name,
+            user_display_name=user_display_name,
+            user_email=user_email,
+            connected_account_id=connected_account_id,
+            github_login=github_login,
+            default_confirmed_event_id=default_confirmed_event_id,
+            repo_rows=repo_rows,
+            ephemeral_github_token=ephemeral_github_token,
+            enrich_github_mode=enrich_github_mode,
+        )
+        return "OK", payload
 
     def abandon_unretryable_sync_run(
         self,
@@ -1295,7 +1517,7 @@ def create_hosted_api_app(
 
     app.router.lifespan_context = _lifespan
 
-    # Post-commit wake notification on deletion-confirm 202 (non-fatal if wake fails)
+    # Post-commit wake notification on deletion-confirm 202 (non-blocking & non-fatal)
     @app.middleware("http")
     async def wake_worker_on_deletion_confirm(request: Request, call_next: Any) -> Response:
         response: Response = await call_next(request)
@@ -1306,7 +1528,7 @@ def create_hosted_api_app(
         ):
             ws_id = (request.headers.get("X-Workspace-ID") or "").strip()
             if ws_id and isinstance(runtime.wake_notifier, HttpCloudRunWakeNotifier):
-                runtime.wake_notifier.notify_deletion_job(workspace_id=ws_id)
+                runtime.wake_notifier.notify_deletion_job_async(workspace_id=ws_id)
         return response
 
     @app.get("/v1/session", include_in_schema=False)
@@ -1339,8 +1561,19 @@ def create_hosted_api_app(
                 retryable=True,
             )
 
+        requested_ws = (request.headers.get("X-Workspace-ID") or "").strip() or None
+        ephemeral_gh_token = _sanitize_ephemeral_github_token(
+            request.headers.get(EPHEMERAL_GITHUB_PUBLIC_TOKEN_HEADER)
+        )
+        raw_enrich = (request.query_params.get("enrich_github") or "sync").strip().lower()
+        enrich_mode = raw_enrich if raw_enrich in ("sync", "cache_only", "none") else "sync"
         try:
-            profile = runtime.access_provider.lookup_user_profile(claims)
+            outcome, payload = runtime.resolve_and_build_session_payload(
+                claims=claims,
+                requested_workspace_id=requested_ws,
+                ephemeral_github_token=ephemeral_gh_token,
+                enrich_github_mode=enrich_mode,
+            )
         except AccessVerificationUnavailableError:
             return _session_error_response(
                 request=request,
@@ -1350,7 +1583,7 @@ def create_hosted_api_app(
                 retryable=True,
             )
 
-        if profile is None:
+        if outcome == "USER_NOT_ENROLLED":
             return _session_error_response(
                 request=request,
                 status_code=403,
@@ -1358,30 +1591,7 @@ def create_hosted_api_app(
                 message="User is not enrolled in any active workspace.",
                 retryable=False,
             )
-
-        auth_user = AuthenticatedUser(
-            user_id=profile.user_id,
-            auth_subject=AuthSubject(
-                issuer=profile.auth_issuer,
-                subject=profile.auth_subject,
-            ),
-        )
-        requested_ws = (request.headers.get("X-Workspace-ID") or "").strip() or None
-        try:
-            membership_info = runtime.access_provider.resolve_active_workspace_membership(
-                auth_user,
-                requested_workspace_id=requested_ws,
-            )
-        except AccessVerificationUnavailableError:
-            return _session_error_response(
-                request=request,
-                status_code=503,
-                code="AUTH_VERIFICATION_UNAVAILABLE",
-                message="Authentication verification service is temporarily unavailable.",
-                retryable=True,
-            )
-
-        if membership_info is None:
+        if outcome != "OK" or payload is None:
             return _session_error_response(
                 request=request,
                 status_code=403,
@@ -1390,24 +1600,6 @@ def create_hosted_api_app(
                 retryable=False,
             )
 
-        access = WorkspaceAccessContext(
-            user=auth_user,
-            membership=WorkspaceMembership(
-                workspace_id=membership_info.workspace_id,
-                user_id=membership_info.user_id,
-                role=membership_info.role,
-            ),
-        )
-        ephemeral_gh_token = _sanitize_ephemeral_github_token(
-            request.headers.get(EPHEMERAL_GITHUB_PUBLIC_TOKEN_HEADER)
-        )
-        payload = runtime.build_session_payload(
-            access=access,
-            workspace_name=membership_info.workspace_name,
-            user_display_name=profile.display_name,
-            user_email=profile.email,
-            ephemeral_github_token=ephemeral_gh_token,
-        )
         response.headers["Cache-Control"] = PRIVATE_NO_STORE_HEADER
         response.headers["CDN-Cache-Control"] = "no-store"
         return payload.to_dict()

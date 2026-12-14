@@ -34,6 +34,7 @@ import {
   handleBffProxy,
   handleDeleteAiConfig,
   handleGetAiConfig,
+  handleListAiModels,
   handleSaveAiConfig,
   type BffDependencies,
 } from "@/server/bff/handlers";
@@ -240,21 +241,25 @@ describe("Round 4 Track A — BFF Encrypted HttpOnly AI Config & Proxy Header In
         provider: "gemini",
         label: "Google Gemini (AI Studio)",
         default_model: "gemini-3.5-flash-lite",
-        models: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"],
+        models: [
+          "gemini-3.5-flash-lite",
+          "gemini-3.1-flash-lite",
+          "gemini-3.8-flash",
+        ],
         free_tier_hint: "분당 25만 토큰 · 한국어·JSON 안정성 최상",
       });
       expect(AI_PROVIDER_PRESETS[1].models).toEqual([
-        "llama-3.3-70b-versatile",
         "openai/gpt-oss-120b",
-        "llama-3.1-8b-instant",
+        "openai/gpt-oss-20b",
       ]);
       expect(AI_PROVIDER_PRESETS[2].models).toEqual([
         "gpt-oss-120b",
         "qwen-3.8-27b",
+        "inkling-2-small",
       ]);
       expect(AI_PROVIDER_PRESETS[3].models).toEqual([
-        "gpt-4.1-mini",
-        "gpt-4o-mini",
+        "gpt-6-luna",
+        "gpt-6.2-sol",
       ]);
     });
   });
@@ -1230,5 +1235,376 @@ describe("Round 4 Track A — BFF Encrypted HttpOnly AI Config & Proxy Header In
     expect(setCookies[0]).toContain("HttpOnly");
     expect(setCookies[0]).not.toContain("Secure");
     expect(crypto.createHash("sha256").update(setCookies[0]).digest("hex")).toHaveLength(64);
+  });
+
+  describe("POST /auth/ai-config/models", () => {
+    it("enforces Origin, session, and CSRF before touching backend", async () => {
+      const session = buildSession();
+      const { cookiePair, csrfToken } = buildSessionCookie(session);
+      let backendCalls = 0;
+      const deps = buildDeps({
+        fetchImpl: (async () => {
+          backendCalls += 1;
+          return jsonResponse({ ok: true });
+        }) as typeof fetch,
+      });
+
+      const badOrigin = await handleListAiModels(
+        new Request("https://app.career-memory.example/auth/ai-config/models", {
+          method: "POST",
+          headers: {
+            Origin: "https://evil.example",
+            Cookie: cookiePair,
+            "X-CSRF-Token": csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ provider: "gemini" }),
+        }),
+        deps
+      );
+      expect(badOrigin.status).toBe(403);
+
+      const noSession = await handleListAiModels(
+        new Request("https://app.career-memory.example/auth/ai-config/models", {
+          method: "POST",
+          headers: {
+            Origin: TEST_CONFIG.publicWebOrigin,
+            "X-CSRF-Token": csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ provider: "gemini" }),
+        }),
+        deps
+      );
+      expect(noSession.status).toBe(401);
+
+      const badCsrf = await handleListAiModels(
+        new Request("https://app.career-memory.example/auth/ai-config/models", {
+          method: "POST",
+          headers: {
+            Origin: TEST_CONFIG.publicWebOrigin,
+            Cookie: cookiePair,
+            "X-CSRF-Token": "wrong-csrf",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ provider: "gemini" }),
+        }),
+        deps
+      );
+      expect(badCsrf.status).toBe(403);
+      expect(backendCalls).toBe(0);
+    });
+
+    it("returns static fallback presets with zero backend calls when no API key is entered or saved for provider", async () => {
+      const session = buildSession();
+      const { cookiePair, csrfToken } = buildSessionCookie(session);
+      let backendCalls = 0;
+
+      const res = await handleListAiModels(
+        new Request("https://app.career-memory.example/auth/ai-config/models", {
+          method: "POST",
+          headers: {
+            Origin: TEST_CONFIG.publicWebOrigin,
+            Cookie: cookiePair,
+            "X-CSRF-Token": csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ provider: "groq" }),
+        }),
+        buildDeps({
+          fetchImpl: (async () => {
+            backendCalls += 1;
+            return jsonResponse({ ok: true });
+          }) as typeof fetch,
+        })
+      );
+
+      expect(res.status).toBe(200);
+      expect(backendCalls).toBe(0);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body.ok).toBe(true);
+      expect(body.source).toBe("fallback");
+      expect(body.provider).toBe("groq");
+      expect(body.models).toEqual(["openai/gpt-oss-120b", "openai/gpt-oss-20b"]);
+      expect(body.recommended_model).toBe("openai/gpt-oss-120b");
+    });
+
+    it("queries /v1/ai-connections/models using encrypted cm_ai_cfg cookie, strips deprecated models, and NEVER leaks raw key", async () => {
+      const session = buildSession();
+      const { cookiePair, csrfToken } = buildSessionCookie(session);
+      const secretKey = "AIzaSyCookieBackedModelsKey999999";
+      const aiCookie = buildAiConfigCookie(
+        sampleAiEnvelope({
+          provider: "gemini",
+          model: "gemini-2.5-flash",
+          api_key: secretKey,
+        })
+      );
+
+      const captured: { url: string; headers: Headers | null; body: string } = {
+        url: "",
+        headers: null,
+        body: "",
+      };
+
+      const res = await handleListAiModels(
+        new Request("https://app.career-memory.example/auth/ai-config/models", {
+          method: "POST",
+          headers: {
+            Origin: TEST_CONFIG.publicWebOrigin,
+            Cookie: `${cookiePair}; ${aiCookie}`,
+            "X-CSRF-Token": csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ provider: "gemini" }),
+        }),
+        buildDeps({
+          fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+            captured.url = String(input);
+            captured.headers = new Headers(init?.headers);
+            captured.body = String(init?.body ?? "");
+            return jsonResponse({
+              ok: true,
+              provider: "gemini",
+              models: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "bad model!"],
+              default_model: "gemini-3.5-flash-lite",
+              deprecated_removed: ["gemini-2.5-flash", "gemini-4-argon"],
+              current_model: "gemini-2.5-flash",
+              current_model_available: false,
+              recommended_model: "gemini-3.5-flash-lite",
+              source: "live",
+              latency_ms: 155,
+              error_code: null,
+              message: "실시간 사용 가능한 모델 2개를 불러왔습니다. (중단·비추천 모델 2건 자동 제외)",
+            });
+          }) as typeof fetch,
+        })
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe(PRIVATE_NO_STORE_CACHE_CONTROL);
+      expect(captured.url).toBe("https://api.internal.example/v1/ai-connections/models");
+      expect(captured.body).toBe("{}");
+      expect(captured.headers?.get(ORIGIN_AUTH_HEADER)).toBe(
+        signOriginAuthHeader({
+          secret: TEST_CONFIG.originHmacSecret!,
+          method: "POST",
+          pathname: "/v1/ai-connections/models",
+          timestampSeconds: FIXED_NOW,
+        })
+      );
+      expect(captured.headers?.get(AI_PROVIDER_HEADER)).toBe("gemini");
+      expect(captured.headers?.get(AI_MODEL_HEADER)).toBe("gemini-2.5-flash");
+      expect(captured.headers?.get(AI_API_KEY_HEADER)).toBe(secretKey);
+      expect(captured.headers?.get(AI_CONSENT_ACK_HEADER)).toBe("true");
+
+      const rawText = await res.text();
+      expect(rawText).not.toContain(secretKey);
+      const body = JSON.parse(rawText) as Record<string, unknown>;
+      expect(body.ok).toBe(true);
+      expect(body.source).toBe("live");
+      expect(body.models).toEqual(["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
+      expect(body.deprecated_removed).toEqual(["gemini-2.5-flash", "gemini-4-argon"]);
+      expect(body.current_model).toBe("gemini-2.5-flash");
+      expect(body.current_model_available).toBe(false);
+      expect(body.recommended_model).toBe("gemini-3.5-flash-lite");
+    });
+
+    it("supports transient api_key in body and degrades cleanly on upstream error without leaking key", async () => {
+      const session = buildSession();
+      const { cookiePair, csrfToken } = buildSessionCookie(session);
+      const transientKey = "gsk_TransientGroqKey1234567890";
+      let seenKey = "";
+
+      const res = await handleListAiModels(
+        new Request("https://app.career-memory.example/auth/ai-config/models", {
+          method: "POST",
+          headers: {
+            Origin: TEST_CONFIG.publicWebOrigin,
+            Cookie: cookiePair,
+            "X-CSRF-Token": csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            provider: "groq",
+            api_key: transientKey,
+            model: "llama-3.3-70b-versatile",
+          }),
+        }),
+        buildDeps({
+          fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+            seenKey = new Headers(init?.headers).get(AI_API_KEY_HEADER) ?? "";
+            return jsonResponse({
+              ok: false,
+              provider: "groq",
+              models: ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
+              default_model: "openai/gpt-oss-120b",
+              deprecated_removed: [],
+              current_model: "llama-3.3-70b-versatile",
+              current_model_available: null,
+              recommended_model: "openai/gpt-oss-120b",
+              source: "fallback",
+              latency_ms: 95,
+              error_code: "AI_AUTH_INVALID",
+              message: "API 키 인증에 실패했습니다. 키를 확인해 주세요.",
+            });
+          }) as typeof fetch,
+        })
+      );
+
+      expect(res.status).toBe(200);
+      expect(seenKey).toBe(transientKey);
+      const rawText = await res.text();
+      expect(rawText).not.toContain(transientKey);
+      const body = JSON.parse(rawText) as Record<string, unknown>;
+      expect(body.ok).toBe(false);
+      expect(body.source).toBe("fallback");
+      expect(body.error_code).toBe("AI_AUTH_INVALID");
+      expect(body.models).toEqual(["openai/gpt-oss-120b", "openai/gpt-oss-20b"]);
+    });
+
+    it("allows keyless same-provider model switching via use_saved_key=true using encrypted HttpOnly cm_ai_cfg cookie", async () => {
+      const session = buildSession();
+      const { cookiePair, csrfToken } = buildSessionCookie(session);
+      const savedSecret = "AIzaSySavedSameProviderKey1234567890";
+      const aiCookiePair = buildAiConfigCookie({
+        provider: "gemini",
+        model: "gemini-2.5-flash",
+        api_key: savedSecret,
+        consent_acknowledged: true,
+        user_sub: USER_SUB,
+        updated_at: "2026-12-14T00:00:00Z",
+      });
+
+      let upstreamKey = "";
+      let upstreamModel = "";
+
+      const res = await handleSaveAiConfig(
+        new Request("https://app.career-memory.example/auth/ai-config", {
+          method: "POST",
+          headers: {
+            Origin: TEST_CONFIG.publicWebOrigin,
+            Cookie: `${cookiePair}; ${aiCookiePair}`,
+            "X-CSRF-Token": csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            provider: "gemini",
+            model: "gemini-3.1-flash-lite",
+            use_saved_key: true,
+            consent_acknowledged: true,
+            verify_before_save: true,
+          }),
+        }),
+        buildDeps({
+          fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+            const h = new Headers(init?.headers);
+            upstreamKey = h.get(AI_API_KEY_HEADER) ?? "";
+            upstreamModel = h.get(AI_MODEL_HEADER) ?? "";
+            return jsonResponse({
+              ok: true,
+              provider: "gemini",
+              model: upstreamModel,
+              latency_ms: 112,
+            });
+          }) as typeof fetch,
+        })
+      );
+
+      expect(res.status).toBe(200);
+      expect(upstreamKey).toBe(savedSecret);
+      expect(upstreamModel).toBe("gemini-3.1-flash-lite");
+
+      const rawText = await res.text();
+      expect(rawText).not.toContain(savedSecret);
+      const body = JSON.parse(rawText) as Record<string, unknown>;
+      expect(body.ok).toBe(true);
+      expect(body.provider).toBe("gemini");
+      expect(body.model).toBe("gemini-3.1-flash-lite");
+      expect(body.key_hint).toBe(maskApiKeyHint(savedSecret));
+
+      const setCookies = getSetCookies(res);
+      const updatedAiCookie = setCookies.find((c) =>
+        c.startsWith(`${TEST_CONFIG.aiConfigCookieName}=`)
+      );
+      expect(updatedAiCookie).toBeDefined();
+      const rawCookieVal = extractCookiePair(updatedAiCookie!).split("=")[1];
+      const decrypted = decryptAiConfigCookie(
+        rawCookieVal,
+        TEST_CONFIG.cookieSecret
+      );
+      expect(decrypted?.api_key).toBe(savedSecret);
+      expect(decrypted?.model).toBe("gemini-3.1-flash-lite");
+    });
+
+    it("rejects use_saved_key=true fail-closed when switching to a different provider or when no saved key exists", async () => {
+      const session = buildSession();
+      const { cookiePair, csrfToken } = buildSessionCookie(session);
+      const aiCookiePair = buildAiConfigCookie({
+        provider: "gemini",
+        model: "gemini-3.5-flash-lite",
+        api_key: "AIzaSyGeminiOnlySecretKey1234567890",
+        consent_acknowledged: true,
+        user_sub: USER_SUB,
+        updated_at: "2026-12-14T00:00:00Z",
+      });
+
+      let upstreamCalled = false;
+      const deps = buildDeps({
+        fetchImpl: (async () => {
+          upstreamCalled = true;
+          return jsonResponse({ ok: true });
+        }) as typeof fetch,
+      });
+
+      const crossProviderRes = await handleSaveAiConfig(
+        new Request("https://app.career-memory.example/auth/ai-config", {
+          method: "POST",
+          headers: {
+            Origin: TEST_CONFIG.publicWebOrigin,
+            Cookie: `${cookiePair}; ${aiCookiePair}`,
+            "X-CSRF-Token": csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            provider: "groq",
+            model: "openai/gpt-oss-120b",
+            use_saved_key: true,
+            consent_acknowledged: true,
+            verify_before_save: true,
+          }),
+        }),
+        deps
+      );
+
+      expect(crossProviderRes.status).toBe(400);
+      expect(upstreamCalled).toBe(false);
+      const body = (await crossProviderRes.json()) as Record<string, unknown>;
+      expect(body.ok).toBe(false);
+      expect(body.error_code).toBe("SAVED_API_KEY_UNAVAILABLE");
+
+      const noCookieRes = await handleSaveAiConfig(
+        new Request("https://app.career-memory.example/auth/ai-config", {
+          method: "POST",
+          headers: {
+            Origin: TEST_CONFIG.publicWebOrigin,
+            Cookie: cookiePair,
+            "X-CSRF-Token": csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            provider: "gemini",
+            model: "gemini-3.5-flash-lite",
+            use_saved_key: true,
+            consent_acknowledged: true,
+            verify_before_save: true,
+          }),
+        }),
+        deps
+      );
+
+      expect(noCookieRes.status).toBe(400);
+      expect(upstreamCalled).toBe(false);
+    });
   });
 });

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Protocol
 
 from fastapi import APIRouter, Depends, FastAPI, Header, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
@@ -187,7 +188,7 @@ def create_identities_router(
             503: {"model": ErrorEnvelope, "description": "AUTH_VERIFICATION_UNAVAILABLE."},
         },
     )
-    async def list_identities_route(
+    def list_identities_route(
         request: Request,
         response: Response,
         access: WorkspaceAccessContext = Depends(_get_access),
@@ -273,7 +274,8 @@ def create_identities_router(
             ) from exc
 
         request_id = _resolve_request_id(request)
-        result = bound_service.confirm_identity_mapping(
+        result = await run_in_threadpool(
+            bound_service.confirm_identity_mapping,
             access,
             mapping_id=mapping_id,
             idempotency_key=normalized_key,
@@ -356,7 +358,8 @@ def create_identities_router(
             ) from exc
 
         request_id = _resolve_request_id(request)
-        result = bound_service.revoke_identity_mapping(
+        result = await run_in_threadpool(
+            bound_service.revoke_identity_mapping,
             access,
             mapping_id=mapping_id,
             idempotency_key=normalized_key,

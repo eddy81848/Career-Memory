@@ -21,6 +21,7 @@ from career_memory_api.auth.jwt_verifier import (
 from career_memory_api.auth.redaction import redact_text
 from career_memory_api.edge_guard.middleware import HmacWorkerTokenVerifier
 from career_memory_api.edge_guard.models import WorkerIdentity
+from career_memory_api.hosted_runtime.http_pool import get_shared_auth_http_pool
 from career_memory_api.hosted_runtime.jwks_client import (
     HttpsJwksProvider,
     _NoRedirectHandler,
@@ -36,27 +37,46 @@ _GOOGLE_METADATA_IDENTITY_BASE = (
 
 
 class GoogleMetadataOidcTokenMinter:
-    """Mints a Google Cloud Run OIDC ID token from the GCE/Cloud Run metadata server."""
+    """Mints and caches Google Cloud Run OIDC ID tokens from the GCE/Cloud Run metadata server."""
 
-    def __init__(self, *, timeout_seconds: float = 1.5) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 1.5,
+        cache_ttl_seconds: float = 2700.0,
+    ) -> None:
         self._timeout_seconds = max(0.2, float(timeout_seconds))
+        self._cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[str, float]] = {}
 
     def mint_id_token(self, audience: str) -> str:
-        encoded_aud = urllib.parse.quote(audience.strip(), safe="")
+        clean_aud = audience.strip()
+        now_mono = time.monotonic()
+        if self._cache_ttl_seconds > 0:
+            with self._lock:
+                cached = self._cache.get(clean_aud)
+                if cached is not None and now_mono < cached[1]:
+                    return cached[0]
+
+        encoded_aud = urllib.parse.quote(clean_aud, safe="")
         url = f"{_GOOGLE_METADATA_IDENTITY_BASE}?audience={encoded_aud}&format=full"
-        opener = urllib.request.build_opener(_NoRedirectHandler())
-        req = urllib.request.Request(
-            url,
-            headers={"Metadata-Flavor": "Google"},
+        resp = get_shared_auth_http_pool().request(
             method="GET",
+            url=url,
+            headers={"Metadata-Flavor": "Google"},
+            timeout_seconds=self._timeout_seconds,
+            max_bytes=16384,
         )
-        with opener.open(req, timeout=self._timeout_seconds) as resp:
-            if int(resp.status) != 200:
-                raise OSError(f"Metadata server returned HTTP {resp.status}.")
-            token = resp.read(16384).decode("utf-8").strip()
-            if not token:
-                raise OSError("Metadata server returned empty OIDC token.")
-            return token
+        if resp.status_code != 200:
+            raise OSError(f"Metadata server returned HTTP {resp.status_code}.")
+        token = resp.body.decode("utf-8").strip()
+        if not token:
+            raise OSError("Metadata server returned empty OIDC token.")
+        if self._cache_ttl_seconds > 0:
+            with self._lock:
+                self._cache[clean_aud] = (token, time.monotonic() + self._cache_ttl_seconds)
+        return token
 
 
 HttpPostFn = Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]]
@@ -68,19 +88,15 @@ def _default_no_redirect_http_post(
     body: bytes,
     timeout_seconds: float,
 ) -> tuple[int, bytes]:
-    opener = urllib.request.build_opener(_NoRedirectHandler())
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with opener.open(req, timeout=timeout_seconds) as resp:
-            return int(resp.status), resp.read(16384)
-    except urllib.error.HTTPError as exc:
-        err_body = b""
-        try:
-            if exc.fp is not None:
-                err_body = exc.fp.read(4096)
-        except Exception:  # noqa: BLE001
-            err_body = b""
-        return int(exc.code), err_body
+    resp = get_shared_auth_http_pool().request(
+        method="POST",
+        url=url,
+        headers=headers,
+        body=body,
+        timeout_seconds=timeout_seconds,
+        max_bytes=16384,
+    )
+    return resp.status_code, resp.body
 
 
 class HttpCloudRunWakeNotifier:
@@ -105,6 +121,7 @@ class HttpCloudRunWakeNotifier:
         allow_http_loopback_for_tests: bool = False,
         http_post: HttpPostFn | None = None,
         github_public_token_getter: Callable[[], str | None] | None = None,
+        non_blocking_wake: bool = False,
     ) -> None:
         self._worker_url = validate_pinned_auth_url(
             worker_url.rstrip("/"),
@@ -120,6 +137,7 @@ class HttpCloudRunWakeNotifier:
         self._hmac_issuer = hmac_issuer
         self._http_post: HttpPostFn = http_post or _default_no_redirect_http_post
         self._github_public_token_getter = github_public_token_getter
+        self._non_blocking_wake = bool(non_blocking_wake)
         self._recover_lock = threading.Lock()
         self._last_recover_nudge_by_ws: dict[str, float] = {}
         self.recover_nudges: int = 0
@@ -188,15 +206,17 @@ class HttpCloudRunWakeNotifier:
             return False
 
     def notify_job_available(self, signal: WakeSignal) -> None:
-        self._send_wake_payload(
-            {
-                "workspace_id": signal.workspace_id,
-                "job_id": signal.job_id,
-                "job_type": signal.job_type,
-                "target_sync_run_id": signal.target_sync_run_id,
-                "outbox_event_id": signal.outbox_event_id,
-            }
-        )
+        payload = {
+            "workspace_id": signal.workspace_id,
+            "job_id": signal.job_id,
+            "job_type": signal.job_type,
+            "target_sync_run_id": signal.target_sync_run_id,
+            "outbox_event_id": signal.outbox_event_id,
+        }
+        if self._non_blocking_wake:
+            threading.Thread(target=self._send_wake_payload, args=(payload,), daemon=True).start()
+            return
+        self._send_wake_payload(payload)
 
     def notify_deletion_job(
         self,
@@ -211,6 +231,20 @@ class HttpCloudRunWakeNotifier:
                 "deletion_job_id": deletion_job_id,
             }
         )
+
+    def notify_deletion_job_async(
+        self,
+        *,
+        workspace_id: str,
+        deletion_job_id: str | None = None,
+    ) -> None:
+        """Fire-and-forget post-commit worker wake for deletion jobs (zero event-loop blocking)."""
+        payload = {
+            "workspace_id": workspace_id,
+            "job_type": "SOURCE_DELETION",
+            "deletion_job_id": deletion_job_id,
+        }
+        threading.Thread(target=self._send_wake_payload, args=(payload,), daemon=True).start()
 
     def maybe_nudge_recover_async(
         self,

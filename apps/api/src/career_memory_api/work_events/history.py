@@ -164,7 +164,16 @@ def build_membership_snapshot(
                         WHERE ecm.workspace_id = %s::uuid
                           AND ecm.composite_event_id = %s::uuid
                           AND (
-                              (%s::integer IS NOT NULL AND ecm.composite_event_version = %s::integer)
+                              (
+                                  %s::integer IS NOT NULL
+                                  AND ecm.composite_event_version = (
+                                      SELECT MAX(ecm2.composite_event_version)
+                                      FROM public.event_composite_memberships ecm2
+                                      WHERE ecm2.workspace_id = ecm.workspace_id
+                                        AND ecm2.composite_event_id = ecm.composite_event_id
+                                        AND ecm2.composite_event_version <= %s::integer
+                                  )
+                              )
                               OR (%s::integer IS NULL AND ecm.status = 'ACTIVE')
                           )
                     ),
@@ -301,7 +310,16 @@ def insert_event_version_snapshot_single_sql(
                         WHERE ecm.workspace_id = %s::uuid
                           AND ecm.composite_event_id = %s::uuid
                           AND (
-                              (%s::integer IS NOT NULL AND ecm.composite_event_version = %s::integer)
+                              (
+                                  %s::integer IS NOT NULL
+                                  AND ecm.composite_event_version = (
+                                      SELECT MAX(ecm2.composite_event_version)
+                                      FROM public.event_composite_memberships ecm2
+                                      WHERE ecm2.workspace_id = ecm.workspace_id
+                                        AND ecm2.composite_event_id = ecm.composite_event_id
+                                        AND ecm2.composite_event_version <= %s::integer
+                                  )
+                              )
                               OR (%s::integer IS NULL AND ecm.status = 'ACTIVE')
                           )
                     ),

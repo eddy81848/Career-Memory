@@ -172,8 +172,11 @@ export type ProposalAtomStatus =
   | "STALE";
 
 export type ProposalAtomType =
+  | "PROBLEM"
   | "ACTION"
+  | "TECHNOLOGY"
   | "TECH"
+  | "RESULT"
   | "METRIC"
   | "ROLE"
   | "SCOPE"
@@ -192,6 +195,8 @@ export interface ProposalAtom {
 export interface ProposalEditSnapshot {
   text: string;
   verification: ProposalVerificationLevel;
+  atoms?: ProposalAtom[];
+  approvable?: boolean;
   editedAt: string;
   reason?: string;
 }
@@ -224,6 +229,7 @@ export interface ProposalItem {
   claimGenerationState?: ProposalClaimGenerationState;
   generationError?: string | null;
   compositeMemberCount?: number | null;
+  approvable?: boolean;
 }
 
 export interface EvidenceFactSummary {
@@ -237,6 +243,8 @@ export interface EvidenceFactSummary {
 export type EvidenceResolutionStatus =
   | "MATCHED"
   | "REVISION_MISMATCH"
+  | "INVALID_LOCATOR"
+  | "DELETED"
   | "UNAVAILABLE"
   | "POLICY_BLOCKED"
   | "LIMIT";
@@ -271,6 +279,8 @@ export interface ExportReceipt {
   containsRawQuotes: false;
   createdAt: string;
   renderedContent: string;
+  status?: "READY" | "INVALIDATED" | "DELETED";
+  invalidationReason?: string | null;
 }
 
 export interface PipelineProject {

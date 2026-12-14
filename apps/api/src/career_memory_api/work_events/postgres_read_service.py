@@ -933,10 +933,34 @@ class PostgresWorkEventsReadService:
         else:
             processing_status = "NOT_STARTED"
 
+        export_count = 0
+        if claim_count > 0:
+            cur.execute("SELECT to_regclass('public.exports') IS NOT NULL")
+            has_exp_tbl = cur.fetchone()
+            if has_exp_tbl and bool(has_exp_tbl[0]):
+                cur.execute(
+                    """
+                    SELECT COUNT(DISTINCT e.id)::integer
+                    FROM public.exports e
+                    JOIN public.export_claims ec
+                      ON ec.workspace_id = e.workspace_id
+                     AND ec.export_id = e.id
+                    JOIN public.claims c
+                      ON c.workspace_id = ec.workspace_id
+                     AND c.id = ec.claim_id
+                    WHERE e.workspace_id = %s::uuid
+                      AND e.status IN ('PENDING', 'READY')
+                      AND c.event_id = %s::uuid
+                    """,
+                    (workspace_id, event_id),
+                )
+                exp_row = cur.fetchone()
+                export_count = int(exp_row[0]) if exp_row is not None else 0
+
         downstream_impact = DownstreamImpactSummary(
             fact_count=fact_count,
             claim_count=claim_count,
-            export_count=0,
+            export_count=export_count,
             stale_fact_count=stale_fact_count,
             stale_claim_count=stale_claim_count,
             processing_status=processing_status,
@@ -2160,10 +2184,34 @@ class PostgresWorkEventsReadService:
         else:
             processing_status = "NOT_STARTED"
 
+        export_count = 0
+        if claim_count > 0:
+            cur.execute("SELECT to_regclass('public.exports') IS NOT NULL")
+            has_exp_tbl = cur.fetchone()
+            if has_exp_tbl and bool(has_exp_tbl[0]):
+                cur.execute(
+                    """
+                    SELECT COUNT(DISTINCT e.id)::integer
+                    FROM public.exports e
+                    JOIN public.export_claims ec
+                      ON ec.workspace_id = e.workspace_id
+                     AND ec.export_id = e.id
+                    JOIN public.claims c
+                      ON c.workspace_id = ec.workspace_id
+                     AND c.id = ec.claim_id
+                    WHERE e.workspace_id = %s::uuid
+                      AND e.status IN ('PENDING', 'READY')
+                      AND c.event_id = %s::uuid
+                    """,
+                    (workspace_id, event_id),
+                )
+                exp_row = cur.fetchone()
+                export_count = int(exp_row[0]) if exp_row is not None else 0
+
         return DownstreamImpactSummary(
             fact_count=fact_count,
             claim_count=claim_count,
-            export_count=0,
+            export_count=export_count,
             stale_fact_count=stale_fact_count,
             stale_claim_count=stale_claim_count,
             processing_status=processing_status,

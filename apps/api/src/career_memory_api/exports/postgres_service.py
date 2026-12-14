@@ -273,43 +273,11 @@ class PostgresExportService:
             with workspace_scoped_transaction(conn, access) as cur:
                 self._assert_live_workspace_membership(cur, access)
 
-                # Validate every requested claim exists in workspace and passes strict eligibility
-                for cid in claim_uuids:
-                    cur.execute(
-                        """
-                        SELECT id::text, version, status
-                        FROM public.claims
-                        WHERE workspace_id = %s::uuid
-                          AND id = %s::uuid
-                        """,
-                        (access.workspace_id, cid),
-                    )
-                    crow = cur.fetchone()
-                    if crow is None:
-                        raise WorkspaceResourceNotFoundError()
-                    ev = self._verification.evaluate_claim(
-                        cur, workspace_id=access.workspace_id, claim_id=cid
-                    )
-                    self._assert_claim_eligible_for_export(
-                        evaluation=ev,
-                        expected_version=expected_versions_norm.get(cid),
-                        export_policy=request.export_policy,
-                    )
-                    pre_evals[cid] = ev
-                    claim_versions[cid] = ev.claim_version
-                    required_unit_ids.update(ev.required_source_unit_ids)
-
-                input_hash = compute_export_input_hash(
-                    claim_versions=claim_versions,
-                    export_format=request.format,
-                    export_policy=request.export_policy,
-                    policy_version=self._policy_version,
-                )
-
-                # Idempotency check by (workspace_id, idempotency_key)
+                # MVP API Spec §9: Check Idempotency-Key replay BEFORE live claim version/eligibility checks
+                # so replays still recover the original receipt even if a claim version later changed.
                 cur.execute(
                     """
-                    SELECT id::text, input_hash
+                    SELECT id::text, format, export_policy, manifest, input_hash
                     FROM public.exports
                     WHERE workspace_id = %s::uuid
                       AND idempotency_key = %s
@@ -319,14 +287,58 @@ class PostgresExportService:
                 )
                 idem_row = cur.fetchone()
                 if idem_row is not None:
-                    if str(idem_row[1]) != input_hash:
+                    idem_export_id = str(idem_row[0])
+                    idem_fmt = str(idem_row[1])
+                    idem_policy = str(idem_row[2])
+                    idem_manifest = idem_row[3] if isinstance(idem_row[3], dict) else {}
+                    idem_claim_ids = sorted(
+                        str(k) for k in (idem_manifest.get("claim_versions") or {}).keys()
+                    )
+                    if (
+                        idem_fmt != request.format.value
+                        or idem_policy != request.export_policy.value
+                        or (idem_claim_ids and idem_claim_ids != sorted(claim_uuids))
+                    ):
                         raise ExportError(
                             status_code=409,
                             code="IDEMPOTENCY_CONFLICT",
                             message="Idempotency-Key was already used with a different export payload.",
                         )
-                    existing_replay_id = str(idem_row[0])
+                    existing_replay_id = idem_export_id
                 else:
+                    # Validate every requested claim exists in workspace and passes strict eligibility
+                    for cid in claim_uuids:
+                        cur.execute(
+                            """
+                            SELECT id::text, version, status
+                            FROM public.claims
+                            WHERE workspace_id = %s::uuid
+                              AND id = %s::uuid
+                            """,
+                            (access.workspace_id, cid),
+                        )
+                        crow = cur.fetchone()
+                        if crow is None:
+                            raise WorkspaceResourceNotFoundError()
+                        ev = self._verification.evaluate_claim(
+                            cur, workspace_id=access.workspace_id, claim_id=cid
+                        )
+                        self._assert_claim_eligible_for_export(
+                            evaluation=ev,
+                            expected_version=expected_versions_norm.get(cid),
+                            export_policy=request.export_policy,
+                        )
+                        pre_evals[cid] = ev
+                        claim_versions[cid] = ev.claim_version
+                        required_unit_ids.update(ev.required_source_unit_ids)
+
+                    input_hash = compute_export_input_hash(
+                        claim_versions=claim_versions,
+                        export_format=request.format,
+                        export_policy=request.export_policy,
+                        policy_version=self._policy_version,
+                    )
+
                     if parsed_res_id is not None:
                         cur.execute(
                             """
@@ -453,10 +465,12 @@ class PostgresExportService:
                 inv_reason = gate_res.reason_code or (
                     err.code if err is not None else "REFETCH_FAILED"
                 )
+                is_retryable_err = bool(err.retryable) if err is not None else False
                 self._mark_export_invalidated(
                     access,
                     export_id=export_id,
                     reason=inv_reason,
+                    release_idempotency_key=is_retryable_err,
                 )
                 raise ExportError(
                     status_code=err.http_status if err is not None else 409,
@@ -1166,25 +1180,44 @@ class PostgresExportService:
         *,
         export_id: str,
         reason: str,
+        release_idempotency_key: bool = False,
     ) -> None:
         ts = self._now_fn()
         with self._api_connection_factory() as conn:
             with workspace_scoped_transaction(conn, access) as cur:
-                cur.execute(
-                    """
-                    UPDATE public.exports
-                    SET status = 'INVALIDATED',
-                        invalidation_reason = %s,
-                        invalidated_at = %s,
-                        completed_at = NULL,
-                        artifact_payload = NULL,
-                        updated_at = %s
-                    WHERE workspace_id = %s::uuid
-                      AND id = %s::uuid
-                      AND status IN ('PENDING', 'READY')
-                    """,
-                    (reason, ts, ts, access.workspace_id, export_id),
-                )
+                if release_idempotency_key:
+                    cur.execute(
+                        """
+                        UPDATE public.exports
+                        SET status = 'INVALIDATED',
+                            invalidation_reason = %s,
+                            invalidated_at = %s,
+                            completed_at = NULL,
+                            artifact_payload = NULL,
+                            idempotency_key = LEFT(idempotency_key || ':retryable-failed:' || id::text, 255),
+                            updated_at = %s
+                        WHERE workspace_id = %s::uuid
+                          AND id = %s::uuid
+                          AND status IN ('PENDING', 'READY')
+                        """,
+                        (reason, ts, ts, access.workspace_id, export_id),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE public.exports
+                        SET status = 'INVALIDATED',
+                            invalidation_reason = %s,
+                            invalidated_at = %s,
+                            completed_at = NULL,
+                            artifact_payload = NULL,
+                            updated_at = %s
+                        WHERE workspace_id = %s::uuid
+                          AND id = %s::uuid
+                          AND status IN ('PENDING', 'READY')
+                        """,
+                        (reason, ts, ts, access.workspace_id, export_id),
+                    )
                 self._insert_audit_event(
                     cur,
                     workspace_id=access.workspace_id,

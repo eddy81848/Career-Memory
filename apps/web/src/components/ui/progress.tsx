@@ -23,23 +23,26 @@ const TONE_CLASSES: Record<ProgressTone, string> = {
 export const Progress = React.forwardRef<
   React.ComponentRef<typeof ProgressPrimitive.Root>,
   ProgressProps
->(({ className, value = 0, tone = "default", size = "md", ...props }, ref) => {
-  const clamped = Math.max(0, Math.min(100, Math.round(value)));
+>(({ className, value = 0, max = 100, tone = "default", size = "md", ...props }, ref) => {
+  const safeMax = Number.isFinite(max) && max > 0 ? max : 100;
+  const safeVal = Number.isFinite(value) ? value : 0;
+  const clamped = Math.max(0, Math.min(safeMax, Math.round(safeVal)));
+  const pct = Math.max(0, Math.min(100, (clamped / safeMax) * 100));
   return (
     <ProgressPrimitive.Root
       ref={ref}
+      {...props}
       value={clamped}
-      max={100}
+      max={safeMax}
       className={cn(
         "ui-progress",
         size === "sm" ? "ui-progress--sm" : "ui-progress--md",
         className
       )}
-      {...props}
     >
       <ProgressPrimitive.Indicator
         className={cn("ui-progress__indicator", TONE_CLASSES[tone])}
-        style={{ transform: `translateX(-${100 - clamped}%)` }}
+        style={{ transform: `translateX(-${100 - pct}%)` }}
       />
     </ProgressPrimitive.Root>
   );

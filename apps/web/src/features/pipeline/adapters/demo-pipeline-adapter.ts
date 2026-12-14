@@ -51,6 +51,7 @@ import type {
   AnalysisExecutionOptions,
   AnalysisExecutionResult,
   ClaimGenerationExecutionOptions,
+  DisconnectLlmResult,
   ImportExecutionOptions,
   ImportExecutionResult,
   PipelineAdapter,
@@ -437,12 +438,54 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     return this.storageOverride ?? getSafeStorage();
   }
 
+  private persistDemoCompositeMembers(): void {
+    const storage = this.resolveStorage();
+    if (!storage) return;
+    try {
+      const obj: Record<string, WorkEventSummaryItem[]> = {};
+      for (const [k, v] of this.demoCompositeMembers.entries()) {
+        obj[k] = v;
+      }
+      storage.setItem("cm_demo_composite_members_v1", JSON.stringify(obj));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  private loadDemoCompositeMembers(): void {
+    const storage = this.resolveStorage();
+    if (!storage) return;
+    try {
+      const raw = storage.getItem("cm_demo_composite_members_v1");
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, WorkEventSummaryItem[]>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (Array.isArray(v)) {
+            this.demoCompositeMembers.set(k, v);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt demo cache
+    }
+  }
+
   public async hydrate(): Promise<RuntimeHydrationResult> {
     const storage = this.resolveStorage();
     const raw = storage ? storage.getItem(LOCAL_PERSISTENCE_KEY) : null;
     const saved = deserializeLocalWorkspace(raw);
 
     if (saved && saved.demoSignedIn) {
+      this.loadDemoCompositeMembers();
+      // Hydrate in-memory Step 2 workEvents map from persisted projects so reload + Step 2 actions never wipe events!
+      for (const proj of saved.projects) {
+        if (proj.lockedRepository && proj.workEvents.length > 0) {
+          this.demoEventsByRepo.set(proj.lockedRepository.repoId, [
+            ...proj.workEvents,
+          ]);
+        }
+      }
       const llm: LlmConnectionConfig = {
         configured: saved.demoLlmConfigured,
         provider: saved.demoLlmProvider,
@@ -519,7 +562,12 @@ export class DemoPipelineAdapter implements PipelineAdapter {
   }
 
   public async signOut(): Promise<void> {
-    this.resolveStorage()?.removeItem(LOCAL_PERSISTENCE_KEY);
+    const storage = this.resolveStorage();
+    storage?.removeItem(LOCAL_PERSISTENCE_KEY);
+    storage?.removeItem("cm_demo_composite_members_v1");
+    this.demoEventsByRepo.clear();
+    this.demoCompositeMembers.clear();
+    this.demoFactsByEvent.clear();
   }
 
   public async saveLlmConfig(input: {
@@ -570,16 +618,19 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     };
   }
 
-  public async disconnectLlmConfig(): Promise<LlmConnectionConfig> {
+  public async disconnectLlmConfig(): Promise<DisconnectLlmResult> {
     return {
-      configured: false,
-      provider: null,
-      model: null,
-      keyHint: null,
-      consentAcknowledged: false,
-      verifiedAt: null,
-      latencyMs: null,
-      presets: DEFAULT_AI_PROVIDER_PRESETS,
+      ok: true,
+      llm: {
+        configured: false,
+        provider: null,
+        model: null,
+        keyHint: null,
+        consentAcknowledged: false,
+        verifiedAt: null,
+        latencyMs: null,
+        presets: DEFAULT_AI_PROVIDER_PRESETS,
+      },
     };
   }
 
@@ -644,7 +695,12 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     const baseProposals = buildProposalsForRepo(repo);
     const created: WorkEventSummaryItem[] = baseProposals.map((p, idx) => {
       const isDirect = p.anchorType === "DIRECT_COMMIT";
-      const prNum = isDirect ? null : 142 + idx * 8;
+      const parsedPrMatch = p.anchorRef.match(/#(\d+)/);
+      const prNum = isDirect
+        ? null
+        : parsedPrMatch
+          ? Number(parsedPrMatch[1])
+          : 142 + idx * 8;
       return {
         event_id: p.eventId,
         workspace_id: DEMO_ACCOUNT.workspaceId,
@@ -732,34 +788,38 @@ export class DemoPipelineAdapter implements PipelineAdapter {
       primary_anchor_source_object_id:
         ev.anchor_mode === "USER_COMPOSITE" ? null : `so_${ev.event_id}`,
       anchor_scope: { kind: ev.anchor_mode },
-      evidence_memberships: [
-        {
-          membership_id: `em_${ev.event_id}_1`,
-          source_object_id: `so_${ev.event_id}_1`,
-          object_type: ev.anchor_mode === "DIRECT_COMMIT" ? "COMMIT" : "PULL_REQUEST",
-          provider_object_id: `prov_${ev.event_id}_1`,
-          relation_class: "MUST_LINK",
-          relation_type: "ANCHOR_PRIMARY",
-          origin: "SOURCE",
-          title: `${ev.title} (핵심 구현 변경)`,
-          subtitle: "apps/api/src · 핵심 도메인 로직",
-          file_paths: ["apps/api/src/core.py"],
-          occurred_at: ev.occurred_start_at,
-        },
-        {
-          membership_id: `em_${ev.event_id}_2`,
-          source_object_id: `so_${ev.event_id}_2`,
-          object_type: "COMMIT",
-          provider_object_id: `prov_${ev.event_id}_2`,
-          relation_class: "MUST_LINK",
-          relation_type: "PR_COMMIT",
-          origin: "SOURCE",
-          title: "테스트 케이스 및 BFF 연동 보강",
-          subtitle: "apps/web/src · 통합 테스트",
-          file_paths: ["apps/web/src/adapter.ts"],
-          occurred_at: ev.occurred_end_at,
-        },
-      ],
+      evidence_memberships:
+        ev.anchor_mode === "USER_COMPOSITE"
+          ? []
+          : [
+              {
+                membership_id: `em_${ev.event_id}_1`,
+                source_object_id: `so_${ev.event_id}_1`,
+                object_type:
+                  ev.anchor_mode === "DIRECT_COMMIT" ? "COMMIT" : "PULL_REQUEST",
+                provider_object_id: `prov_${ev.event_id}_1`,
+                relation_class: "MUST_LINK",
+                relation_type: "ANCHOR_PRIMARY",
+                origin: "SOURCE",
+                title: `${ev.title} (핵심 구현 변경)`,
+                subtitle: "apps/api/src · 핵심 도메인 로직",
+                file_paths: ["apps/api/src/core.py"],
+                occurred_at: ev.occurred_start_at,
+              },
+              {
+                membership_id: `em_${ev.event_id}_2`,
+                source_object_id: `so_${ev.event_id}_2`,
+                object_type: "COMMIT",
+                provider_object_id: `prov_${ev.event_id}_2`,
+                relation_class: "MUST_LINK",
+                relation_type: "PR_COMMIT",
+                origin: "SOURCE",
+                title: "테스트 케이스 및 BFF 연동 보강",
+                subtitle: "apps/web/src · 통합 테스트",
+                file_paths: ["apps/web/src/adapter.ts"],
+                occurred_at: ev.occurred_end_at,
+              },
+            ],
       context_relations:
         ev.context_count > 0
           ? [
@@ -857,9 +917,11 @@ export class DemoPipelineAdapter implements PipelineAdapter {
             problem: input.problem,
             action: input.action,
             outcome: input.outcome,
+            status: "CANDIDATE" as const,
             created_by: "USER" as const,
             version: e.version + 1,
             etag: `"v${e.version + 1}"`,
+            updated_at: new Date().toISOString(),
           }
         : e
     );
@@ -872,10 +934,52 @@ export class DemoPipelineAdapter implements PipelineAdapter {
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
     const repoId = events[0]?.source_resource_id;
     if (!repoId) return { ok: true, workEvents: [] };
-    const ids = new Set(events.map((e) => e.event_id));
+    const compositeAttempt = events.filter(
+      (e) => e.anchor_mode === "USER_COMPOSITE" && e.status !== "REJECTED"
+    );
+    const targets = events.filter(
+      (e) => e.status !== "REJECTED" && e.anchor_mode !== "USER_COMPOSITE"
+    );
+    if (targets.length === 0) {
+      return {
+        ok: false,
+        error:
+          compositeAttempt.length > 0
+            ? "병합된 작업(USER_COMPOSITE)은 직접 제외할 수 없습니다. 먼저 '병합 해제'를 실행해 주세요."
+            : "제외할 수 있는 작업 단위가 없습니다.",
+      };
+    }
+    const ids = new Set(targets.map((e) => e.event_id));
     const list = (this.demoEventsByRepo.get(repoId) ?? []).map((e) =>
       ids.has(e.event_id)
         ? { ...e, status: "REJECTED" as const, version: e.version + 1, etag: `"v${e.version + 1}"` }
+        : e
+    );
+    this.demoEventsByRepo.set(repoId, list);
+    if (compositeAttempt.length > 0) {
+      return {
+        ok: false,
+        workEvents: [...list],
+        error: `${targets.length}건 제외 완료 · 병합된 작업(USER_COMPOSITE) ${compositeAttempt.length}건은 '병합 해제' 후 제외할 수 있습니다.`,
+      };
+    }
+    return { ok: true, workEvents: [...list] };
+  }
+
+  public async restoreWorkEvents(
+    events: WorkEventSummaryItem[]
+  ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
+    const repoId = events[0]?.source_resource_id;
+    if (!repoId) return { ok: true, workEvents: [] };
+    const ids = new Set(events.map((e) => e.event_id));
+    const list = (this.demoEventsByRepo.get(repoId) ?? []).map((e) =>
+      ids.has(e.event_id) && e.status === "REJECTED"
+        ? {
+            ...e,
+            status: "CANDIDATE" as const,
+            version: e.version + 1,
+            etag: `"v${e.version + 1}"`,
+          }
         : e
     );
     this.demoEventsByRepo.set(repoId, list);
@@ -948,7 +1052,7 @@ export class DemoPipelineAdapter implements PipelineAdapter {
       workspace_id: DEMO_ACCOUNT.workspaceId,
       source_resource_id: repoId,
       anchor_mode: "USER_COMPOSITE",
-      status: "CONFIRMED",
+      status: "CANDIDATE",
       version: 1,
       etag: '"v1"',
       is_active_top_level: true,
@@ -962,8 +1066,8 @@ export class DemoPipelineAdapter implements PipelineAdapter {
       reviewed_at: now,
       updated_at: now,
       review_flags: [],
-      allowed_actions: ["CONFIRM", "EDIT", "REJECT", "DISSOLVE"],
-      evidence_count: input.members.reduce((sum, m) => sum + m.evidence_count, 0),
+      allowed_actions: ["CONFIRM", "EDIT", "DISSOLVE"],
+      evidence_count: 0,
       context_count: input.members.reduce((sum, m) => sum + m.context_count, 0),
       direct_commit_badge: null,
       composite_summary: {
@@ -973,11 +1077,12 @@ export class DemoPipelineAdapter implements PipelineAdapter {
         regeneration_status: "COMPLETE",
       },
       activity_summary: {
-        summary_line: `${input.members.length}개 작업을 하나의 논리적 Work Event로 병합 · 근거 ${input.members.reduce((s, m) => s + m.evidence_count, 0)}건`,
+        summary_line: `${input.members.length}개 작업을 하나의 논리적 Work Event로 병합`,
       },
       policy_state: { status: "ACTIVE" },
     };
     this.demoCompositeMembers.set(compId, [...input.members]);
+    this.persistDemoCompositeMembers();
     const current = this.demoEventsByRepo.get(repoId) ?? [];
     const next = [composite, ...current.filter((e) => !memberIds.has(e.event_id))];
     this.demoEventsByRepo.set(repoId, next);
@@ -994,9 +1099,16 @@ export class DemoPipelineAdapter implements PipelineAdapter {
   }> {
     const repoId = input.event.source_resource_id;
     const restored = (this.demoCompositeMembers.get(input.event.event_id) ?? []).map(
-      (m) => ({ ...m, status: "CANDIDATE" as const, version: m.version + 1 })
+      (m) => ({
+        ...m,
+        status: m.status === "CONFIRMED" ? ("CONFIRMED" as const) : ("CANDIDATE" as const),
+        version: m.version + 1,
+        etag: `"v${m.version + 1}"`,
+        updated_at: new Date().toISOString(),
+      })
     );
     this.demoCompositeMembers.delete(input.event.event_id);
+    this.persistDemoCompositeMembers();
     const current = this.demoEventsByRepo.get(repoId) ?? [];
     const next = [
       ...restored,
@@ -1118,21 +1230,47 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     ];
     const stagePercents = [32, 72, 95];
 
-    for (let idx = 0; idx < logs.length; idx++) {
-      const now = new Date().toISOString();
-      const updatedLogs = logs.map((l, i) => {
-        if (i < idx) return { ...l, status: "completed" as const, timestamp: l.timestamp ?? now };
-        if (i === idx) return { ...l, status: "running" as const, timestamp: now };
-        return l;
-      });
-      options.onProgress({
-        stageMode: "generate",
-        percent: stagePercents[idx],
-        currentMessage: stageMessages[idx],
-        logs: updatedLogs,
-      });
-      await sleep(this.stepDelayMs, options.signal);
-      logs[idx] = { ...logs[idx], status: "completed", timestamp: new Date().toISOString() };
+    try {
+      for (let idx = 0; idx < logs.length; idx++) {
+        const now = new Date().toISOString();
+        const updatedLogs = logs.map((l, i) => {
+          if (i < idx) return { ...l, status: "completed" as const, timestamp: l.timestamp ?? now };
+          if (i === idx) return { ...l, status: "running" as const, timestamp: now };
+          return l;
+        });
+        options.onProgress({
+          stageMode: "generate",
+          percent: stagePercents[idx],
+          currentMessage: stageMessages[idx],
+          logs: updatedLogs,
+        });
+        await sleep(this.stepDelayMs, options.signal);
+        logs[idx] = { ...logs[idx], status: "completed", timestamp: new Date().toISOString() };
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return {
+          ok: false,
+          phase: "failed",
+          syncRunId: null,
+          proposals: [],
+          logs,
+          errorCode: "CANCELLED",
+          errorMessage: "AI 성과 문장 생성이 취소되었습니다.",
+          retryable: true,
+        };
+      }
+      return {
+        ok: false,
+        phase: "failed",
+        syncRunId: null,
+        proposals: [],
+        logs,
+        errorCode: "GENERATION_FAILED",
+        errorMessage:
+          err instanceof Error ? err.message : "AI 성과 문장 생성 중 오류가 발생했습니다.",
+        retryable: true,
+      };
     }
 
     const templateByEvent = new Map(
@@ -1531,13 +1669,18 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     updated: Partial<ProposalItem> & { claimText: string };
   }> {
     await sleep(Math.min(this.stepDelayMs, 160));
+    const resolvedClaimId = proposal.claimId ?? `clm_${proposal.eventId}`;
     const hasUnsup = proposal.atoms.some((a) => a.status === "UNSUPPORTED");
     if (hasUnsup) {
       return {
         ok: true,
         updated: {
-          claimText: `${repository.name} 저장소에 변경 경로 기반 선택적 CI 감지 스크립트(detect_ci_changes.py)를 도입해 불필요한 테스트·빌드 실행을 방지했습니다.`,
+          claimId: resolvedClaimId,
+          claimVersion: proposal.claimVersion + 1,
+          claimText: `${repository.name} 저장소에서 ${proposal.title} 변경을 원문 근거 범위 내에서 구현하고 정적 게이트·테스트 검증을 완료했습니다.`,
           verification: "SOURCE_VERIFIED",
+          status: "pending",
+          approvable: true,
           atoms: proposal.atoms.map((a) =>
             a.status === "UNSUPPORTED"
               ? {
@@ -1553,11 +1696,22 @@ export class DemoPipelineAdapter implements PipelineAdapter {
       };
     }
 
+    const baseText = proposal.claimText.trim()
+      ? proposal.claimText.replace(/^\[재생성\]\s*/, "")
+      : `${repository.name} 저장소의 ${proposal.title} 기여를 원문 근거 기반으로 정리했습니다.`;
+
     return {
       ok: true,
       updated: {
-        claimText: `[재생성] ${proposal.claimText.replace(/^\[재생성\]\s*/, "")}`,
+        claimId: resolvedClaimId,
+        claimText: `[재생성] ${baseText}`,
         claimVersion: proposal.claimVersion + 1,
+        verification:
+          proposal.verification === "UNVERIFIED"
+            ? "SOURCE_VERIFIED"
+            : proposal.verification,
+        status: "pending",
+        approvable: true,
       },
     };
   }
@@ -1623,12 +1777,27 @@ export class DemoPipelineAdapter implements PipelineAdapter {
   }): Promise<{ ok: boolean; receipt: ExportReceipt }> {
     await sleep(Math.min(this.stepDelayMs, 100));
     const confirmedCount = input.project.proposals.filter(
-      (p) => p.status === "confirmed"
+      (p) =>
+        p.status === "confirmed" &&
+        (input.policy === "SOURCE_VERIFIED_ONLY"
+          ? p.verification === "SOURCE_VERIFIED"
+          : true)
     ).length;
+    const filteredProject: PipelineProject =
+      input.policy === "SOURCE_VERIFIED_ONLY"
+        ? {
+            ...input.project,
+            proposals: input.project.proposals.map((p) =>
+              p.status === "confirmed" && p.verification !== "SOURCE_VERIFIED"
+                ? { ...p, status: "pending" as const }
+                : p
+            ),
+          }
+        : input.project;
     const renderedContent =
       input.format === "JSON"
-        ? renderCareerMemoryJson(input.project)
-        : renderCareerMemoryMarkdown(input.project);
+        ? renderCareerMemoryJson(filteredProject)
+        : renderCareerMemoryMarkdown(filteredProject);
 
     return {
       ok: true,
@@ -1640,6 +1809,8 @@ export class DemoPipelineAdapter implements PipelineAdapter {
         containsRawQuotes: false,
         createdAt: new Date().toISOString(),
         renderedContent,
+        status: "READY",
+        invalidationReason: null,
       },
     };
   }

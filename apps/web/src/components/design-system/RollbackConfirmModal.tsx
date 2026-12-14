@@ -13,20 +13,26 @@ import {
 } from "@/components/ui";
 import {
   PIPELINE_STEPS,
+  type PipelineRuntimeMode,
   type RollbackRequest,
 } from "@/features/pipeline/types";
 
 export interface RollbackConfirmModalProps {
   request: RollbackRequest | null;
+  mode?: PipelineRuntimeMode;
+  busy?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }
 
 export function RollbackConfirmModal({
   request,
+  mode = "demo",
+  busy = false,
   onCancel,
   onConfirm,
 }: RollbackConfirmModalProps) {
+  const isServerBacked = mode !== "demo";
   const targetMeta = request
     ? PIPELINE_STEPS.find((s) => s.id === request.targetStep)
     : null;
@@ -40,7 +46,7 @@ export function RollbackConfirmModal({
     <Dialog
       open={Boolean(request)}
       onOpenChange={(open) => {
-        if (!open) onCancel();
+        if (!open && !busy) onCancel();
       }}
     >
       <DialogContent
@@ -58,10 +64,18 @@ export function RollbackConfirmModal({
             </DialogTitle>
           </div>
           <DialogDescription>
-            <strong>
-              해당 단계부터 다시 시작하면 이후 단계의 작업 내용이 모두 삭제되고
-              여기서부터 다시 시작됩니다.
-            </strong>
+            {isServerBacked ? (
+              <strong>
+                해당 단계로 돌아가 이후 단계 작업을 새로 시작합니다. 기존 서버
+                감사 이력·이전 버전은 보존(ER-012)되며, 영구 삭제는 상단
+                &apos;검색 · 삭제 관리&apos;(OD-003)에서 진행할 수 있습니다.
+              </strong>
+            ) : (
+              <strong>
+                해당 단계부터 다시 시작하면 이후 단계의 작업 내용이 모두 삭제되고
+                여기서부터 다시 시작됩니다.
+              </strong>
+            )}
           </DialogDescription>
         </DialogHeader>
 
@@ -69,7 +83,7 @@ export function RollbackConfirmModal({
           <div className="cm-rollback-modal__body">
             <div className="cm-rollback-modal__box">
               <p className="cm-rollback-modal__box-title">
-                초기화되는 이후 단계
+                {isServerBacked ? "다시 진행되는 이후 단계" : "초기화되는 이후 단계"}
               </p>
               <ul className="cm-rollback-modal__list">
                 {affectedMetas.map((step) => (
@@ -77,10 +91,16 @@ export function RollbackConfirmModal({
                     <span className="mono">Step {step.id}</span> ·{" "}
                     {step.shortTitle}
                     {step.id === 2
-                      ? " (작업 단위 확정 · 병합 · 분할 작업 초기화)"
+                      ? isServerBacked
+                        ? " (작업 단위 목록을 다시 불러와 재정리)"
+                        : " (작업 단위 확정 · 병합 · 분할 작업 초기화)"
                       : step.id === 3
-                        ? " (AI 제안 검토 · 수정 · 컨펌 상태 삭제)"
-                        : " (최종 결과물 확정 · 내보내기 이력 삭제)"}
+                        ? isServerBacked
+                          ? " (AI 성과 문장을 새로 생성·재검토)"
+                          : " (AI 제안 검토 · 수정 · 컨펌 상태 삭제)"
+                        : isServerBacked
+                          ? " (새로 확정된 항목으로 최종 결과물·내보내기 재생성)"
+                          : " (최종 결과물 확정 · 내보내기 이력 삭제)"}
                   </li>
                 ))}
               </ul>
@@ -106,6 +126,7 @@ export function RollbackConfirmModal({
           <Button
             type="button"
             variant="outline"
+            disabled={busy}
             onClick={onCancel}
             data-testid="rollback-cancel-btn"
           >
@@ -114,6 +135,7 @@ export function RollbackConfirmModal({
           <Button
             type="button"
             variant="danger"
+            disabled={busy}
             onClick={onConfirm}
             data-testid="rollback-confirm-btn"
           >

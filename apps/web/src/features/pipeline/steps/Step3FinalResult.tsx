@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
@@ -14,6 +15,7 @@ import {
   Pencil,
   Plus,
   ShieldCheck,
+  Trash2,
   Undo2,
 } from "lucide-react";
 import {
@@ -26,6 +28,7 @@ import {
   TabsList,
   TabsTrigger,
 } from "@/components/ui";
+import { sanitizeGithubActivityUrl } from "@/domain/event-review-presenter";
 import {
   computeExportPolicyForProposals,
   renderCareerMemoryJson,
@@ -33,15 +36,36 @@ import {
 } from "../engine";
 import type {
   ExportFileFormat,
+  ExportPolicyMode,
+  ExportReceipt,
   FinalViewFormat,
   PipelineProject,
   ProposalItem,
+  ProposalVerificationLevel,
 } from "../types";
+
+function getVerificationBadgeTone(
+  level: ProposalVerificationLevel
+): "success" | "info" | "warning" | "danger" {
+  switch (level) {
+    case "SOURCE_VERIFIED":
+      return "success";
+    case "USER_CONFIRMED":
+      return "info";
+    case "MIXED":
+      return "warning";
+    default:
+      return "danger";
+  }
+}
 
 export interface Step3FinalResultProps {
   project: PipelineProject;
   busy: boolean;
-  onEditProposal: (proposalId: string, nextText: string) => void;
+  onEditProposal: (
+    proposalId: string,
+    nextText: string
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
   onUndoProposalEdit: (proposalId: string) => void;
   onUpdateDocument: (patch: {
     finalHeadline?: string;
@@ -49,7 +73,12 @@ export interface Step3FinalResultProps {
     finalFormat?: FinalViewFormat;
     showCitations?: boolean;
   }) => void;
-  onExportFile: (format: ExportFileFormat) => Promise<void>;
+  onExportFile: (
+    format: ExportFileFormat,
+    policy?: ExportPolicyMode
+  ) => Promise<void>;
+  onDownloadExport?: (receipt: ExportReceipt) => Promise<void> | void;
+  onDeleteExport?: (exportId: string) => Promise<void> | void;
   onOpenProjectHub: () => void;
   onCreateNewProject: () => void;
 }
@@ -61,6 +90,8 @@ export function Step3FinalResult({
   onUndoProposalEdit,
   onUpdateDocument,
   onExportFile,
+  onDownloadExport,
+  onDeleteExport,
   onOpenProjectHub,
   onCreateNewProject,
 }: Step3FinalResultProps) {
@@ -70,31 +101,81 @@ export function Step3FinalResult({
 
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [itemTextDraft, setItemTextDraft] = useState("");
+  const [itemEditError, setItemEditError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const [exportingFormat, setExportingFormat] =
     useState<ExportFileFormat | null>(null);
+
+  useEffect(() => {
+    if (!editingHeader) {
+      setHeadlineDraft(project.finalHeadline);
+      setSummaryDraft(project.finalSummary);
+    }
+  }, [project.id, project.finalHeadline, project.finalSummary, editingHeader]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const confirmedProposals = useMemo(
     () => project.proposals.filter((p) => p.status === "confirmed"),
     [project.proposals]
   );
 
-  const exportPolicy = useMemo(
+  const defaultExportPolicy = useMemo(
     () => computeExportPolicyForProposals(project.proposals),
     [project.proposals]
   );
 
+  const [policyOverride, setPolicyOverride] = useState<ExportPolicyMode | null>(
+    null
+  );
+  useEffect(() => {
+    setPolicyOverride(null);
+  }, [project.id]);
+
+  const exportPolicy: ExportPolicyMode = policyOverride ?? defaultExportPolicy;
+
+  const exportableProposals = useMemo(
+    () =>
+      exportPolicy === "SOURCE_VERIFIED_ONLY"
+        ? confirmedProposals.filter((p) => p.verification === "SOURCE_VERIFIED")
+        : confirmedProposals,
+    [confirmedProposals, exportPolicy]
+  );
+
+  const effectiveProjectForExport = useMemo(
+    () =>
+      exportPolicy === "SOURCE_VERIFIED_ONLY"
+        ? {
+            ...project,
+            proposals: project.proposals.map((p) =>
+              p.status === "confirmed" && p.verification !== "SOURCE_VERIFIED"
+                ? { ...p, status: "pending" as const }
+                : p
+            ),
+          }
+        : project,
+    [project, exportPolicy]
+  );
+
   const markdownOutput = useMemo(
-    () => renderCareerMemoryMarkdown(project),
-    [project]
+    () => renderCareerMemoryMarkdown(effectiveProjectForExport),
+    [effectiveProjectForExport]
   );
 
   const jsonOutput = useMemo(
-    () => renderCareerMemoryJson(project),
-    [project]
+    () => renderCareerMemoryJson(effectiveProjectForExport),
+    [effectiveProjectForExport]
   );
 
   const handleCopy = async () => {
+    if (exportableProposals.length === 0) return;
     const textToCopy =
       project.finalFormat === "json" ? jsonOutput : markdownOutput;
     try {
@@ -103,25 +184,41 @@ export function Step3FinalResult({
       // Fallback in non-secure test contexts
     }
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1800);
   };
 
   const handleDownloadExport = async (format: ExportFileFormat) => {
     setExportingFormat(format);
-    await onExportFile(format);
-    setExportingFormat(null);
+    try {
+      await onExportFile(format, exportPolicy);
+    } finally {
+      setExportingFormat(null);
+    }
   };
 
   const startItemEdit = (item: ProposalItem) => {
     setEditingItemId(item.id);
     setItemTextDraft(item.claimText);
+    setItemEditError(null);
   };
 
-  const saveItemEdit = (proposalId: string) => {
+  const saveItemEdit = async (proposalId: string) => {
     if (!itemTextDraft.trim()) return;
-    onEditProposal(proposalId, itemTextDraft.trim());
+    setItemEditError(null);
+    const res = await onEditProposal(proposalId, itemTextDraft.trim());
+    if (res && !res.ok) {
+      setItemEditError(res.error ?? "문장 수정에 실패했습니다.");
+      return;
+    }
     setEditingItemId(null);
     setItemTextDraft("");
+    setItemEditError(null);
   };
 
   return (
@@ -142,6 +239,7 @@ export function Step3FinalResult({
             type="button"
             variant="outline"
             size="sm"
+            disabled={exportableProposals.length === 0}
             onClick={handleCopy}
             data-testid="final-copy-btn"
           >
@@ -162,7 +260,7 @@ export function Step3FinalResult({
             variant="primary"
             size="sm"
             disabled={
-              busy || exportingFormat !== null || confirmedProposals.length === 0
+              busy || exportingFormat !== null || exportableProposals.length === 0
             }
             onClick={() => handleDownloadExport("MARKDOWN")}
             data-testid="final-export-md-btn"
@@ -175,7 +273,7 @@ export function Step3FinalResult({
             variant="outline"
             size="sm"
             disabled={
-              busy || exportingFormat !== null || confirmedProposals.length === 0
+              busy || exportingFormat !== null || exportableProposals.length === 0
             }
             onClick={() => handleDownloadExport("JSON")}
             data-testid="final-export-json-btn"
@@ -186,15 +284,31 @@ export function Step3FinalResult({
         </div>
       </div>
 
-      {/* Zero-Quote Policy Bar */}
+      {/* Zero-Quote Policy Bar (UC-06 Explicit Export Policy Selection) */}
       <div className="cm-policy-strip">
         <div className="cm-policy-strip__left">
           <ShieldCheck className="ui-icon-sm cm-text-success" aria-hidden="true" />
           <Badge tone="success">Zero-Quote Export (원문 코드 인용 0건)</Badge>
-          <Badge tone={exportPolicy === "SOURCE_VERIFIED_ONLY" ? "success" : "info"}>
-            정책: {exportPolicy}
-          </Badge>
-          <span className="mono">승인 항목 {confirmedProposals.length}건</span>
+          <select
+            className="cm-input mono"
+            style={{ width: "auto", padding: "0.25rem 0.5rem", fontSize: "0.78rem" }}
+            value={exportPolicy}
+            onChange={(e) =>
+              setPolicyOverride(e.target.value as ExportPolicyMode)
+            }
+            aria-label="내보내기 검증 정책 선택"
+            data-testid="final-export-policy-select"
+          >
+            <option value="SOURCE_VERIFIED_ONLY">
+              SOURCE_VERIFIED_ONLY (원문 검증 항목만)
+            </option>
+            <option value="ALLOW_USER_CONFIRMED">
+              ALLOW_USER_CONFIRMED (사용자 확인 포함)
+            </option>
+          </select>
+          <span className="mono">
+            내보내기 대상 {exportableProposals.length} / 승인 {confirmedProposals.length}건
+          </span>
         </div>
 
         <label className="cm-toggle-label">
@@ -328,13 +442,7 @@ export function Step3FinalResult({
                     <div className="cm-resume-item__top">
                       <span className="cm-resume-item__title">{item.title}</span>
                       <div className="cm-resume-item__badges">
-                        <Badge
-                          tone={
-                            item.verification === "SOURCE_VERIFIED"
-                              ? "success"
-                              : "info"
-                          }
-                        >
+                        <Badge tone={getVerificationBadgeTone(item.verification)}>
                           {item.verification}
                         </Badge>
                         <span className="mono cm-resume-item__period">
@@ -361,13 +469,28 @@ export function Step3FinalResult({
                           aria-label="최종 성과 문장 직접 수정"
                           data-testid={`final-item-textarea-${item.id}`}
                         />
+                        {itemEditError ? (
+                          <div
+                            className="cm-callout cm-callout--danger"
+                            role="alert"
+                            style={{ marginTop: "0.4rem" }}
+                            data-testid={`final-item-edit-error-${item.id}`}
+                          >
+                            <AlertTriangle className="ui-icon-xs" aria-hidden="true" />
+                            <span>{itemEditError}</span>
+                          </div>
+                        ) : null}
                         <div className="cm-inline-editor__actions">
                           <span className="cm-kbd-hint">⌘/Ctrl+Enter 저장 · Esc 취소</span>
                           <Button
                             type="button"
                             variant="outline"
                             size="sm"
-                            onClick={() => setEditingItemId(null)}
+                            disabled={busy}
+                            onClick={() => {
+                              setEditingItemId(null);
+                              setItemEditError(null);
+                            }}
                           >
                             취소
                           </Button>
@@ -375,7 +498,8 @@ export function Step3FinalResult({
                             type="button"
                             variant="primary"
                             size="sm"
-                            onClick={() => saveItemEdit(item.id)}
+                            disabled={busy || !itemTextDraft.trim()}
+                            onClick={() => void saveItemEdit(item.id)}
                             data-testid={`final-item-save-${item.id}`}
                           >
                             <Check className="ui-icon-xs" aria-hidden="true" />
@@ -396,6 +520,7 @@ export function Step3FinalResult({
                             type="button"
                             variant="ghost"
                             size="sm"
+                            disabled={busy}
                             onClick={() => startItemEdit(item)}
                             data-testid={`final-item-edit-${item.id}`}
                           >
@@ -407,6 +532,7 @@ export function Step3FinalResult({
                               type="button"
                               variant="ghost"
                               size="sm"
+                              disabled={busy}
                               onClick={() => onUndoProposalEdit(item.id)}
                               data-testid={`final-item-undo-${item.id}`}
                             >
@@ -423,9 +549,9 @@ export function Step3FinalResult({
                         <span>
                           근거: {item.anchorType} · {item.anchorRef}
                         </span>
-                        {item.sourceUrl ? (
+                        {sanitizeGithubActivityUrl(item.sourceUrl) ? (
                           <a
-                            href={item.sourceUrl}
+                            href={sanitizeGithubActivityUrl(item.sourceUrl)!}
                             target="_blank"
                             rel="noreferrer"
                             className="cm-inline-link"
@@ -464,19 +590,14 @@ export function Step3FinalResult({
                     ))}
                   </div>
                   <div className="cm-portfolio-card__foot">
-                    <Badge
-                      tone={
-                        item.verification === "SOURCE_VERIFIED"
-                          ? "success"
-                          : "info"
-                      }
-                    >
+                    <Badge tone={getVerificationBadgeTone(item.verification)}>
                       {item.verification}
                     </Badge>
                     <Button
                       type="button"
                       variant="ghost"
                       size="sm"
+                      disabled={busy}
                       onClick={() => {
                         onUpdateDocument({ finalFormat: "resume" });
                         startItemEdit(item);
@@ -529,24 +650,78 @@ export function Step3FinalResult({
           <CardContent>
             <h3 className="cm-section-subhead">최근 내보내기 감사 이력</h3>
             <ul className="cm-receipt-list">
-              {project.exportReceipts.map((r) => (
-                <li key={r.exportId} className="cm-receipt-row">
-                  <span className="cm-receipt-row__left">
-                    <CheckCircle2
-                      className="ui-icon-xs cm-text-success"
-                      aria-hidden="true"
-                    />
-                    <strong className="mono">{r.format}</strong>
-                    <Badge tone="neutral">{r.policy}</Badge>
-                    <span>
-                      {r.claimCount}건 · 원문 인용구 0건(Zero-Quote)
+              {project.exportReceipts.map((r) => {
+                const isInvalidated = r.status === "INVALIDATED";
+                return (
+                  <li
+                    key={r.exportId}
+                    className="cm-receipt-row"
+                    data-testid={`export-receipt-row-${r.exportId}`}
+                  >
+                    <span className="cm-receipt-row__left">
+                      {isInvalidated ? (
+                        <AlertTriangle
+                          className="ui-icon-xs"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <CheckCircle2
+                          className="ui-icon-xs cm-text-success"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <strong className="mono">{r.format}</strong>
+                      <Badge tone="neutral">{r.policy}</Badge>
+                      {isInvalidated ? (
+                        <Badge tone="warning">
+                          무효화됨 (INVALIDATED)
+                          {r.invalidationReason ? ` · ${r.invalidationReason}` : ""}
+                        </Badge>
+                      ) : null}
+                      <span>
+                        {r.claimCount}건 · 원문 인용구 0건(Zero-Quote)
+                      </span>
                     </span>
-                  </span>
-                  <span className="mono cm-receipt-row__time">
-                    {new Date(r.createdAt).toLocaleTimeString("ko-KR")}
-                  </span>
-                </li>
-              ))}
+                    <span className="cm-inline-actions">
+                      <span className="mono cm-receipt-row__time">
+                        {new Date(r.createdAt).toLocaleTimeString("ko-KR")}
+                      </span>
+                      {onDownloadExport ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy || isInvalidated}
+                          onClick={() => void onDownloadExport(r)}
+                          data-testid={`export-receipt-download-${r.exportId}`}
+                          title={
+                            isInvalidated
+                              ? "무효화된 내보내기 산출물은 다시 다운로드할 수 없습니다."
+                              : "내보내기 파일 다시 다운로드"
+                          }
+                        >
+                          <Download className="ui-icon-xs" aria-hidden="true" />
+                          다시 받기
+                        </Button>
+                      ) : null}
+                      {onDeleteExport ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => void onDeleteExport(r.exportId)}
+                          data-testid={`export-receipt-delete-${r.exportId}`}
+                          title="내보내기 이력 삭제"
+                        >
+                          <Trash2 className="ui-icon-xs" aria-hidden="true" />
+                          삭제
+                        </Button>
+                      ) : null}
+                    </span>
+                  </li>
+                );
+              })}
             </ul>
           </CardContent>
         </Card>

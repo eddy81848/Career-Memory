@@ -192,16 +192,24 @@ export async function saveAiConnectionConfig(
     const body = await parseJsonSafe(res);
 
     if (!res.ok || body?.ok === false) {
+      const nestedError =
+        body?.error && typeof body.error === "object" && !Array.isArray(body.error)
+          ? (body.error as Record<string, unknown>)
+          : null;
       const errorCode =
-        typeof body?.error_code === "string"
+        typeof body?.error_code === "string" && body.error_code.trim().length > 0
           ? body.error_code
-          : `HTTP_${res.status}`;
+          : typeof nestedError?.code === "string" && nestedError.code.trim().length > 0
+            ? nestedError.code
+            : `HTTP_${res.status}`;
       const message =
         typeof body?.message === "string" && body.message.trim().length > 0
           ? body.message
-          : res.status === 404
-            ? "현재 데모 환경에서는 API 키 저장 서버(/auth/ai-config)가 비활성화되어 있습니다."
-            : "AI 모델 연결 확인에 실패했습니다. API 키와 선택한 모델을 다시 확인해 주세요.";
+          : typeof nestedError?.message === "string" && nestedError.message.trim().length > 0
+            ? nestedError.message
+            : res.status === 404
+              ? "현재 데모 환경에서는 API 키 저장 서버(/auth/ai-config)가 비활성화되어 있습니다."
+              : "AI 모델 연결 확인에 실패했습니다. API 키와 선택한 모델을 다시 확인해 주세요.";
       const availableModels = Array.isArray(body?.available_models)
         ? body.available_models
             .filter((m): m is string => typeof m === "string" && m.trim().length > 0)
@@ -265,16 +273,24 @@ export async function deleteAiConnectionConfig(
     const body = await parseJsonSafe(res);
 
     if (!res.ok || body?.ok === false) {
+      const nestedError =
+        body?.error && typeof body.error === "object" && !Array.isArray(body.error)
+          ? (body.error as Record<string, unknown>)
+          : null;
       return {
         ok: false,
         error_code:
-          typeof body?.error_code === "string"
+          typeof body?.error_code === "string" && body.error_code.trim().length > 0
             ? body.error_code
-            : `HTTP_${res.status}`,
+            : typeof nestedError?.code === "string" && nestedError.code.trim().length > 0
+              ? nestedError.code
+              : `HTTP_${res.status}`,
         message:
           typeof body?.message === "string" && body.message.trim().length > 0
             ? body.message
-            : "AI 연결 해제 요청에 실패했습니다. 잠시 후 다시 시도해 주세요.",
+            : typeof nestedError?.message === "string" && nestedError.message.trim().length > 0
+              ? nestedError.message
+              : "AI 연결 해제 요청에 실패했습니다. 잠시 후 다시 시도해 주세요.",
       };
     }
 

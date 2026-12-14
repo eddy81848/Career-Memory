@@ -107,7 +107,8 @@ export function StageProgressStepper({
       aria-label="세부 진행 단계"
     >
       {stages.map((stage) => {
-        const clampedPercent = Math.max(0, Math.min(100, Math.round(stage.percent)));
+        const safePercent = Number.isFinite(stage.percent) ? stage.percent : 0;
+        const clampedPercent = Math.max(0, Math.min(100, Math.round(safePercent)));
         return (
           <li
             key={stage.id}

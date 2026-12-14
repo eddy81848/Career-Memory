@@ -1051,12 +1051,14 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
     }
 
     let response: Response;
+    let rawBody: string;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${params.path}`, {
         method: params.method,
         headers,
         body: encodedBody,
       });
+      rawBody = await response.text();
     } catch (err) {
       const detail =
         err instanceof Error ? err.message : "Network request failed";
@@ -1072,7 +1074,6 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
     }
 
     const meta = extractMeta(response);
-    const rawBody = await response.text();
 
     if (!response.ok) {
       return {
@@ -1187,6 +1188,51 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
       };
     }
 
+    // Backend enforces max_length=100 per bulk-confirm call; chunk cleanly.
+    const MAX_BULK_CONFIRM_CHUNK = 100;
+    if (input.items.length > MAX_BULK_CONFIRM_CHUNK) {
+      const aggregatedResults: BulkConfirmItemResult[] = [];
+      let totalConfirmed = 0;
+      let totalSkipped = 0;
+      let totalFailed = 0;
+      let lastMeta: EventReviewResponseMeta | undefined;
+      for (
+        let offset = 0;
+        offset < input.items.length;
+        offset += MAX_BULK_CONFIRM_CHUNK
+      ) {
+        const chunkItems = input.items.slice(
+          offset,
+          offset + MAX_BULK_CONFIRM_CHUNK
+        );
+        const chunkRes = await this.bulkConfirmWorkEvents({
+          items: chunkItems,
+          reason: input.reason,
+          idempotency_key: input.idempotency_key
+            ? `${input.idempotency_key}-chunk-${offset}`
+            : undefined,
+        });
+        if (!chunkRes.ok) {
+          return chunkRes;
+        }
+        lastMeta = chunkRes.meta;
+        aggregatedResults.push(...chunkRes.data.results);
+        totalConfirmed += chunkRes.data.confirmed_count;
+        totalSkipped += chunkRes.data.skipped_count;
+        totalFailed += chunkRes.data.failed_count;
+      }
+      return {
+        ok: true,
+        data: {
+          results: aggregatedResults,
+          confirmed_count: totalConfirmed,
+          skipped_count: totalSkipped,
+          failed_count: totalFailed,
+        },
+        meta: lastMeta ?? { httpStatus: 200 },
+      };
+    }
+
     const idempotencyKey = input.idempotency_key ?? this.keyGenerator();
     const body: Record<string, unknown> = {
       items: input.items.map((item) => ({
@@ -1218,10 +1264,11 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
     // Legacy backend fallback (HTTP 404/405): invoke single confirm with concurrency = 2
     const results: BulkConfirmItemResult[] = new Array(input.items.length);
     let cursor = 0;
+    let fatalError: EventReviewError | null = null;
     const concurrency = Math.min(2, input.items.length);
 
     const runWorker = async () => {
-      while (true) {
+      while (!fatalError) {
         const idx = cursor;
         cursor += 1;
         if (idx >= input.items.length) break;
@@ -1239,6 +1286,19 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
             outcome: "CONFIRMED",
             version: singleRes.data.version,
             error_code: null,
+          };
+        } else if (
+          singleRes.error.httpStatus === 401 ||
+          singleRes.error.httpStatus === 503
+        ) {
+          fatalError = singleRes.error;
+          break;
+        } else if (singleRes.error.code === "EVENT_ALREADY_CONFIRMED") {
+          results[idx] = {
+            event_id: target.event_id,
+            outcome: "ALREADY_CONFIRMED",
+            version: target.expected_version,
+            error_code: singleRes.error.code,
           };
         } else if (singleRes.error.kind === "version_conflict") {
           results[idx] = {
@@ -1260,20 +1320,28 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
 
     await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
 
-    const confirmedCount = results.filter(
+    if (fatalError) {
+      return {
+        ok: false,
+        error: fatalError,
+      };
+    }
+
+    const completedResults = results.filter(Boolean);
+    const confirmedCount = completedResults.filter(
       (r) => r.outcome === "CONFIRMED"
     ).length;
-    const skippedCount = results.filter(
+    const skippedCount = completedResults.filter(
       (r) => r.outcome === "ALREADY_CONFIRMED" || r.outcome === "SKIPPED"
     ).length;
-    const failedCount = results.filter(
+    const failedCount = completedResults.filter(
       (r) => r.outcome === "CONFLICT" || r.outcome === "FAILED"
     ).length;
 
     return {
       ok: true,
       data: {
-        results,
+        results: completedResults,
         confirmed_count: confirmedCount,
         skipped_count: skippedCount,
         failed_count: failedCount,
@@ -1321,6 +1389,26 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
       body: {
         expected_version: input.expected_version,
         reason: input.reason ?? "User excluded candidate event",
+        idempotency_key: idempotencyKey,
+      },
+      normalize: (raw, meta) => normalizeWorkEventDetail(raw, meta.etag),
+    });
+  }
+
+  public async reopenWorkEvent(
+    input: RejectWorkEventInput
+  ): Promise<EventReviewResult<WorkEventDetailResponse>> {
+    const idempotencyKey = input.idempotency_key ?? this.keyGenerator();
+    return this.requestJson<WorkEventDetailResponse>({
+      method: "POST",
+      path: `/v1/work-events/${encodeURIComponent(input.event_id)}/actions/reopen`,
+      headers: {
+        "If-Match": buildVersionEtag(input.expected_version),
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: {
+        expected_version: input.expected_version,
+        reason: input.reason ?? "User restored excluded event",
         idempotency_key: idempotencyKey,
       },
       normalize: (raw, meta) => normalizeWorkEventDetail(raw, meta.etag),

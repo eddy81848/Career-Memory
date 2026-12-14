@@ -66,6 +66,7 @@ from career_memory_api.work_events.models import (
     MergeWorkEventsRequest,
     MergeWorkEventsResponse,
     RejectWorkEventRequest,
+    ReopenWorkEventRequest,
     SplitPairwiseConstraintItem,
     SplitWorkEventRequest,
     SplitWorkEventResponse,
@@ -485,6 +486,36 @@ class PostgresWorkEventMutationService:
                         skipped_count += 1
                         continue
 
+                    item_idem_key = f"{batch_key_prefix}:{ev.event_id}"[:256]
+                    item_fp = _compute_request_fingerprint(
+                        {
+                            "action": ReviewActionType.CONFIRM.value,
+                            "event_id": ev.event_id,
+                            "expected_version": expected_version,
+                            "reason": clean_reason,
+                            "bulk_confirm": True,
+                        }
+                    )
+                    item_replay = self._check_idempotency_replay(
+                        cur,
+                        workspace_id=access.workspace_id,
+                        action=ReviewActionType.CONFIRM,
+                        idempotency_key=item_idem_key,
+                        fingerprint=item_fp,
+                        expected_target_id=ev.event_id,
+                    )
+                    if item_replay is not None:
+                        results.append(
+                            BulkConfirmResultItem(
+                                event_id=ev.event_id,
+                                outcome="CONFIRMED",
+                                version=item_replay.to_version or ev.version,
+                                error_code=None,
+                            )
+                        )
+                        confirmed_count += 1
+                        continue
+
                     is_active_top = self._is_active_top_level_from_locked(ev)
                     if ev.status is WorkEventStatus.CONFIRMED and is_active_top:
                         if ev.version == expected_version:
@@ -537,16 +568,6 @@ class PostgresWorkEventMutationService:
                         continue
 
                     # Per-item SAVEPOINT: failure on one item never rolls back other items.
-                    item_idem_key = f"{batch_key_prefix}:{ev.event_id}"[:256]
-                    item_fp = _compute_request_fingerprint(
-                        {
-                            "action": ReviewActionType.CONFIRM.value,
-                            "event_id": ev.event_id,
-                            "expected_version": expected_version,
-                            "reason": clean_reason,
-                            "bulk_confirm": True,
-                        }
-                    )
                     next_version = ev.version + 1
                     try:
                         with conn.transaction():
@@ -795,7 +816,7 @@ class PostgresWorkEventMutationService:
                 )
 
                 next_version = ev.version + 1
-                stale_facts, stale_claims = self._mark_downstream_stale(
+                stale_facts, stale_claims, stale_exports = self._mark_downstream_stale(
                     cur, workspace_id=access.workspace_id, event_ids=[ev_uuid], now=now
                 )
 
@@ -807,6 +828,7 @@ class PostgresWorkEventMutationService:
                     "result_version": next_version,
                     "stale_fact_count": stale_facts,
                     "stale_claim_count": stale_claims,
+                    "stale_export_count": stale_exports,
                 }
                 review_action = record_work_event_review_action(
                     cur,
@@ -996,7 +1018,7 @@ class PostgresWorkEventMutationService:
                 )
 
                 next_version = ev.version + 1
-                stale_facts, stale_claims = self._mark_downstream_stale(
+                stale_facts, stale_claims, stale_exports = self._mark_downstream_stale(
                     cur, workspace_id=access.workspace_id, event_ids=[ev_uuid], now=now
                 )
 
@@ -1008,6 +1030,7 @@ class PostgresWorkEventMutationService:
                     "result_version": next_version,
                     "stale_fact_count": stale_facts,
                     "stale_claim_count": stale_claims,
+                    "stale_export_count": stale_exports,
                 }
                 review_action = record_work_event_review_action(
                     cur,
@@ -1087,6 +1110,156 @@ class PostgresWorkEventMutationService:
                     cur, workspace_id=access.workspace_id, event_id=ev_uuid
                 )
                 _invoke_before_commit_hook(self._before_commit_hook, action="REJECT", cur=cur)
+                self._enforce_live_policy_and_deletion_fence(
+                    cur, workspace_id=access.workspace_id, events=[ev]
+                )
+                return detail
+
+    # =========================================================================
+    # 3B. REOPEN (POST /v1/work-events/{id}/actions/reopen, UI Restore Excluded)
+    # =========================================================================
+    def reopen_work_event(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        event_id: str,
+        request: ReopenWorkEventRequest,
+        idempotency_key_header: str | None = None,
+        if_match_header: str | None = None,
+    ) -> WorkEventDetailResponse:
+        idem_key = resolve_idempotency_key(
+            header_key=idempotency_key_header,
+            body_key=request.idempotency_key,
+        )
+        self._assert_if_match_matches(if_match_header, request.expected_version)
+
+        ev_uuid = _parse_uuid_or_none(event_id)
+        if ev_uuid is None:
+            raise WorkspaceResourceNotFoundError()
+
+        fingerprint = _compute_request_fingerprint(
+            {
+                "action": ReviewActionType.REOPEN.value,
+                "event_id": ev_uuid,
+                "expected_version": request.expected_version,
+                "reason": request.reason,
+            }
+        )
+
+        with self._api_connection_factory() as conn:
+            with workspace_scoped_transaction(conn, access) as cur:
+                locked = self._lock_events_ordered(
+                    cur, workspace_id=access.workspace_id, event_ids=[ev_uuid]
+                )
+                ev = locked.get(ev_uuid)
+                if ev is None:
+                    raise WorkspaceResourceNotFoundError()
+
+                self._enforce_live_policy_and_deletion_fence(
+                    cur, workspace_id=access.workspace_id, events=[ev]
+                )
+
+                replay = self._check_idempotency_replay(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    action=ReviewActionType.REOPEN,
+                    idempotency_key=idem_key,
+                    fingerprint=fingerprint,
+                    expected_target_id=ev_uuid,
+                )
+                if replay is not None:
+                    return PostgresWorkEventsReadService.hydrate_work_event_detail_in_tx(
+                        cur, workspace_id=access.workspace_id, event_id=ev_uuid
+                    )
+
+                self._assert_expected_version(
+                    ev,
+                    expected_version=request.expected_version,
+                    is_active_top_level=self._is_active_top_level_from_locked(ev),
+                )
+
+                if ev.status is not WorkEventStatus.REJECTED:
+                    raise WorkEventError(
+                        status_code=409,
+                        code="EVENT_NOT_REJECTED",
+                        message=(
+                            f"Only REJECTED WorkEvents can be reopened; current status is {ev.status.value}."
+                        ),
+                    )
+
+                now = self._now_fn()
+                self._ensure_version_snapshot_exists(
+                    cur, workspace_id=access.workspace_id, event=ev, created_at=now
+                )
+
+                next_version = ev.version + 1
+                action_meta = {
+                    "origin": "USER",
+                    "request_fingerprint": fingerprint,
+                    "expected_version": request.expected_version,
+                    "result_event_id": ev_uuid,
+                    "result_version": next_version,
+                }
+                review_action = record_work_event_review_action(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    target_event_id=ev_uuid,
+                    action=ReviewActionType.REOPEN,
+                    actor_user_id=access.user.user_id,
+                    from_version=ev.version,
+                    to_version=next_version,
+                    idempotency_key=idem_key,
+                    reason=request.reason,
+                    origin="USER",
+                    action_metadata=action_meta,
+                    created_at=now,
+                )
+
+                cur.execute(
+                    """
+                    UPDATE public.work_events
+                    SET status = 'CANDIDATE',
+                        version = %s,
+                        reviewed_at = %s,
+                        updated_at = %s
+                    WHERE workspace_id = %s::uuid
+                      AND id = %s::uuid
+                    """,
+                    (next_version, now, now, access.workspace_id, ev_uuid),
+                )
+
+                append_event_version_snapshot(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    event_id=ev_uuid,
+                    version=next_version,
+                    created_by_review_action_id=review_action.review_action_id,
+                    created_at=now,
+                )
+
+                self._record_audit_event(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    actor_user_id=access.user.user_id,
+                    action="WORK_EVENT_REOPENED",
+                    target_id=ev_uuid,
+                    metadata={
+                        "from_version": ev.version,
+                        "to_version": next_version,
+                        "from_status": ev.status.value,
+                        "to_status": WorkEventStatus.CANDIDATE.value,
+                        "review_action_id": review_action.review_action_id,
+                    },
+                    created_at=now,
+                )
+
+                self._sync_search_events_if_configured(
+                    cur, workspace_id=access.workspace_id, event_ids=[ev_uuid], now=now
+                )
+                detail = PostgresWorkEventsReadService.hydrate_work_event_detail_in_tx(
+                    cur, workspace_id=access.workspace_id, event_id=ev_uuid
+                )
+                _invoke_before_commit_hook(self._before_commit_hook, action="REOPEN", cur=cur)
                 self._enforce_live_policy_and_deletion_fence(
                     cur, workspace_id=access.workspace_id, events=[ev]
                 )
@@ -1281,7 +1454,7 @@ class PostgresWorkEventMutationService:
 
                 segment_ids = [str(uuid.uuid4()) for _ in normalized_partitions]
                 next_parent_version = parent.version + 1
-                stale_facts, stale_claims = self._mark_downstream_stale(
+                stale_facts, stale_claims, stale_exports = self._mark_downstream_stale(
                     cur, workspace_id=access.workspace_id, event_ids=[ev_uuid], now=now
                 )
 
@@ -1300,6 +1473,7 @@ class PostgresWorkEventMutationService:
                     "created_segment_ids": segment_ids,
                     "stale_fact_count": stale_facts,
                     "stale_claim_count": stale_claims,
+                    "stale_export_count": stale_exports,
                 }
                 split_action = record_work_event_review_action(
                     cur,
@@ -1352,6 +1526,13 @@ class PostgresWorkEventMutationService:
                         child_scope["review_thread_ids"] = part.review_thread_ids
                     if part.content_unit_ids:
                         child_scope["content_unit_ids"] = part.content_unit_ids
+                    if part.source_object_ids and not (
+                        part.file_paths
+                        or part.diff_hunks
+                        or part.review_thread_ids
+                        or part.content_unit_ids
+                    ):
+                        child_scope["source_object_ids"] = part.source_object_ids
                     assert_no_forbidden_raw_keys(child_scope, field_name="work_events.anchor_scope")
 
                     child_meta: dict[str, Any] = {
@@ -1361,6 +1542,26 @@ class PostgresWorkEventMutationService:
                     }
                     if primary_res_id is not None:
                         child_meta["source_resource_id"] = primary_res_id
+                    # Preserve non-raw parent activity_summary metadata (PR number, URL, labels, etc.)
+                    # so split PR_SEGMENT / scoped DIRECT_COMMIT children keep badges, links, and searchability.
+                    for shared_meta_key in (
+                        "activity_kind",
+                        "pr_number",
+                        "pr_state",
+                        "html_url",
+                        "author_login",
+                        "labels",
+                        "opened_at",
+                        "merged_at",
+                        "file_extensions",
+                        "summary_version",
+                    ):
+                        if shared_meta_key in parent.summary_metadata:
+                            child_meta[shared_meta_key] = parent.summary_metadata[shared_meta_key]
+                    if part.file_paths:
+                        child_meta["top_paths"] = list(part.file_paths[:5])
+                    elif "top_paths" in parent.summary_metadata:
+                        child_meta["top_paths"] = parent.summary_metadata["top_paths"]
                     if child_anchor_mode is WorkEventAnchorMode.DIRECT_COMMIT:
                         for dc_key in (
                             "default_branch",
@@ -1892,15 +2093,14 @@ class PostgresWorkEventMutationService:
                     ),
                 )
 
-                # Step 6 (pre-count & invalidate member downstream facts/claims; NEVER copy to composite!)
-                affected_facts, affected_claims = self._mark_downstream_stale(
+                # Step 6 (pre-count & invalidate member downstream facts/claims/exports; NEVER copy to composite!)
+                affected_facts, affected_claims, affected_exports = self._mark_downstream_stale(
                     cur,
                     workspace_id=access.workspace_id,
                     event_ids=ordered_member_ids,
                     now=now,
                 )
-                affected_exports = 0
-                invalidated_total = affected_facts + affected_claims
+                invalidated_total = affected_facts + affected_claims + affected_exports
 
                 # Step 3: Record MERGE review_action & audit_event
                 action_meta = {
@@ -2185,11 +2385,10 @@ class PostgresWorkEventMutationService:
                 )
 
                 next_comp_version = comp.version + 1
-                stale_facts, stale_claims = self._mark_downstream_stale(
+                stale_facts, stale_claims, stale_exports = self._mark_downstream_stale(
                     cur, workspace_id=access.workspace_id, event_ids=[comp_uuid], now=now
                 )
-                stale_exports = 0
-                invalidated_total = stale_facts + stale_claims
+                invalidated_total = stale_facts + stale_claims + stale_exports
                 restored_member_ids = [m_id for m_id, _, _ in active_member_rows if m_id in locked]
 
                 action_meta = {
@@ -2667,10 +2866,10 @@ class PostgresWorkEventMutationService:
         workspace_id: str,
         event_ids: Sequence[str],
         now: datetime,
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int, int]:
         ids = sorted(set(event_ids))
         if not ids:
-            return 0, 0
+            return 0, 0, 0
 
         cur.execute(
             """
@@ -2699,7 +2898,7 @@ class PostgresWorkEventMutationService:
 
         cur.execute(
             """
-            SELECT COUNT(*)::integer
+            SELECT id::text
             FROM public.claims
             WHERE workspace_id = %s::uuid
               AND event_id = ANY(%s::uuid[])
@@ -2707,8 +2906,8 @@ class PostgresWorkEventMutationService:
             """,
             (workspace_id, ids),
         )
-        c_row = cur.fetchone()
-        claim_count = int(c_row[0]) if c_row is not None else 0
+        affected_claim_ids = [str(r[0]) for r in cur.fetchall()]
+        claim_count = len(affected_claim_ids)
 
         cur.execute(
             """
@@ -2737,7 +2936,35 @@ class PostgresWorkEventMutationService:
             (workspace_id, ids),
         )
 
-        return fact_count, claim_count
+        # Cascade INVALIDATED to dependent PENDING/READY exports (UML 01 UC-03 / UML 04 DYN-03 / MVP API §5)
+        invalidated_export_count = 0
+        if affected_claim_ids:
+            cur.execute("SELECT to_regclass('public.exports') IS NOT NULL")
+            has_exports = cur.fetchone()
+            if has_exports and bool(has_exports[0]):
+                cur.execute(
+                    """
+                    UPDATE public.exports
+                    SET status = 'INVALIDATED',
+                        invalidation_reason = 'WORK_EVENT_STALE_CASCADE',
+                        invalidated_at = %s,
+                        artifact_payload = NULL,
+                        updated_at = %s
+                    WHERE workspace_id = %s::uuid
+                      AND status IN ('PENDING', 'READY')
+                      AND id IN (
+                          SELECT ec.export_id
+                          FROM public.export_claims ec
+                          WHERE ec.workspace_id = %s::uuid
+                            AND ec.claim_id = ANY(%s::uuid[])
+                      )
+                    RETURNING id::text
+                    """,
+                    (now, now, workspace_id, workspace_id, affected_claim_ids),
+                )
+                invalidated_export_count = len(cur.fetchall())
+
+        return fact_count, claim_count, invalidated_export_count
 
     @staticmethod
     def _record_outbox_event(
@@ -2843,6 +3070,7 @@ class PostgresWorkEventMutationService:
         seen_diff_hunks: set[str] = set()
         seen_review_threads: set[str] = set()
         seen_content_units: set[str] = set()
+        seen_unscoped_sources: set[str] = set()
 
         for idx, part in enumerate(partitions):
             clean_title = (part.title or "").strip()
@@ -2886,15 +3114,22 @@ class PostgresWorkEventMutationService:
                 if cu_uuid not in content_unit_ids:
                     content_unit_ids.append(cu_uuid)
 
-            if not (file_paths or diff_hunks or review_thread_ids or content_unit_ids):
-                raise WorkEventError(
-                    status_code=422,
-                    code="INVALID_SPLIT_SCOPE",
-                    message=(
-                        f"Partition {idx} must declare a non-empty anchor_scope "
-                        "(file_paths, diff_hunks/hunk_ranges, review_thread_ids, or content_unit_ids)."
-                    ),
-                )
+            has_explicit_scope = bool(
+                file_paths or diff_hunks or review_thread_ids or content_unit_ids
+            )
+            if not has_explicit_scope:
+                overlap_unscoped = sorted(set(norm_source_ids) & seen_unscoped_sources)
+                if not norm_source_ids or overlap_unscoped:
+                    raise WorkEventError(
+                        status_code=422,
+                        code="INVALID_SPLIT_SCOPE",
+                        message=(
+                            f"Partition {idx} must declare a non-empty anchor_scope "
+                            "(file_paths, diff_hunks/hunk_ranges, review_thread_ids, or content_unit_ids) "
+                            "or mutually disjoint source_object_ids."
+                        ),
+                    )
+                seen_unscoped_sources.update(norm_source_ids)
 
             # Mutual exclusivity (non-overlap) checks across partitions
             overlap_files = sorted(set(file_paths) & seen_file_paths)

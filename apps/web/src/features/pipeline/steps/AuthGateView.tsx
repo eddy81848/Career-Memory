@@ -29,6 +29,12 @@ export interface AuthGateViewProps {
  * Centered unauthenticated entry view (no empty pipeline rail before login).
  * Preserves `hosted-auth-gate` and `hosted-login-link` contracts for Hosted E2E.
  */
+function sanitizeReturnPath(path: string | undefined): string {
+  if (!path || !path.startsWith("/") || path.startsWith("//")) return "/";
+  if (path.startsWith("/auth") || path.startsWith("/bff")) return "/";
+  return path;
+}
+
 export function AuthGateView({
   mode,
   routePath,
@@ -38,7 +44,8 @@ export function AuthGateView({
   onDemoSignIn,
   onRetrySessionCheck,
 }: AuthGateViewProps) {
-  const loginHref = `/auth/login?next=${encodeURIComponent(routePath || "/")}`;
+  const safePath = sanitizeReturnPath(routePath);
+  const loginHref = `/auth/login?next=${encodeURIComponent(safePath)}`;
 
   if (authStatus === "auth_unavailable_503") {
     return (
@@ -111,6 +118,31 @@ export function AuthGateView({
                 <span>최종 결과물 편집 · 내보내기</span>
               </div>
             </div>
+
+            {authError ? (
+              <div
+                className="cm-error-callout"
+                role="alert"
+                style={{ marginBottom: 14 }}
+                data-testid="auth-gate-error-callout"
+              >
+                <AlertTriangle className="ui-icon-sm" aria-hidden="true" />
+                <div className="cm-error-callout__body">
+                  <p className="cm-error-callout__title">세션 확인 오류</p>
+                  <p className="cm-error-callout__msg">{authError}</p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={onRetrySessionCheck}
+                  disabled={busy}
+                >
+                  <RefreshCw className="ui-icon-xs" aria-hidden="true" />
+                  다시 확인
+                </Button>
+              </div>
+            ) : null}
 
             <div className="cm-auth-action-row">
               {mode === "hosted" ? (

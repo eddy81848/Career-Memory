@@ -373,11 +373,15 @@ class PostgresFactService:
                         fs.validator,
                         fs.validator_version,
                         fs.support_metadata,
-                        fs.created_at
+                        fs.created_at,
+                        sor.content_hash
                     FROM public.fact_support fs
                     INNER JOIN public.content_units cu
                         ON cu.workspace_id = fs.workspace_id
                        AND cu.id = fs.content_unit_id
+                    LEFT JOIN public.source_object_revisions sor
+                        ON sor.workspace_id = cu.workspace_id
+                       AND sor.id = cu.source_object_revision_id
                     WHERE fs.workspace_id = %s::uuid
                       AND fs.fact_id = %s::uuid
                     ORDER BY fs.created_at ASC, fs.id ASC
@@ -387,6 +391,10 @@ class PostgresFactService:
                 supports: list[FactSupportItem] = []
                 for srow in cur.fetchall():
                     sm = dict(srow[8] or {})
+                    if "locator" not in sm and isinstance(sm.get("verified_locator"), dict):
+                        sm["locator"] = dict(sm["verified_locator"])
+                    if "revision_content_hash" not in sm and srow[10] is not None:
+                        sm["revision_content_hash"] = str(srow[10])
                     assert_no_forbidden_raw_keys(sm, field_name="support_metadata")
                     supports.append(
                         FactSupportItem(
@@ -470,7 +478,11 @@ class PostgresFactService:
                             f"but current version is {current_version}."
                         ),
                     )
-                if current_status not in (FactStatus.CANDIDATE, FactStatus.USER_CONFIRMED):
+                if current_status not in (
+                    FactStatus.CANDIDATE,
+                    FactStatus.CONFLICTED,
+                    FactStatus.USER_CONFIRMED,
+                ):
                     raise FactError(
                         status_code=409,
                         code="FACT_NOT_APPROVABLE",
@@ -2313,8 +2325,8 @@ class PostgresFactService:
             )
         return meta
 
-    @staticmethod
     def _cascade_downstream_for_facts(
+        self,
         cur: psycopg.Cursor,
         *,
         workspace_id: str,
@@ -2403,9 +2415,14 @@ class PostgresFactService:
             )
             stale_claim_ids = [str(r[0]) for r in cur.fetchall()]
 
-        # 4. Dependent exports in (PENDING, READY) -> INVALIDATED
+        # 4. Dependent exports in (PENDING, READY) -> INVALIDATED (with artifact_payload cleared)
         invalidated_export_count = 0
         if stale_claim_ids:
+            if self._search_indexer is not None:
+                for sc_id in stale_claim_ids:
+                    self._search_indexer.sync_claim_in_tx(
+                        cur, workspace_id=workspace_id, claim_id=sc_id, now=now
+                    )
             cur.execute("SELECT to_regclass('public.exports') IS NOT NULL")
             has_exports = cur.fetchone()
             if has_exports and bool(has_exports[0]):
@@ -2415,6 +2432,7 @@ class PostgresFactService:
                     SET status = 'INVALIDATED',
                         invalidation_reason = %s,
                         invalidated_at = %s,
+                        artifact_payload = NULL,
                         updated_at = %s
                     WHERE workspace_id = %s::uuid
                       AND status IN ('PENDING', 'READY')

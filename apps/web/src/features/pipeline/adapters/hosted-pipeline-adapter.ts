@@ -3,6 +3,11 @@ import {
   fetchAiConnectionStatus,
   saveAiConnectionConfig,
 } from "@/adapters/ai-connection-client";
+import {
+  fetchPipelineState,
+  savePipelineState,
+  type PipelineStateWirePayload,
+} from "@/adapters/pipeline-state-client";
 import type { ClaimReviewAdapter } from "@/adapters/claim-review-adapter";
 import type { EventReviewAdapter } from "@/adapters/event-review-adapter";
 import {
@@ -52,7 +57,7 @@ import {
   createDefaultImportLogs,
   createIdleAnalysisState,
   createNewPipelineProject,
-  hasUnsupportedAtoms,
+  isProposalConfirmable,
   isProposalGenerated,
   renderCareerMemoryJson,
   renderCareerMemoryMarkdown,
@@ -82,12 +87,15 @@ import type {
   AnalysisExecutionResult,
   BulkProposalMutationResult,
   ClaimGenerationExecutionOptions,
+  DisconnectLlmResult,
   EditProposalOptions,
   EditProposalResult,
   ImportExecutionOptions,
   ImportExecutionResult,
   PipelineAdapter,
   ProposalMutationPatch,
+  RefreshRepositoriesResult,
+  RefreshWorkEventsResult,
   RuntimeHydrationResult,
   Step1AuthResult,
 } from "./pipeline-adapter";
@@ -204,26 +212,114 @@ function mapClaimStatusPriority(status: string): number {
   }
 }
 
-function shouldPreferClaim(
+function isUnvalidatedDraftStatus(status: string): boolean {
+  return status === "DRAFT" || status === "DRAFT_INVALID";
+}
+
+export function shouldPreferClaim(
   candidate: ClaimSummaryItem,
-  existing: ClaimSummaryItem | undefined
+  existing: ClaimSummaryItem | undefined,
+  supersededClaimIds?: ReadonlySet<string>
 ): boolean {
   if (candidate.status === "SUPERSEDED") return false;
+  if (supersededClaimIds?.has(candidate.claim_id)) return false;
   if (!existing) return true;
-  const candPri = mapClaimStatusPriority(candidate.status);
-  const existPri = mapClaimStatusPriority(existing.status);
-  if (candPri !== existPri) return candPri > existPri;
+  if (supersededClaimIds?.has(existing.claim_id)) return true;
+
+  // ER-012: An unvalidated/failed DRAFT or DRAFT_INVALID edit attempt — OR an unapproved
+  // SUPPORT_VALIDATED edit child whose re-approval failed — must never shadow a live APPROVED
+  // claim that the backend preserved intact for export.
+  const candUnvalidatedDraft = isUnvalidatedDraftStatus(candidate.status);
+  const existUnvalidatedDraft = isUnvalidatedDraftStatus(existing.status);
+  if (candUnvalidatedDraft && existing.status === "APPROVED") return false;
+  if (existUnvalidatedDraft && candidate.status === "APPROVED") return true;
+  if (
+    candidate.status === "SUPPORT_VALIDATED" &&
+    existing.status === "APPROVED" &&
+    candidate.supersedes_claim_id === existing.claim_id
+  ) {
+    return false;
+  }
+  if (
+    existing.status === "SUPPORT_VALIDATED" &&
+    candidate.status === "APPROVED" &&
+    existing.supersedes_claim_id === candidate.claim_id
+  ) {
+    return true;
+  }
+
+  // Prefer the most recent active lineage head so a newly regenerated or newly rejected claim
+  // never reverts to an older APPROVED/SUPPORT_VALIDATED claim on reload.
+  const candTs = candidate.updated_at || candidate.created_at || "";
+  const existTs = existing.updated_at || existing.created_at || "";
+  if (candTs !== existTs) return candTs > existTs;
   if (candidate.version !== existing.version) {
     return candidate.version > existing.version;
   }
-  return (candidate.updated_at || "") > (existing.updated_at || "");
+  const candPri = mapClaimStatusPriority(candidate.status);
+  const existPri = mapClaimStatusPriority(existing.status);
+  return candPri > existPri;
 }
+
+export function selectPreferredClaimsByEvent(
+  allClaims: readonly ClaimSummaryItem[]
+): Map<string, ClaimSummaryItem> {
+  // ER-012 preserves an APPROVED parent row when edited. Only an APPROVED, REJECTED, or STALE
+  // descendant may supersede an APPROVED parent; a failed DRAFT/DRAFT_INVALID or unapproved
+  // SUPPORT_VALIDATED edit child must never hide the preserved APPROVED claim.
+  const approvedClaimIds = new Set<string>();
+  for (const c of allClaims) {
+    if (c.status === "APPROVED") {
+      approvedClaimIds.add(c.claim_id);
+    }
+  }
+  const supersededClaimIds = new Set<string>();
+  for (const c of allClaims) {
+    if (
+      !c.supersedes_claim_id ||
+      c.status === "SUPERSEDED" ||
+      isUnvalidatedDraftStatus(c.status)
+    ) {
+      continue;
+    }
+    if (
+      c.status === "SUPPORT_VALIDATED" &&
+      approvedClaimIds.has(c.supersedes_claim_id)
+    ) {
+      continue;
+    }
+    supersededClaimIds.add(c.supersedes_claim_id);
+  }
+  const claimsByEvent = new Map<string, ClaimSummaryItem>();
+  for (const c of allClaims) {
+    if (
+      shouldPreferClaim(
+        c,
+        claimsByEvent.get(c.event_id),
+        supersededClaimIds
+      )
+    ) {
+      claimsByEvent.set(c.event_id, c);
+    }
+  }
+  return claimsByEvent;
+}
+
+const FATAL_LLM_CONFIG_ERROR_CODES = new Set([
+  "MANUAL_ONLY_BLOCKED",
+  "LIVE_LLM_HARD_OFF",
+  "AI_CONSENT_REQUIRED",
+  "HOSTED_DEPLOYMENT_NOT_APPROVED",
+  "AI_AUTH_INVALID",
+  "AI_MODEL_NOT_FOUND",
+]);
 
 function localizeGenerationReason(code?: string | null): string {
   switch (code) {
     case "MANUAL_ONLY_BLOCKED":
     case "LIVE_LLM_HARD_OFF":
     case "AI_CONSENT_REQUIRED":
+    case "HOSTED_DEPLOYMENT_NOT_APPROVED":
       return "LLM API 키가 연결되어 있지 않아 AI 초안을 생성하지 못했습니다. 우측 상단에서 API 키를 연결한 뒤 'AI 재생성' 또는 다시 분석을 실행해 주세요.";
     case "AI_AUTH_INVALID":
       return "연결된 LLM API 키 인증에 실패했습니다. 프로필 설정에서 키를 다시 확인해 주세요.";
@@ -312,23 +408,32 @@ function buildProposalFromBackend(
   let detailAtoms: ProposalAtom[] = [];
   if (claim && "atoms" in claim && Array.isArray(claim.atoms)) {
     detailAtoms = mapClaimAtoms(claim.atoms, anchorRef);
-  } else if (
+  }
+  if (
+    detailAtoms.length === 0 &&
     claim &&
     claim.status !== "APPROVED" &&
     claim.status !== "REJECTED" &&
     (claim.unsupported_atom_count > 0 ||
       claim.stale_atom_count > 0 ||
+      claim.status === "STALE" ||
+      claim.status === "DRAFT_INVALID" ||
+      claim.status === "DRAFT" ||
       (!claim.approvable && claim.approval_block_reasons.length > 0))
   ) {
-    // Preserve unsupported-atom guard even when reconstructed from ClaimSummaryItem (after reload)
+    // Preserve unsupported/stale guard even when reconstructed from ClaimSummaryItem or 0-atom DRAFT_INVALID
+    const isStale = claim.status === "STALE" || claim.stale_atom_count > 0;
     const reasonText =
-      claim.approval_block_reasons.join(", ") || "UNSUPPORTED_ATOMS_PRESENT";
+      claim.approval_block_reasons.join(", ") ||
+      (isStale ? "STALE_SUPPORT_GRAPH" : "UNSUPPORTED_ATOMS_PRESENT");
     detailAtoms = [
       {
         atomId: `summary_block_${claim.claim_id}`,
         atomType: "ACTION",
-        text: "근거 재확인 또는 문구 수정이 필요한 항목이 포함되어 있습니다.",
-        status: "UNSUPPORTED",
+        text: isStale
+          ? "연결된 사실(Fact)이 변경되어 문구 재검증 또는 재생성이 필요합니다."
+          : "근거 재확인 또는 문구 수정이 필요한 항목이 포함되어 있습니다.",
+        status: isStale ? "STALE" : "UNSUPPORTED",
         blockReason: reasonText,
         contentUnitId: null,
         sourceRef: anchorRef,
@@ -349,11 +454,23 @@ function buildProposalFromBackend(
       : event.status === "REJECTED" || claim?.status === "REJECTED"
         ? "excluded"
         : "pending";
+  const verification: ProposalVerificationLevel = hasRealClaim
+    ? mapVerification(claim!.computed_verification)
+    : "UNVERIFIED";
+  const approvable =
+    hasRealClaim &&
+    claim !== null &&
+    verification !== "UNVERIFIED" &&
+    (claim.status === "APPROVED" ||
+      (claim.approvable &&
+        claim.status !== "DRAFT" &&
+        claim.status !== "DRAFT_INVALID" &&
+        claim.status !== "STALE"));
 
   const summaryLine =
     anchorType === "USER_COMPOSITE"
       ? event.composite_summary?.merge_reason?.trim() ||
-        `${event.composite_summary?.member_count ?? 2}개 작업을 하나로 병합 · 근거 ${event.evidence_count}건`
+        `${event.composite_summary?.member_count ?? 2}개 작업을 하나로 병합한 작업 단위`
       : meta?.summary_line ??
         `${anchorRef} · 활동 근거 ${event.evidence_count}건`;
 
@@ -375,10 +492,9 @@ function buildProposalFromBackend(
     editHistory: [],
     userEdited: Boolean(claim?.supersedes_claim_id) || event.created_by === "USER",
     status,
-    verification: hasRealClaim
-      ? mapVerification(claim!.computed_verification)
-      : "UNVERIFIED",
+    verification,
     atoms: detailAtoms,
+    approvable,
     supportGraphEpoch: claim?.support_graph_epoch ?? 1,
     primaryContentUnitId: null,
     sourceUrl: meta?.html_url ?? null,
@@ -408,6 +524,40 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   private eventAdapter: EventReviewAdapter | null = null;
   private claimAdapter: ClaimReviewAdapter | null = null;
   private memoryOpsAdapter: MemoryOpsAdapter | null = null;
+  private rejectedEventsByRepo = new Map<string, WorkEventSummaryItem[]>();
+  private eventIdToRepoId = new Map<string, string>();
+  private pipelineState: PipelineStateWirePayload | null = null;
+  private maxClaimTsByRepo = new Map<string, string>();
+  private maxExportTsByRepo = new Map<string, string>();
+  private maxClaimTsGlobal: string | null = null;
+  private maxExportTsGlobal: string | null = null;
+
+  private recordClaimTimestamp(eventId: string, ts?: string | null): void {
+    if (!ts) return;
+    if (!this.maxClaimTsGlobal || ts > this.maxClaimTsGlobal) {
+      this.maxClaimTsGlobal = ts;
+    }
+    const repoId = this.eventIdToRepoId.get(eventId);
+    if (repoId) {
+      const prev = this.maxClaimTsByRepo.get(repoId);
+      if (!prev || ts > prev) {
+        this.maxClaimTsByRepo.set(repoId, ts);
+      }
+    }
+  }
+
+  private recordExportTimestamp(repoId: string | null | undefined, ts?: string | null): void {
+    if (!ts) return;
+    if (!this.maxExportTsGlobal || ts > this.maxExportTsGlobal) {
+      this.maxExportTsGlobal = ts;
+    }
+    if (repoId) {
+      const prev = this.maxExportTsByRepo.get(repoId);
+      if (!prev || ts > prev) {
+        this.maxExportTsByRepo.set(repoId, ts);
+      }
+    }
+  }
 
   constructor(options: { mode: "hosted" | "live"; fetchImpl?: typeof fetch }) {
     this.mode = options.mode;
@@ -422,8 +572,11 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   }
 
   private async hydrateHosted(): Promise<RuntimeHydrationResult> {
-    // Parallelize independent /auth/session and /auth/ai-config on Wave 1
+    // Parallelize independent /auth/session, /auth/ai-config, and /auth/pipeline-state on Wave 1
     const aiStatusPromise = fetchAiConnectionStatus({
+      fetchImpl: this.fetchImpl,
+    }).catch(() => null);
+    const pipelineStatePromise = fetchPipelineState({
       fetchImpl: this.fetchImpl,
     }).catch(() => null);
 
@@ -566,6 +719,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       .filter((r) => r.status !== "DELETED")
       .map((r) => mapRepoOptionToCandidate(mapBootstrapResourceToPublicOption(r)));
 
+    this.pipelineState = await pipelineStatePromise;
     const [aiStatus, projects] = await Promise.all([
       aiStatusPromise,
       this.reconstructProjectsFromServer(repositories),
@@ -583,6 +737,13 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           presets: DEFAULT_AI_PROVIDER_PRESETS,
         };
 
+    const preferredActiveProjectId =
+      this.pipelineState?.active_repo_id
+        ? projects.find(
+            (p) => p.lockedRepository?.repoId === this.pipelineState?.active_repo_id
+          )?.id ?? null
+        : null;
+
     return {
       authStatus: "authenticated",
       csrfToken: authRes.csrf_token,
@@ -591,12 +752,44 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       llm,
       repositories,
       projects,
-      activeProjectId: projects[0]?.id ?? null,
+      activeProjectId: preferredActiveProjectId ?? projects[0]?.id ?? null,
     };
   }
 
   private async hydrateLive(): Promise<RuntimeHydrationResult> {
-    const bootstrap = await fetchLocalDevBootstrap(this.fetchImpl);
+    let bootstrap: LocalDevBootstrapResponse;
+    try {
+      bootstrap = await fetchLocalDevBootstrap(this.fetchImpl);
+    } catch (err) {
+      return {
+        authStatus: "auth_unavailable_503",
+        authError:
+          err instanceof Error
+            ? `로컬 PG18 런타임 부트스트랩에 연결할 수 없습니다: ${err.message}`
+            : "로컬 PG18 런타임 부트스트랩에 연결할 수 없습니다.",
+        csrfToken: null,
+        account: null,
+        github: {
+          status: "disconnected",
+          accountHandle: null,
+          scopeSummary: "",
+          connectedAt: null,
+        },
+        llm: {
+          configured: false,
+          provider: null,
+          model: null,
+          keyHint: null,
+          consentAcknowledged: false,
+          verifiedAt: null,
+          latencyMs: null,
+          presets: DEFAULT_AI_PROVIDER_PRESETS,
+        },
+        repositories: [],
+        projects: [createNewPipelineProject({ id: "proj_primary", initialStep: 1 })],
+        activeProjectId: "proj_primary",
+      };
+    }
     this.liveBootstrap = bootstrap;
     this.workspaceId = bootstrap.workspace_id;
     this.importAdapter = new LiveImportServiceAdapter(bootstrap, {
@@ -649,14 +842,21 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     };
   }
 
-  private async fetchAllWorkspaceClaims(maxPages = 3): Promise<{
+  private async fetchAllWorkspaceClaims(maxPages = 8): Promise<{
+    allClaims: ClaimSummaryItem[];
     claimsByEvent: Map<string, ClaimSummaryItem>;
     claimIdToEventId: Map<string, string>;
   }> {
-    const claimsByEvent = new Map<string, ClaimSummaryItem>();
     const claimIdToEventId = new Map<string, string>();
-    if (!this.claimAdapter) return { claimsByEvent, claimIdToEventId };
+    if (!this.claimAdapter) {
+      return {
+        allClaims: [],
+        claimsByEvent: new Map<string, ClaimSummaryItem>(),
+        claimIdToEventId,
+      };
+    }
 
+    const allClaims: ClaimSummaryItem[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < maxPages; page++) {
       const res = await this.claimAdapter.listClaims({
@@ -666,21 +866,21 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       if (!res.ok) break;
       for (const c of res.data.items) {
         claimIdToEventId.set(c.claim_id, c.event_id);
-        if (shouldPreferClaim(c, claimsByEvent.get(c.event_id))) {
-          claimsByEvent.set(c.event_id, c);
-        }
+        allClaims.push(c);
       }
       if (!res.data.page.has_more || !res.data.page.next_cursor) {
         break;
       }
       cursor = res.data.page.next_cursor;
     }
-    return { claimsByEvent, claimIdToEventId };
+
+    const claimsByEvent = selectPreferredClaimsByEvent(allClaims);
+    return { allClaims, claimsByEvent, claimIdToEventId };
   }
 
   /**
-   * Auto-Resume from live backend DB state (Zero Web Storage).
-   * Runs workspace claims + exports + per-repo events in parallel for fast TTI.
+   * Auto-Resume from live backend DB state + encrypted HttpOnly BFF pipeline-state cookie (Zero Web Storage).
+   * Throttles repo event fetches to stay well within EdgeGuard concurrency & rate limits.
    */
   private async reconstructProjectsFromServer(
     repositories: RepositoryCandidate[]
@@ -692,32 +892,35 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       return [createNewPipelineProject({ id: "proj_primary", initialStep: 1 })];
     }
 
-    const [{ claimsByEvent, claimIdToEventId }, exportsRes, ...eventResponses] =
+    const [{ allClaims, claimIdToEventId }, exportsRes, repoEventLists] =
       await Promise.all([
-        this.fetchAllWorkspaceClaims(3),
+        this.fetchAllWorkspaceClaims(8),
         this.claimAdapter.listExports().catch(() => null),
-        ...importedRepos.map((repo) =>
-          this.eventAdapter!.listWorkEvents({
-            source_resource_id: repo.repoId,
-            status: "ALL",
-            limit: 50,
-          })
-        ),
+        runWithConcurrency(importedRepos, 2, async (repo) => {
+          const res = await this.refreshWorkEventsSafe(repo.repoId);
+          return res.ok ? res.workEvents ?? [] : [];
+        }),
       ]);
 
     const eventIdToRepoId = new Map<string, string>();
     importedRepos.forEach((repo, idx) => {
-      const eventsRes = eventResponses[idx];
-      if (!eventsRes?.ok) return;
-      for (const ev of eventsRes.data.items) {
+      const evItems = repoEventLists[idx] ?? [];
+      for (const ev of evItems) {
         eventIdToRepoId.set(ev.event_id, repo.repoId);
+        this.eventIdToRepoId.set(ev.event_id, repo.repoId);
       }
     });
+
+    // Track server PostgreSQL timestamps before watermark filtering so subsequent rollbacks
+    // always use genuine PostgreSQL timestamps (zero browser/server clock skew).
+    for (const c of allClaims) {
+      this.recordClaimTimestamp(c.event_id, c.updated_at || c.created_at);
+    }
 
     const receiptsByRepo = new Map<string, ExportReceipt[]>();
     if (exportsRes && exportsRes.ok) {
       for (const exp of exportsRes.data.items) {
-        if (exp.status !== "READY") continue;
+        if (exp.status === "DELETED") continue;
         let ownerRepoId: string | null = exp.source_resource_id ?? null;
         if (!ownerRepoId) {
           for (const cid of exp.claim_ids) {
@@ -734,6 +937,16 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         }
         if (!ownerRepoId) continue;
 
+        this.recordExportTimestamp(ownerRepoId, exp.created_at);
+
+        const pipeEntry = this.pipelineState?.repos[ownerRepoId];
+        if (
+          pipeEntry?.exports_after &&
+          exp.created_at <= pipeEntry.exports_after
+        ) {
+          continue;
+        }
+
         const list = receiptsByRepo.get(ownerRepoId) ?? [];
         list.push({
           exportId: exp.export_id,
@@ -743,33 +956,86 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           containsRawQuotes: false,
           createdAt: exp.created_at,
           renderedContent: "",
+          status: exp.status === "INVALIDATED" ? "INVALIDATED" : "READY",
+          invalidationReason: exp.invalidation_reason ?? null,
         });
         receiptsByRepo.set(ownerRepoId, list.slice(0, 10));
       }
     }
 
     const projects: PipelineProject[] = importedRepos.map((repo, idx) => {
-      const eventsRes = eventResponses[idx];
-      const events = eventsRes?.ok ? eventsRes.data.items : [];
-      // Only include CONFIRMED events or events that already have a Claim in Step 3 proposals
-      const proposalEvents = events.filter(
-        (ev) => ev.status === "CONFIRMED" || claimsByEvent.has(ev.event_id)
-      );
-      const proposals = proposalEvents.map((ev) =>
+      const events = repoEventLists[idx] ?? [];
+      const pipeEntry = this.pipelineState?.repos[repo.repoId];
+      const repoEventIds = new Set(events.map((e) => e.event_id));
+      const claimsAfter = pipeEntry?.claims_after ?? null;
+      const repoClaims = allClaims.filter((c) => {
+        if (!repoEventIds.has(c.event_id)) return false;
+        if (claimsAfter) {
+          const ts = c.updated_at || c.created_at || "";
+          if (ts <= claimsAfter) return false;
+        }
+        return true;
+      });
+      const claimsByEvent = selectPreferredClaimsByEvent(repoClaims);
+
+      // Only include CONFIRMED events or events that already have an active non-STALE post-watermark Claim
+      const proposalEvents = events.filter((ev) => {
+        if (ev.status === "REJECTED") return false;
+        if (ev.status === "CONFIRMED") return true;
+        const c = claimsByEvent.get(ev.event_id);
+        return Boolean(c && c.status !== "STALE");
+      });
+      const rawProposals = proposalEvents.map((ev) =>
         buildProposalFromBackend(ev, claimsByEvent.get(ev.event_id) ?? null)
       );
-      const generatedCount = proposals.filter(isProposalGenerated).length;
-      const anyApproved = proposals.some(
+      const generatedCount = rawProposals.filter(isProposalGenerated).length;
+      const anyApproved = rawProposals.some(
         (p) => p.status === "confirmed" && isProposalGenerated(p)
       );
-      const currentStep: PipelineStepId =
+      const repoReceipts = receiptsByRepo.get(repo.repoId) ?? [];
+      const readyReceiptsCount = repoReceipts.filter(
+        (r) => r.status !== "INVALIDATED"
+      ).length;
+      const hasPendingProposals = rawProposals.some((p) => p.status === "pending");
+      const naturalReadyForFinal =
+        anyApproved && (readyReceiptsCount > 0 || !hasPendingProposals);
+      const naturalStep: PipelineStepId =
         events.length === 0
           ? 1
-          : anyApproved
+          : naturalReadyForFinal
+            ? 4
+            : generatedCount > 0 || anyApproved
+              ? 3
+              : 2;
+
+      // Apply persisted BFF pipeline-state checkpoint clamped by authoritative server eligibility
+      let currentStep: PipelineStepId = naturalStep;
+      if (pipeEntry) {
+        if (pipeEntry.step === 1) {
+          currentStep = 1;
+        } else if (pipeEntry.step === 2) {
+          currentStep = events.length > 0 ? 2 : 1;
+        } else if (pipeEntry.step === 3) {
+          currentStep =
+            events.length > 0 && rawProposals.length > 0
+              ? 3
+              : events.length > 0
+                ? 2
+                : 1;
+        } else if (pipeEntry.step === 4) {
+          currentStep = anyApproved
             ? 4
             : generatedCount > 0
               ? 3
-              : 2;
+              : events.length > 0
+                ? 2
+                : 1;
+        }
+      }
+
+      const proposals = currentStep <= 2 ? [] : rawProposals;
+      const visibleReceipts = currentStep <= 2 ? [] : repoReceipts;
+      const finalized = currentStep === 4;
 
       const latestClaimUpdated = events.reduce((acc, ev) => {
         const c = claimsByEvent.get(ev.event_id);
@@ -782,14 +1048,14 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         id: `proj_${repo.repoId}`,
         title: repo.fullName,
         createdAt: repo.lastPushedAt ?? now,
-        updatedAt: now,
+        updatedAt: pipeEntry?.updated_at && pipeEntry.updated_at > now ? pipeEntry.updated_at : now,
         currentStep,
         viewingStep: currentStep,
-        highestCompletedStep: (anyApproved
+        highestCompletedStep: (finalized
           ? 4
-          : generatedCount > 0
+          : currentStep >= 3
             ? 2
-            : events.length > 0
+            : currentStep === 2
               ? 1
               : 0) as 0 | 1 | 2 | 3 | 4,
         lockedRepository: {
@@ -804,23 +1070,23 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         },
         analysis: {
           ...createIdleAnalysisState(),
-          phase: events.length > 0 ? "succeeded" : "idle",
+          phase: currentStep >= 2 ? "succeeded" : "idle",
           syncRunId: repo.latestSyncRunId ?? null,
-          processingStatus: events.length > 0 ? "COMPLETED" : "PENDING",
-          percent: events.length > 0 ? 100 : 0,
+          processingStatus: currentStep >= 2 ? "COMPLETED" : "PENDING",
+          percent: currentStep >= 2 ? 100 : 0,
           importedEventCount: events.length,
-          generatedProposalCount: generatedCount,
+          generatedProposalCount: proposals.filter(isProposalGenerated).length,
         },
         workEvents: events,
         selectedWorkEventIds: [],
         proposals,
         selectedProposalIds: [],
-        finalizedAt: anyApproved ? now : null,
+        finalizedAt: finalized ? now : null,
         finalHeadline: `${repo.fullName} 주요 기술 성과`,
         finalSummary: `${repo.fullName} 공개 저장소 활동을 근거 기반으로 정리한 Career Memory입니다.`,
         finalFormat: "resume",
         showCitations: true,
-        exportReceipts: receiptsByRepo.get(repo.repoId) ?? [],
+        exportReceipts: visibleReceipts,
       };
     });
 
@@ -831,6 +1097,113 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     });
 
     return projects;
+  }
+
+  public async syncPipelineState(input: {
+    repoId?: string;
+    step?: 1 | 2 | 3 | 4;
+    forceRegenerate?: boolean;
+    watermarkAction?: "snapshot_all" | "snapshot_exports" | "clear" | "preserve";
+    activeRepoId?: string | null;
+    deleteRepoId?: string;
+  }): Promise<{ ok: boolean; error?: string }> {
+    if (input.deleteRepoId) {
+      this.rejectedEventsByRepo.delete(input.deleteRepoId);
+      this.maxClaimTsByRepo.delete(input.deleteRepoId);
+      this.maxExportTsByRepo.delete(input.deleteRepoId);
+    }
+
+    const existing = input.repoId
+      ? this.pipelineState?.repos[input.repoId]
+      : undefined;
+
+    let claimsAfter: string | null = existing?.claims_after ?? null;
+    let exportsAfter: string | null = existing?.exports_after ?? null;
+    const action = input.watermarkAction ?? "preserve";
+
+    if (input.repoId) {
+      if (action === "snapshot_all") {
+        claimsAfter =
+          this.maxClaimTsByRepo.get(input.repoId) ??
+          this.maxClaimTsGlobal ??
+          existing?.claims_after ??
+          null;
+        exportsAfter =
+          this.maxExportTsByRepo.get(input.repoId) ??
+          this.maxExportTsGlobal ??
+          existing?.exports_after ??
+          null;
+      } else if (action === "snapshot_exports") {
+        exportsAfter =
+          this.maxExportTsByRepo.get(input.repoId) ??
+          this.maxExportTsGlobal ??
+          existing?.exports_after ??
+          null;
+      } else if (action === "clear") {
+        claimsAfter = null;
+        exportsAfter = null;
+      }
+    }
+
+    const patch = {
+      ...(input.activeRepoId !== undefined
+        ? { active_repo_id: input.activeRepoId }
+        : {}),
+      ...(input.deleteRepoId ? { delete_repo_id: input.deleteRepoId } : {}),
+      ...(input.repoId && input.step
+        ? {
+            repo_id: input.repoId,
+            step: input.step,
+            force_regenerate:
+              input.forceRegenerate ?? existing?.force_regenerate ?? false,
+            claims_after: claimsAfter,
+            exports_after: exportsAfter,
+          }
+        : {}),
+    };
+
+    if (Object.keys(patch).length === 0) {
+      return { ok: true };
+    }
+
+    // Update local memory immediately so same-session calls (e.g. generateClaimsForEvents) see it
+    const nowIso = new Date().toISOString();
+    const nextRepos = { ...(this.pipelineState?.repos ?? {}) };
+    if (input.deleteRepoId) {
+      delete nextRepos[input.deleteRepoId];
+    }
+    if (input.repoId && input.step) {
+      nextRepos[input.repoId] = {
+        step: input.step,
+        force_regenerate:
+          input.forceRegenerate ?? existing?.force_regenerate ?? false,
+        claims_after: claimsAfter,
+        exports_after: exportsAfter,
+        updated_at: nowIso,
+      };
+    }
+    this.pipelineState = {
+      active_repo_id:
+        input.activeRepoId !== undefined
+          ? input.activeRepoId
+          : this.pipelineState?.active_repo_id ?? null,
+      repos: nextRepos,
+      updated_at: nowIso,
+    };
+
+    if (this.mode !== "hosted") {
+      return { ok: true };
+    }
+
+    const res = await savePipelineState(patch, {
+      csrfToken: this.csrfToken,
+      fetchImpl: this.fetchImpl,
+    });
+    if (res.ok && res.state) {
+      this.pipelineState = res.state;
+      return { ok: true };
+    }
+    return { ok: false, error: res.error };
   }
 
   public async signInAndConnectGitHub(): Promise<Step1AuthResult> {
@@ -848,9 +1221,24 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   }
 
   public async signOut(csrfToken: string | null): Promise<void> {
-    if (this.mode === "hosted" && csrfToken) {
-      await logoutHostedSession(csrfToken, this.fetchImpl);
+    if (this.mode === "hosted" && (csrfToken ?? this.csrfToken)) {
+      await logoutHostedSession((csrfToken ?? this.csrfToken)!, this.fetchImpl);
     }
+    this.csrfToken = null;
+    this.workspaceId = null;
+    this.hostedSession = null;
+    this.liveBootstrap = null;
+    this.importAdapter = null;
+    this.eventAdapter = null;
+    this.claimAdapter = null;
+    this.memoryOpsAdapter = null;
+    this.rejectedEventsByRepo.clear();
+    this.eventIdToRepoId.clear();
+    this.pipelineState = null;
+    this.maxClaimTsByRepo.clear();
+    this.maxExportTsByRepo.clear();
+    this.maxClaimTsGlobal = null;
+    this.maxExportTsGlobal = null;
   }
 
   public async saveLlmConfig(input: {
@@ -876,30 +1264,37 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
   public async disconnectLlmConfig(
     csrfToken: string | null
-  ): Promise<LlmConnectionConfig> {
+  ): Promise<DisconnectLlmResult> {
     const res = await deleteAiConnectionConfig({
       csrfToken: csrfToken ?? this.csrfToken,
       fetchImpl: this.fetchImpl,
     });
     if (res.ok) {
-      return mapAiStatusToLlmConfig(res);
+      return { ok: true, llm: mapAiStatusToLlmConfig(res) };
     }
     return {
-      configured: false,
-      provider: null,
-      model: null,
-      keyHint: null,
-      consentAcknowledged: false,
-      verifiedAt: null,
-      latencyMs: null,
-      presets: DEFAULT_AI_PROVIDER_PRESETS,
+      ok: false,
+      error: res.message || "AI 연결 해제 요청에 실패했습니다.",
     };
   }
 
   public async refreshRepositories(): Promise<RepositoryCandidate[]> {
-    if (!this.importAdapter) return [];
+    const res = await this.refreshRepositoriesSafe();
+    return res.ok ? (res.repositories ?? []) : [];
+  }
+
+  public async refreshRepositoriesSafe(): Promise<RefreshRepositoriesResult> {
+    if (!this.importAdapter) {
+      return { ok: false, error: "저장소 서비스에 연결되지 않았습니다." };
+    }
     const boot = await this.importAdapter.bootstrapSession();
-    return boot.ok ? boot.data.repositories.map(mapRepoOptionToCandidate) : [];
+    if (!boot.ok) {
+      return { ok: false, error: boot.fault.message };
+    }
+    return {
+      ok: true,
+      repositories: boot.data.repositories.map(mapRepoOptionToCandidate),
+    };
   }
 
   public getMemoryOpsAdapter(): MemoryOpsAdapter | null {
@@ -907,13 +1302,76 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   }
 
   public async refreshWorkEvents(repoId: string): Promise<WorkEventSummaryItem[]> {
-    if (!this.eventAdapter) return [];
-    const res = await this.eventAdapter.listWorkEvents({
-      source_resource_id: repoId,
-      status: "ALL",
-      limit: 50,
-    });
-    return res.ok ? res.data.items : [];
+    const res = await this.refreshWorkEventsSafe(repoId);
+    return res.ok ? (res.workEvents ?? []) : [];
+  }
+
+  public async refreshWorkEventsSafe(
+    repoId: string,
+    options?: { includeRejected?: boolean }
+  ): Promise<RefreshWorkEventsResult> {
+    if (!this.eventAdapter) {
+      return { ok: false, error: "작업 이벤트 서비스에 연결되지 않았습니다." };
+    }
+    const collectByStatus = async (
+      status: "ALL" | "REJECTED",
+      maxPages: number
+    ): Promise<{ ok: boolean; items: WorkEventSummaryItem[]; error?: string }> => {
+      const out: WorkEventSummaryItem[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < maxPages; page += 1) {
+        const res = await this.eventAdapter!.listWorkEvents({
+          source_resource_id: repoId,
+          status,
+          limit: 100,
+          cursor,
+        });
+        if (!res.ok) {
+          return { ok: false, items: out, error: res.error.message };
+        }
+        out.push(...res.data.items);
+        if (!res.data.page.has_more || !res.data.page.next_cursor) {
+          break;
+        }
+        cursor = res.data.page.next_cursor;
+      }
+      return { ok: true, items: out };
+    };
+
+    const shouldFetchRejected =
+      options?.includeRejected !== false ||
+      !this.rejectedEventsByRepo.has(repoId);
+
+    const [activeRes, rejectedRes] = await Promise.all([
+      collectByStatus("ALL", 5),
+      shouldFetchRejected
+        ? collectByStatus("REJECTED", 2)
+        : Promise.resolve({
+            ok: true,
+            items: this.rejectedEventsByRepo.get(repoId) ?? [],
+          }),
+    ]);
+    if (!activeRes.ok) {
+      return { ok: false, error: activeRes.error };
+    }
+    if (shouldFetchRejected && rejectedRes.ok) {
+      this.rejectedEventsByRepo.set(repoId, rejectedRes.items);
+    }
+
+    const merged: WorkEventSummaryItem[] = [];
+    const seen = new Set<string>();
+    const rejectedItems = rejectedRes.ok
+      ? rejectedRes.items
+      : this.rejectedEventsByRepo.get(repoId) ?? [];
+    const combined = [...activeRes.items, ...rejectedItems];
+    for (const item of combined) {
+      if (!seen.has(item.event_id)) {
+        seen.add(item.event_id);
+        this.eventIdToRepoId.set(item.event_id, repoId);
+        merged.push(item);
+      }
+    }
+    return { ok: true, workEvents: merged };
   }
 
   public async getWorkEventDetail(
@@ -935,10 +1393,15 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       (e) => e.status === "CANDIDATE" || e.status === "STALE"
     );
     const repoId = events[0]?.source_resource_id;
+    const safeRefresh = async (id?: string) => {
+      if (!id) return undefined;
+      const r = await this.refreshWorkEventsSafe(id, { includeRejected: false });
+      return r.ok ? r.workEvents : undefined;
+    };
     if (candidates.length === 0) {
       return {
         ok: true,
-        workEvents: repoId ? await this.refreshWorkEvents(repoId) : undefined,
+        workEvents: await safeRefresh(repoId),
       };
     }
     const res = await this.eventAdapter.bulkConfirmWorkEvents({
@@ -947,15 +1410,43 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         expected_version: e.version,
       })),
     });
-    const refreshed = repoId ? await this.refreshWorkEvents(repoId) : undefined;
+    const refreshed = await safeRefresh(repoId);
     if (!res.ok) {
       return { ok: false, workEvents: refreshed, error: res.error.message };
     }
-    if (res.data.failed_count > 0 && res.data.confirmed_count === 0) {
+    if (res.data.failed_count > 0) {
       return {
         ok: false,
         workEvents: refreshed,
-        error: "일부 작업 단위의 버전이 변경되어 확정하지 못했습니다. 목록을 새로고침했습니다.",
+        error:
+          res.data.confirmed_count > 0
+            ? `${res.data.confirmed_count}건은 확정되었으나 ${res.data.failed_count}건은 버전 충돌·정책 제한으로 확정하지 못했습니다. 목록을 새로고침했습니다.`
+            : "선택한 작업 단위의 버전이 변경되었거나 확정할 수 없는 상태입니다. 목록을 새로고침했습니다.",
+      };
+    }
+    const blockedSkips = res.data.results.filter(
+      (r) => r.outcome === "SKIPPED" && Boolean(r.error_code)
+    );
+    if (blockedSkips.length > 0) {
+      return {
+        ok: false,
+        workEvents: refreshed,
+        error:
+          res.data.confirmed_count > 0
+            ? `${res.data.confirmed_count}건은 확정되었으나 ${blockedSkips.length}건은 정책 제한 또는 비활성 상태로 건너뛰었습니다. 목록을 새로고침했습니다.`
+            : "정책 제한 또는 비활성 상태로 인해 새로 확정된 작업 단위가 없습니다. 목록을 새로고침했습니다.",
+      };
+    }
+    if (
+      candidates.length > 0 &&
+      res.data.confirmed_count === 0 &&
+      res.data.skipped_count > 0
+    ) {
+      return {
+        ok: false,
+        workEvents: refreshed,
+        error:
+          "정책 제한 또는 이미 처리된 상태로 인해 새로 확정된 작업 단위가 없습니다. 목록을 새로고침했습니다.",
       };
     }
     return { ok: true, workEvents: refreshed };
@@ -977,7 +1468,11 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       action: input.action,
       outcome: input.outcome,
     });
-    const refreshed = await this.refreshWorkEvents(input.event.source_resource_id);
+    const refreshRes = await this.refreshWorkEventsSafe(
+      input.event.source_resource_id,
+      { includeRejected: false }
+    );
+    const refreshed = refreshRes.ok ? refreshRes.workEvents : undefined;
     if (!res.ok) {
       return { ok: false, workEvents: refreshed, error: res.error.message };
     }
@@ -988,8 +1483,22 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     events: WorkEventSummaryItem[]
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
     if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
-    const targets = events.filter((e) => e.status !== "REJECTED");
+    const compositeSkipped = events.filter(
+      (e) => e.anchor_mode === "USER_COMPOSITE" && e.status !== "REJECTED"
+    );
+    const targets = events.filter(
+      (e) => e.status !== "REJECTED" && e.anchor_mode !== "USER_COMPOSITE"
+    );
     const repoId = events[0]?.source_resource_id;
+    if (targets.length === 0) {
+      return {
+        ok: false,
+        error:
+          compositeSkipped.length > 0
+            ? "병합된 작업(USER_COMPOSITE)은 직접 제외할 수 없습니다. 먼저 '병합 해제'를 실행해 주세요."
+            : "제외할 수 있는 작업 단위가 없습니다.",
+      };
+    }
     let firstError: string | undefined;
     await runWithConcurrency(targets, 3, async (ev) => {
       const res = await this.eventAdapter!.rejectWorkEvent({
@@ -1001,10 +1510,50 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         firstError = res.error.message;
       }
     });
-    const refreshed = repoId ? await this.refreshWorkEvents(repoId) : undefined;
-    return firstError
-      ? { ok: false, workEvents: refreshed, error: firstError }
-      : { ok: true, workEvents: refreshed };
+    const refreshRes = repoId
+      ? await this.refreshWorkEventsSafe(repoId)
+      : undefined;
+    const refreshed = refreshRes?.ok ? refreshRes.workEvents : undefined;
+    if (firstError) {
+      return { ok: false, workEvents: refreshed, error: firstError };
+    }
+    if (compositeSkipped.length > 0) {
+      return {
+        ok: false,
+        workEvents: refreshed,
+        error: `${targets.length}건 제외 완료 · 병합된 작업(USER_COMPOSITE) ${compositeSkipped.length}건은 '병합 해제' 후 제외할 수 있습니다.`,
+      };
+    }
+    return { ok: true, workEvents: refreshed };
+  }
+
+  public async restoreWorkEvents(
+    events: WorkEventSummaryItem[]
+  ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
+    if (!this.eventAdapter?.reopenWorkEvent) {
+      return { ok: false, error: "작업 복원 기능이 지원되지 않습니다." };
+    }
+    const targets = events.filter((e) => e.status === "REJECTED");
+    const repoId = events[0]?.source_resource_id;
+    let firstError: string | undefined;
+    await runWithConcurrency(targets, 3, async (ev) => {
+      const res = await this.eventAdapter!.reopenWorkEvent!({
+        event_id: ev.event_id,
+        expected_version: ev.version,
+        reason: "USER_RESTORED_IN_EVENT_INBOX",
+      });
+      if (!res.ok && !firstError) {
+        firstError = res.error.message;
+      }
+    });
+    const refreshRes = repoId
+      ? await this.refreshWorkEventsSafe(repoId)
+      : undefined;
+    const refreshed = refreshRes?.ok ? refreshRes.workEvents : undefined;
+    if (firstError) {
+      return { ok: false, workEvents: refreshed, error: firstError };
+    }
+    return { ok: true, workEvents: refreshed };
   }
 
   public async splitWorkEvent(input: {
@@ -1024,7 +1573,11 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       partitions: input.partitions,
       reason: input.reason ?? "User split mixed-purpose event into focused scopes",
     });
-    const refreshed = await this.refreshWorkEvents(input.event.source_resource_id);
+    const refreshRes = await this.refreshWorkEventsSafe(
+      input.event.source_resource_id,
+      { includeRejected: false }
+    );
+    const refreshed = refreshRes.ok ? refreshRes.workEvents : undefined;
     if (!res.ok) {
       return { ok: false, workEvents: refreshed, error: res.error.message };
     }
@@ -1057,7 +1610,10 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       title: input.title,
       reason: input.reason ?? "User merged related work events into one deliverable",
     });
-    const refreshed = await this.refreshWorkEvents(repoId);
+    const refreshRes = await this.refreshWorkEventsSafe(repoId, {
+      includeRejected: false,
+    });
+    const refreshed = refreshRes.ok ? refreshRes.workEvents : undefined;
     if (!res.ok) {
       return { ok: false, workEvents: refreshed, error: res.error.message };
     }
@@ -1079,7 +1635,11 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       expected_version: input.event.version,
       reason: input.reason ?? "User dissolved USER_COMPOSITE event",
     });
-    const refreshed = await this.refreshWorkEvents(input.event.source_resource_id);
+    const refreshRes = await this.refreshWorkEventsSafe(
+      input.event.source_resource_id,
+      { includeRejected: false }
+    );
+    const refreshed = refreshRes.ok ? refreshRes.workEvents : undefined;
     if (!res.ok) {
       return { ok: false, workEvents: refreshed, error: res.error.message };
     }
@@ -1148,7 +1708,13 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     predicate: string;
     objectText: string;
     reason?: string;
-  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }> {
+  }): Promise<{
+    ok: boolean;
+    fact?: FactSummaryItem;
+    invalidatedClaimsCount?: number;
+    invalidatedClaimAtomsCount?: number;
+    error?: string;
+  }> {
     if (!this.claimAdapter) return { ok: false, error: "연결되지 않음" };
     const res = await this.claimAdapter.editFact({
       fact_id: input.fact.fact_id,
@@ -1158,13 +1724,24 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       reason: input.reason ?? "User refined canonical fact wording",
     });
     if (!res.ok) return { ok: false, error: res.error.message };
-    return { ok: true, fact: res.data.fact };
+    return {
+      ok: true,
+      fact: res.data.fact,
+      invalidatedClaimsCount: res.data.invalidated_counts?.claims ?? 0,
+      invalidatedClaimAtomsCount: res.data.invalidated_counts?.claim_atoms ?? 0,
+    };
   }
 
   public async rejectFact(input: {
     fact: FactSummaryItem;
     reason: string;
-  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }> {
+  }): Promise<{
+    ok: boolean;
+    fact?: FactSummaryItem;
+    invalidatedClaimsCount?: number;
+    invalidatedClaimAtomsCount?: number;
+    error?: string;
+  }> {
     if (!this.claimAdapter) return { ok: false, error: "연결되지 않음" };
     const res = await this.claimAdapter.rejectFact({
       fact_id: input.fact.fact_id,
@@ -1172,7 +1749,53 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       reason: input.reason || "USER_REJECTED_IN_FACT_REVIEW",
     });
     if (!res.ok) return { ok: false, error: res.error.message };
-    return { ok: true, fact: res.data.fact };
+    return {
+      ok: true,
+      fact: res.data.fact,
+      invalidatedClaimsCount: res.data.invalidated_counts?.claims ?? 0,
+      invalidatedClaimAtomsCount: res.data.invalidated_counts?.claim_atoms ?? 0,
+    };
+  }
+
+  public async refreshProposalForEvent(
+    proposal: ProposalItem
+  ): Promise<{ ok: boolean; patch?: ProposalMutationPatch; error?: string }> {
+    if (!this.claimAdapter || !proposal.claimId) {
+      return { ok: false, error: "갱신할 클레임 정보가 없습니다." };
+    }
+    const detailRes = await this.claimAdapter.getClaimDetail(proposal.claimId);
+    if (!detailRes.ok) {
+      return { ok: false, error: detailRes.error.message };
+    }
+    const detail = detailRes.data;
+    const verification = mapVerification(detail.computed_verification);
+    const atoms = mapClaimAtoms(detail.atoms, proposal.anchorRef);
+    const nextStatus: ProposalItem["status"] =
+      detail.status === "APPROVED"
+        ? "confirmed"
+        : detail.status === "REJECTED"
+          ? "excluded"
+          : "pending";
+    const approvable =
+      verification !== "UNVERIFIED" &&
+      (detail.status === "APPROVED" ||
+        (detail.approvable &&
+          detail.status !== "DRAFT" &&
+          detail.status !== "DRAFT_INVALID" &&
+          detail.status !== "STALE"));
+    return {
+      ok: true,
+      patch: {
+        proposalId: proposal.id,
+        claimId: detail.claim_id,
+        claimVersion: detail.version,
+        supportGraphEpoch: detail.support_graph_epoch,
+        verification,
+        atoms,
+        status: nextStatus,
+        approvable,
+      },
+    };
   }
 
   /**
@@ -1380,11 +2003,18 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       logs: markLog(1, "running"),
     });
 
-    const eventsRes = await this.eventAdapter.listWorkEvents({
-      source_resource_id: options.repository.repoId,
-      status: "ALL",
-      limit: 50,
-    });
+    const [eventsRes, rejectedRes] = await Promise.all([
+      this.eventAdapter.listWorkEvents({
+        source_resource_id: options.repository.repoId,
+        status: "ALL",
+        limit: 100,
+      }),
+      this.eventAdapter.listWorkEvents({
+        source_resource_id: options.repository.repoId,
+        status: "REJECTED",
+        limit: 100,
+      }),
+    ]);
     if (!eventsRes.ok) {
       return {
         ok: false,
@@ -1398,7 +2028,54 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       };
     }
 
-    const workEvents = eventsRes.data.items;
+    // Continue pagination from page 1 cursor instead of discarding page 1
+    const allActive: WorkEventSummaryItem[] = [...eventsRes.data.items];
+    let activeCursor =
+      eventsRes.data.page.has_more && eventsRes.data.page.next_cursor
+        ? eventsRes.data.page.next_cursor
+        : undefined;
+    for (let page = 1; page < 5 && activeCursor; page += 1) {
+      const nextRes = await this.eventAdapter.listWorkEvents({
+        source_resource_id: options.repository.repoId,
+        status: "ALL",
+        limit: 100,
+        cursor: activeCursor,
+      });
+      if (!nextRes.ok) break;
+      allActive.push(...nextRes.data.items);
+      activeCursor =
+        nextRes.data.page.has_more && nextRes.data.page.next_cursor
+          ? nextRes.data.page.next_cursor
+          : undefined;
+    }
+
+    const allRejected: WorkEventSummaryItem[] = rejectedRes.ok
+      ? [...rejectedRes.data.items]
+      : [];
+    if (rejectedRes.ok && rejectedRes.data.page.has_more && rejectedRes.data.page.next_cursor) {
+      const nextRejRes = await this.eventAdapter.listWorkEvents({
+        source_resource_id: options.repository.repoId,
+        status: "REJECTED",
+        limit: 100,
+        cursor: rejectedRes.data.page.next_cursor,
+      });
+      if (nextRejRes.ok) {
+        allRejected.push(...nextRejRes.data.items);
+      }
+    }
+    if (rejectedRes.ok) {
+      this.rejectedEventsByRepo.set(options.repository.repoId, allRejected);
+    }
+
+    const workEvents: WorkEventSummaryItem[] = [];
+    const seenIds = new Set<string>();
+    for (const ev of [...allActive, ...allRejected]) {
+      if (!seenIds.has(ev.event_id)) {
+        seenIds.add(ev.event_id);
+        this.eventIdToRepoId.set(ev.event_id, options.repository.repoId);
+        workEvents.push(ev);
+      }
+    }
     markLog(
       1,
       "completed",
@@ -1482,16 +2159,41 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       { state: ProposalClaimGenerationState; error: string }
     >();
 
-    if (!options.forceRegenerate) {
+    const persistedPipe = this.pipelineState?.repos[options.repository.repoId];
+    const effectiveForceRegenerate = Boolean(
+      options.forceRegenerate || persistedPipe?.force_regenerate
+    );
+
+    if (!effectiveForceRegenerate) {
       const { claimsByEvent: existingMap } =
-        await this.fetchAllWorkspaceClaims(3);
+        await this.fetchAllWorkspaceClaims(8);
       for (const [evId, c] of existingMap.entries()) {
+        // Never treat a previously REJECTED or pre-rollback watermarked claim as already-generated
+        if (c.status === "REJECTED") continue;
+        if (
+          persistedPipe?.claims_after &&
+          (c.updated_at || c.created_at || "") <= persistedPipe.claims_after
+        ) {
+          continue;
+        }
         claimsByEvent.set(evId, c);
       }
     }
 
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        phase: "failed",
+        syncRunId: null,
+        proposals: [],
+        errorCode: "CANCELLED",
+        errorMessage: "AI 성과 문장 생성이 취소되었습니다.",
+        retryable: true,
+      };
+    }
+
     const targetsToGenerate = activeEvents.filter(
-      (e) => options.forceRegenerate || !claimsByEvent.has(e.event_id)
+      (e) => effectiveForceRegenerate || !claimsByEvent.has(e.event_id)
     );
 
     let warningMessage: string | null = null;
@@ -1527,15 +2229,39 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       });
 
       const candidateTargets = targetsToGenerate.filter(
-        (ev) => ev.status === "CANDIDATE"
+        (ev) => ev.status === "CANDIDATE" || ev.status === "STALE"
       );
       if (candidateTargets.length > 0) {
-        await this.eventAdapter.bulkConfirmWorkEvents({
+        const confirmRes = await this.eventAdapter.bulkConfirmWorkEvents({
           items: candidateTargets.map((ev) => ({
             event_id: ev.event_id,
             expected_version: ev.version,
           })),
         });
+        if (!confirmRes.ok) {
+          return {
+            ok: false,
+            phase:
+              confirmRes.error.httpStatus === 429 ? "rate_limited" : "failed",
+            syncRunId: null,
+            proposals: [],
+            logs: markLog(0, "failed", confirmRes.error.message),
+            errorCode: confirmRes.error.code,
+            errorMessage: confirmRes.error.message,
+            retryable: true,
+          };
+        }
+      }
+      if (options.signal?.aborted) {
+        return {
+          ok: false,
+          phase: "failed",
+          syncRunId: null,
+          proposals: [],
+          errorCode: "CANCELLED",
+          errorMessage: "AI 성과 문장 생성이 취소되었습니다.",
+          retryable: true,
+        };
       }
       markLog(
         0,
@@ -1555,6 +2281,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       let failedGen = 0;
       let rateLimitedCount = 0;
       let consecutiveRateLimits = 0;
+      let fatalConfigError: { code: string; message: string } | null = null;
       let pacingDelayMs = 350;
       let firstReasonCode: string | null = null;
       let firstErrorMessage: string | null = null;
@@ -1562,7 +2289,27 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       // Notion AI / Career Memory Design §7: AI concurrency = 1/user with adaptive 429 pacing
       for (let i = 0; i < targetsToGenerate.length; i++) {
         const ev = targetsToGenerate[i];
-        if (options.signal?.aborted) break;
+        if (options.signal?.aborted) {
+          return {
+            ok: false,
+            phase: "failed",
+            syncRunId: null,
+            proposals: [],
+            errorCode: "CANCELLED",
+            errorMessage: "AI 성과 문장 생성이 취소되었습니다.",
+            retryable: true,
+          };
+        }
+
+        // Short-circuit immediately on fatal LLM config/auth errors instead of burning EdgeGuard quota
+        if (fatalConfigError) {
+          failedGen += 1;
+          failureMetaByEvent.set(ev.event_id, {
+            state: "failed",
+            error: fatalConfigError.message,
+          });
+          continue;
+        }
 
         // If 2 consecutive events hit 429 even after backoff retry, pause cleanly and mark remaining as rate_limited
         if (consecutiveRateLimits >= 2) {
@@ -1578,7 +2325,17 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
         if (i > 0 && pacingDelayMs > 0) {
           await sleepAbortable(pacingDelayMs, options.signal);
-          if (options.signal?.aborted) break;
+          if (options.signal?.aborted) {
+            return {
+              ok: false,
+              phase: "failed",
+              syncRunId: null,
+              proposals: [],
+              errorCode: "CANCELLED",
+              errorMessage: "AI 성과 문장 생성이 취소되었습니다.",
+              retryable: true,
+            };
+          }
         }
 
         const attemptGenerate = async () =>
@@ -1587,6 +2344,18 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           });
 
         let genRes = await attemptGenerate();
+        if (options.signal?.aborted) {
+          return {
+            ok: false,
+            phase: "failed",
+            syncRunId: null,
+            proposals: [],
+            errorCode: "CANCELLED",
+            errorMessage: "AI 성과 문장 생성이 취소되었습니다.",
+            retryable: true,
+          };
+        }
+
         const is429 = (r: typeof genRes) =>
           (r.ok && r.data.reason_code === "AI_RATE_LIMITED") ||
           (!r.ok &&
@@ -1610,14 +2379,36 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           });
           await sleepAbortable(6000, options.signal);
           pacingDelayMs = 3000;
-          if (!options.signal?.aborted) {
-            genRes = await attemptGenerate();
+          if (options.signal?.aborted) {
+            return {
+              ok: false,
+              phase: "failed",
+              syncRunId: null,
+              proposals: [],
+              errorCode: "CANCELLED",
+              errorMessage: "AI 성과 문장 생성이 취소되었습니다.",
+              retryable: true,
+            };
+          }
+          genRes = await attemptGenerate();
+          if (options.signal?.aborted) {
+            return {
+              ok: false,
+              phase: "failed",
+              syncRunId: null,
+              proposals: [],
+              errorCode: "CANCELLED",
+              errorMessage: "AI 성과 문장 생성이 취소되었습니다.",
+              retryable: true,
+            };
           }
         }
 
         completedGen += 1;
         if (genRes.ok && genRes.data.claims.length > 0) {
-          claimsByEvent.set(ev.event_id, genRes.data.claims[0]);
+          const created = genRes.data.claims[0];
+          this.recordClaimTimestamp(ev.event_id, created.updated_at || created.created_at);
+          claimsByEvent.set(ev.event_id, created);
           succeededGen += 1;
           consecutiveRateLimits = 0;
         } else {
@@ -1638,6 +2429,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           if (!firstReasonCode) {
             firstReasonCode = code;
             firstErrorMessage = msg;
+          }
+          if (code && FATAL_LLM_CONFIG_ERROR_CODES.has(code)) {
+            fatalConfigError = { code, message: msg };
           }
           failureMetaByEvent.set(ev.event_id, {
             state: hitRateLimit ? "rate_limited" : "failed",
@@ -1752,7 +2546,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     });
     if (factsRes.ok) {
       const ids = factsRes.data.items
-        .filter((f) => f.status !== "REJECTED" && f.status !== "SUPERSEDED")
+        .filter(
+          (f) => f.status === "SUPPORTED" || f.status === "USER_CONFIRMED"
+        )
         .map((f) => f.fact_id)
         .filter(Boolean);
       if (ids.length > 0) return ids;
@@ -1777,7 +2573,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     const detail = await this.eventAdapter.getWorkEventDetail(eventId);
     if (!detail.ok) return false;
     if (detail.data.status === "CONFIRMED") return true;
-    if (detail.data.status === "CANDIDATE") {
+    if (detail.data.status === "CANDIDATE" || detail.data.status === "STALE") {
       const conf = await this.eventAdapter.confirmWorkEvent({
         event_id: eventId,
         expected_version: detail.data.version,
@@ -1788,12 +2584,18 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   }
 
   public async confirmProposals(
-    proposals: ProposalItem[]
+    proposals: ProposalItem[],
+    options?: { acknowledgeUserConfirmed?: boolean }
   ): Promise<BulkProposalMutationResult> {
-    if (!this.claimAdapter || !this.eventAdapter) return { ok: true };
+    if (!this.claimAdapter || !this.eventAdapter) {
+      return {
+        ok: false,
+        error: "백엔드 클레임 서비스에 연결되지 않았습니다.",
+      };
+    }
 
     const eligible = proposals.filter(
-      (p) => p.status !== "confirmed" && !hasUnsupportedAtoms(p)
+      (p) => p.status !== "confirmed" && isProposalConfirmable(p)
     );
     if (eligible.length === 0) {
       return { ok: true, updatedItems: [], failedItems: [] };
@@ -1812,12 +2614,19 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         return;
       }
 
-      const ackUserConfirmed =
+      const needsUserConfirmedAck =
         prop.verification === "USER_CONFIRMED" || prop.verification === "MIXED";
+      const ackUserConfirmed =
+        needsUserConfirmedAck && options?.acknowledgeUserConfirmed !== false;
+      const validEpoch =
+        typeof prop.supportGraphEpoch === "string" &&
+        /^sha256:[0-9a-f]{64}$/.test(prop.supportGraphEpoch)
+          ? prop.supportGraphEpoch
+          : undefined;
       const res = await this.claimAdapter!.approveClaim({
         claim_id: prop.claimId,
         expected_version: prop.claimVersion,
-        expected_support_graph_epoch: prop.supportGraphEpoch,
+        ...(validEpoch ? { expected_support_graph_epoch: validEpoch } : {}),
         acknowledge_user_confirmed_atoms: ackUserConfirmed,
       });
 
@@ -1829,6 +2638,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         return;
       }
 
+      this.recordClaimTimestamp(prop.eventId, res.data.updated_at || res.data.created_at);
       updatedItems.push({
         proposalId: prop.id,
         claimId: res.data.claim_id,
@@ -1837,6 +2647,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         verification: mapVerification(res.data.computed_verification),
         atoms: mapClaimAtoms(res.data.atoms, prop.anchorRef),
         status: "confirmed",
+        approvable: true,
       });
     });
 
@@ -1889,12 +2700,20 @@ export class HostedPipelineAdapter implements PipelineAdapter {
             "이 항목은 아직 AI 초안이 생성되지 않았습니다. 먼저 'AI 재생성'으로 초안을 생성해 주세요.",
         };
       }
-      const inputFactIds = await this.resolveEventInputFactIds(proposal.eventId);
+      let inputFactIds = await this.resolveEventInputFactIds(proposal.eventId);
+      if (inputFactIds.length === 0 && this.claimAdapter.extractEventFacts) {
+        const extRes = await this.claimAdapter.extractEventFacts({
+          event_id: proposal.eventId,
+        });
+        if (extRes.ok && extRes.data.facts.length > 0) {
+          inputFactIds = await this.resolveEventInputFactIds(proposal.eventId);
+        }
+      }
       if (inputFactIds.length === 0) {
         return {
           ok: false,
           error:
-            "이 항목은 아직 검증 가능한 사실(Fact)이 추출되지 않았습니다. 먼저 'AI 재생성'으로 초안을 생성해 주세요.",
+            "이 항목은 아직 검증 가능한 사실(Fact)이 추출되지 않았습니다. '추출 사실(Fact)'에서 사실을 추출하거나 'AI 문장 생성'을 먼저 실행해 주세요.",
         };
       }
       const draftRes = await this.claimAdapter.createClaimDraft({
@@ -1923,18 +2742,38 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           error: `수정한 문장의 근거 재검증에 실패했습니다 (${revalRes.error.message}). 기존 승인 문장은 유지됩니다.`,
         };
       }
+      // Still propagate rotated claimId/claimVersion so old SUPERSEDED id is never stranded,
+      // but mark approvable: false + blocking atom so unvalidated draft cannot bypass N-05!
       return {
         ok: true,
         claimId: nextClaimId,
         claimVersion: nextVersion,
         verification: fallbackVerification,
+        approvable: false,
+        atoms: [
+          {
+            atomId: `reval_required_${nextClaimId}`,
+            atomType: "ACTION",
+            text: "수정된 문장의 서버 근거 재검증이 완료되지 않았습니다. 다시 저장하거나 'AI 재생성'으로 재검증해 주세요.",
+            status: "STALE",
+            blockReason: revalRes.error.code || "REVALIDATION_FAILED",
+            contentUnitId: null,
+            sourceRef: proposal.anchorRef,
+          },
+        ],
       };
     }
 
     const revalVerification = mapVerification(revalRes.data.computed_verification);
     const revalAtoms = mapClaimAtoms(revalRes.data.atoms, proposal.anchorRef);
+    const revalApprovable =
+      revalVerification !== "UNVERIFIED" &&
+      Boolean(revalRes.data.approvable) &&
+      revalRes.data.status !== "DRAFT" &&
+      revalRes.data.status !== "DRAFT_INVALID" &&
+      revalRes.data.status !== "STALE";
 
-    // If editing an already-confirmed claim (e.g., on Step 3 Final Result),
+    // If editing an already-confirmed claim (e.g., on Step 4 Final Result),
     // automatically re-approve the newly validated claim so Export immediately succeeds!
     if (options?.reApproveIfConfirmed) {
       if (!revalRes.data.approvable) {
@@ -1961,6 +2800,10 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         };
       }
 
+      this.recordClaimTimestamp(
+        proposal.eventId,
+        approveRes.data.updated_at || approveRes.data.created_at
+      );
       return {
         ok: true,
         claimId: approveRes.data.claim_id,
@@ -1968,10 +2811,15 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         supportGraphEpoch: approveRes.data.support_graph_epoch,
         verification: mapVerification(approveRes.data.computed_verification),
         atoms: mapClaimAtoms(approveRes.data.atoms, proposal.anchorRef),
+        approvable: true,
         reApproved: true,
       };
     }
 
+    this.recordClaimTimestamp(
+      proposal.eventId,
+      revalRes.data.updated_at || revalRes.data.created_at
+    );
     return {
       ok: true,
       claimId: revalRes.data.claim_id,
@@ -1979,6 +2827,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       supportGraphEpoch: revalRes.data.support_graph_epoch,
       verification: revalVerification,
       atoms: revalAtoms,
+      approvable: revalApprovable,
     };
   }
 
@@ -1992,7 +2841,14 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     if (!this.claimAdapter) return { ok: false, error: "연결되지 않음" };
 
     // Ensure the target WorkEvent is CONFIRMED before calling /v1/claims/generations
-    await this.ensureWorkEventConfirmed(proposal.eventId);
+    const confirmedOk = await this.ensureWorkEventConfirmed(proposal.eventId);
+    if (!confirmedOk) {
+      return {
+        ok: false,
+        error:
+          "대상 작업 단위를 확정 상태로 전환하지 못했습니다. Step 2에서 작업 상태를 확인해 주세요.",
+      };
+    }
 
     const genRes = await this.claimAdapter.generateClaims({
       confirmed_event_id: proposal.eventId,
@@ -2004,20 +2860,35 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     if (!first) {
       return {
         ok: false,
-        error: localizeGenerationReason(
-          genRes.data.reason_code ?? genRes.data.generation_status
-        ),
+        error:
+          genRes.data.reason_message ??
+          localizeGenerationReason(
+            genRes.data.reason_code ?? genRes.data.generation_status
+          ),
       };
     }
+    this.recordClaimTimestamp(
+      proposal.eventId,
+      first.updated_at || first.created_at
+    );
+    const verification = mapVerification(first.computed_verification);
+    const atoms = mapClaimAtoms(first.atoms, proposal.anchorRef);
+    const approvable =
+      verification !== "UNVERIFIED" &&
+      Boolean(first.approvable) &&
+      first.status !== "DRAFT" &&
+      first.status !== "DRAFT_INVALID" &&
+      first.status !== "STALE";
     return {
       ok: true,
       updated: {
         claimId: first.claim_id,
         claimVersion: first.version,
         claimText: first.claim_text,
-        verification: mapVerification(first.computed_verification),
+        verification,
         supportGraphEpoch: first.support_graph_epoch,
-        atoms: mapClaimAtoms(first.atoms, proposal.anchorRef),
+        atoms,
+        approvable,
         status: "pending",
       },
     };
@@ -2026,7 +2897,12 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   public async excludeProposals(
     proposals: ProposalItem[]
   ): Promise<BulkProposalMutationResult> {
-    if (!this.claimAdapter) return { ok: true };
+    if (!this.claimAdapter) {
+      return {
+        ok: false,
+        error: "백엔드 클레임 서비스에 연결되지 않았습니다.",
+      };
+    }
 
     const updatedItems: ProposalMutationPatch[] = [];
     const failedItems: Array<{ proposalId: string; error: string }> = [];
@@ -2049,10 +2925,31 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           supportGraphEpoch: res.data.support_graph_epoch,
           status: "excluded",
         });
-      } else {
+      } else if (this.eventAdapter && prop.anchorType !== "USER_COMPOSITE") {
+        // Persist exclusion for ungenerated proposals by rejecting the underlying WorkEvent
+        const detailRes = await this.eventAdapter.getWorkEventDetail(prop.eventId);
+        if (detailRes.ok && detailRes.data.status !== "REJECTED") {
+          const rejRes = await this.eventAdapter.rejectWorkEvent({
+            event_id: prop.eventId,
+            expected_version: detailRes.data.version,
+            reason: "USER_EXCLUDED_UNGENERATED_PROPOSAL",
+          });
+          if (!rejRes.ok) {
+            failedItems.push({ proposalId: prop.id, error: rejRes.error.message });
+            return;
+          }
+          const ownerRepo = this.eventIdToRepoId.get(prop.eventId);
+          if (ownerRepo) this.rejectedEventsByRepo.delete(ownerRepo);
+        }
         updatedItems.push({
           proposalId: prop.id,
           status: "excluded",
+        });
+      } else {
+        failedItems.push({
+          proposalId: prop.id,
+          error:
+            "AI 초안이 없는 병합 작업(USER_COMPOSITE)은 Step 2에서 '병합 해제' 후 제외해 주세요.",
         });
       }
     });
@@ -2070,8 +2967,29 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     updated?: Partial<ProposalItem>;
     error?: string;
   }> {
-    if (!this.claimAdapter) return { ok: true };
+    if (!this.claimAdapter) {
+      return {
+        ok: false,
+        error: "백엔드 클레임 서비스에 연결되지 않았습니다.",
+      };
+    }
     if (!proposal.claimId || !this.claimAdapter.createClaimDraft) {
+      if (this.eventAdapter?.reopenWorkEvent) {
+        const detailRes = await this.eventAdapter.getWorkEventDetail(proposal.eventId);
+        if (detailRes.ok && detailRes.data.status === "REJECTED") {
+          const reopenRes = await this.eventAdapter.reopenWorkEvent({
+            event_id: proposal.eventId,
+            expected_version: detailRes.data.version,
+            reason: "USER_RESTORED_UNGENERATED_PROPOSAL",
+          });
+          if (!reopenRes.ok) {
+            return { ok: false, error: reopenRes.error.message };
+          }
+          const ownerRepo = this.eventIdToRepoId.get(proposal.eventId);
+          if (ownerRepo) this.rejectedEventsByRepo.delete(ownerRepo);
+          await this.ensureWorkEventConfirmed(proposal.eventId);
+        }
+      }
       return { ok: true, updated: { status: "pending" } };
     }
 
@@ -2109,10 +3027,19 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           claimId: draftRes.data.claim_id,
           claimVersion: draftRes.data.version,
           verification: mapVerification(draftRes.data.computed_verification),
+          approvable: false,
           status: "pending",
         },
       };
     }
+
+    const revalVerification = mapVerification(revalRes.data.computed_verification);
+    const revalApprovable =
+      revalVerification !== "UNVERIFIED" &&
+      Boolean(revalRes.data.approvable) &&
+      revalRes.data.status !== "DRAFT" &&
+      revalRes.data.status !== "DRAFT_INVALID" &&
+      revalRes.data.status !== "STALE";
 
     return {
       ok: true,
@@ -2120,8 +3047,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         claimId: revalRes.data.claim_id,
         claimVersion: revalRes.data.version,
         supportGraphEpoch: revalRes.data.support_graph_epoch,
-        verification: mapVerification(revalRes.data.computed_verification),
+        verification: revalVerification,
         atoms: mapClaimAtoms(revalRes.data.atoms, proposal.anchorRef),
+        approvable: revalApprovable,
         status: "pending",
       },
     };
@@ -2141,41 +3069,77 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         hunkHeader: null,
         lineRange: null,
         sourceUrl: proposal.sourceUrl,
-        revisionHash: String(proposal.supportGraphEpoch),
+        revisionHash: null,
         observedAt: null,
         checkedAt: now,
         excerptLines: [],
-        notice:
-          "이 항목은 저장소 메타데이터 요약 기반으로 생성되었습니다. GitHub 링크에서 원문을 직접 확인할 수 있습니다.",
+        notice: !proposal.claimId
+          ? "아직 AI 성과 문장이 생성되지 않아 연결된 원문 스팬이 없습니다. GitHub 링크에서 원문을 직접 확인하거나 'AI 문장 생성'을 먼저 실행해 주세요."
+          : "이 항목은 저장소 메타데이터 요약 기반으로 생성되었습니다. GitHub 링크에서 원문을 직접 확인할 수 있습니다.",
         retryable: false,
       };
     }
 
     const supportsRes = await this.claimAdapter.getClaimSupports(proposal.claimId);
+    if (!supportsRes.ok) {
+      return {
+        proposalId: proposal.id,
+        proposalTitle: proposal.title,
+        contentUnitId: proposal.primaryContentUnitId ?? "unavailable",
+        resolutionStatus: "UNAVAILABLE",
+        filePath: null,
+        hunkHeader: null,
+        lineRange: null,
+        sourceUrl: proposal.sourceUrl,
+        revisionHash: null,
+        observedAt: null,
+        checkedAt: now,
+        excerptLines: [],
+        notice:
+          supportsRes.error.message ||
+          "근거 연결 그래프를 불러오지 못했습니다. 다시 조회해 주세요.",
+        retryable: Boolean(supportsRes.error.retryable),
+      };
+    }
+
     const linkedFacts: EvidenceFactSummary[] = [];
-    if (supportsRes.ok) {
-      const seenFacts = new Set<string>();
-      for (const atom of supportsRes.data.atoms) {
-        for (const sup of atom.supports) {
-          const f = sup.fact;
-          if (f && f.fact_id && !seenFacts.has(f.fact_id)) {
-            seenFacts.add(f.fact_id);
-            linkedFacts.push({
-              factId: f.fact_id,
-              factType: f.fact_type,
-              predicate: f.predicate,
-              objectText: f.object_text,
-              status: f.status,
-            });
+    const seenFacts = new Set<string>();
+    let firstNode:
+      | (typeof supportsRes.data.atoms)[number]["supports"][number]["fact_supports"][number]
+      | null = null;
+    let fallbackNode:
+      | (typeof supportsRes.data.atoms)[number]["supports"][number]["fact_supports"][number]
+      | null = null;
+
+    for (const atom of supportsRes.data.atoms) {
+      for (const sup of atom.supports) {
+        const f = sup.fact;
+        if (f && f.fact_id && !seenFacts.has(f.fact_id)) {
+          seenFacts.add(f.fact_id);
+          linkedFacts.push({
+            factId: f.fact_id,
+            factType: f.fact_type,
+            predicate: f.predicate,
+            objectText: f.object_text,
+            status: f.status,
+          });
+        }
+        for (const fs of sup.fact_supports) {
+          if (!fs?.content_unit_id) continue;
+          if (!fallbackNode) fallbackNode = fs;
+          if (
+            !firstNode &&
+            fs.status === "ACTIVE" &&
+            fs.support_type === "DIRECT"
+          ) {
+            firstNode = fs;
           }
         }
       }
     }
-    const firstNode = supportsRes.ok
-      ? supportsRes.data.atoms[0]?.supports[0]?.fact_supports[0] ?? null
-      : null;
+    const targetNode = firstNode ?? fallbackNode;
 
-    if (!firstNode?.content_unit_id) {
+    if (!targetNode?.content_unit_id) {
       return {
         proposalId: proposal.id,
         proposalTitle: proposal.title,
@@ -2185,7 +3149,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         hunkHeader: null,
         lineRange: null,
         sourceUrl: proposal.sourceUrl,
-        revisionHash: String(proposal.supportGraphEpoch),
+        revisionHash: null,
         observedAt: null,
         checkedAt: now,
         excerptLines: [],
@@ -2196,32 +3160,35 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     }
 
     const contentRes = await this.claimAdapter.getContentUnitContent({
-      content_unit_id: firstNode.content_unit_id,
+      content_unit_id: targetNode.content_unit_id,
       workspace_id: this.workspaceId,
       include_context: true,
     });
 
     if (!contentRes.ok) {
-      const status =
+      const status: string =
         contentRes.error.sourceResolution?.status ?? "UNAVAILABLE";
       return {
         proposalId: proposal.id,
         proposalTitle: proposal.title,
-        contentUnitId: firstNode.content_unit_id,
+        contentUnitId: targetNode.content_unit_id,
         resolutionStatus:
-          status === "REVISION_MISMATCH" || status === "POLICY_BLOCKED"
+          status === "REVISION_MISMATCH" ||
+          status === "INVALID_LOCATOR" ||
+          status === "DELETED" ||
+          status === "POLICY_BLOCKED"
             ? status
             : status === "PARTIAL_WITH_LIMIT"
               ? "LIMIT"
               : "UNAVAILABLE",
-        filePath: firstNode.locator?.file_path ?? null,
-        hunkHeader: firstNode.locator?.hunk_header ?? null,
-        lineRange: firstNode.locator?.start_line
-          ? `L${firstNode.locator.start_line}–L${firstNode.locator.end_line ?? firstNode.locator.start_line}`
+        filePath: targetNode.locator?.file_path ?? null,
+        hunkHeader: targetNode.locator?.hunk_header ?? null,
+        lineRange: targetNode.locator?.start_line
+          ? `L${targetNode.locator.start_line}–L${targetNode.locator.end_line ?? targetNode.locator.start_line}`
           : null,
-        sourceUrl: firstNode.locator?.source_url ?? proposal.sourceUrl,
-        revisionHash: firstNode.revision_content_hash ?? null,
-        observedAt: firstNode.revision_observed_at ?? null,
+        sourceUrl: targetNode.locator?.source_url ?? proposal.sourceUrl,
+        revisionHash: targetNode.revision_content_hash ?? null,
+        observedAt: targetNode.revision_observed_at ?? null,
         checkedAt: now,
         excerptLines: [],
         notice: contentRes.error.message,
@@ -2237,19 +3204,19 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       resolutionStatus: "MATCHED",
       filePath:
         contentRes.data.context?.file_path ??
-        firstNode.locator?.file_path ??
+        targetNode.locator?.file_path ??
         null,
       hunkHeader:
         contentRes.data.context?.hunk_header ??
-        firstNode.locator?.hunk_header ??
+        targetNode.locator?.hunk_header ??
         null,
-      lineRange: firstNode.locator?.start_line
-        ? `L${firstNode.locator.start_line}–L${firstNode.locator.end_line ?? firstNode.locator.start_line}`
+      lineRange: targetNode.locator?.start_line
+        ? `L${targetNode.locator.start_line}–L${targetNode.locator.end_line ?? targetNode.locator.start_line}`
         : null,
-      sourceUrl: firstNode.locator?.source_url ?? proposal.sourceUrl,
+      sourceUrl: targetNode.locator?.source_url ?? proposal.sourceUrl,
       revisionHash:
         contentRes.data.source_resolution.observed_revision_hash ?? null,
-      observedAt: firstNode.revision_observed_at ?? null,
+      observedAt: targetNode.revision_observed_at ?? null,
       checkedAt: contentRes.data.source_resolution.checked_at || now,
       excerptLines: contentRes.data.content.split("\n"),
       notice: "실시간 리비전 해시 검증에 성공했습니다. 창을 닫으면 즉시 폐기됩니다.",
@@ -2262,9 +3229,13 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     project: PipelineProject;
     format: ExportFileFormat;
     policy: ExportPolicyMode;
-  }): Promise<{ ok: boolean; receipt?: ExportReceipt; error?: string }> {
+  }): Promise<{ ok: boolean; receipt?: ExportReceipt; error?: string; errorCode?: string }> {
     const confirmed = input.project.proposals.filter(
-      (p) => p.status === "confirmed"
+      (p) =>
+        p.status === "confirmed" &&
+        (input.policy === "SOURCE_VERIFIED_ONLY"
+          ? p.verification === "SOURCE_VERIFIED"
+          : true)
     );
     const claimIds = confirmed
       .map((p) => p.claimId)
@@ -2283,6 +3254,10 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         source_resource_id: input.project.lockedRepository?.repoId,
       });
       if (res.ok) {
+        this.recordExportTimestamp(
+          input.project.lockedRepository?.repoId,
+          res.data.created_at
+        );
         const renderedContent =
           input.format === "JSON"
             ? JSON.stringify(res.data.rendered_json ?? {}, null, 2)
@@ -2297,17 +3272,21 @@ export class HostedPipelineAdapter implements PipelineAdapter {
             containsRawQuotes: false,
             createdAt: res.data.created_at,
             renderedContent,
+            status: "READY",
+            invalidationReason: null,
           },
         };
       }
-      return { ok: false, error: res.error.message };
+      return { ok: false, error: res.error.message, errorCode: res.error.code };
     }
 
     if (this.claimAdapter) {
       return {
         ok: false,
         error:
-          "서버에 승인된 AI 성과 문장이 없습니다. Step 3에서 AI 초안을 생성하고 컨펌한 뒤 내보내기를 진행해 주세요.",
+          input.policy === "SOURCE_VERIFIED_ONLY"
+            ? "원문 검증됨(SOURCE_VERIFIED) 등급으로 승인된 항목이 없습니다. 내보내기 정책을 '사용자 확인 포함(ALLOW_USER_CONFIRMED)'으로 전환하거나 Step 3에서 원문 검증 항목을 컨펌해 주세요."
+            : "서버에 승인된 AI 성과 문장이 없습니다. Step 3에서 AI 초안을 생성하고 컨펌한 뒤 내보내기를 진행해 주세요.",
       };
     }
 
@@ -2324,7 +3303,45 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           input.format === "JSON"
             ? renderCareerMemoryJson(input.project)
             : renderCareerMemoryMarkdown(input.project),
+        status: "READY",
+        invalidationReason: null,
       },
     };
+  }
+
+  public async downloadExport(exportId: string): Promise<{
+    ok: boolean;
+    renderedContent?: string;
+    format?: ExportFileFormat;
+    error?: string;
+    errorCode?: string;
+  }> {
+    if (!this.claimAdapter) {
+      return { ok: false, error: "백엔드 내보내기 서비스에 연결되지 않았습니다." };
+    }
+    const res = await this.claimAdapter.getExportDetail(exportId);
+    if (!res.ok) {
+      return { ok: false, error: res.error.message, errorCode: res.error.code };
+    }
+    const fmt: ExportFileFormat =
+      res.data.format === "JSON" ? "JSON" : "MARKDOWN";
+    const renderedContent =
+      fmt === "JSON"
+        ? JSON.stringify(res.data.rendered_json ?? {}, null, 2)
+        : res.data.rendered_markdown ?? "";
+    return { ok: true, renderedContent, format: fmt };
+  }
+
+  public async deleteExport(
+    exportId: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.claimAdapter) {
+      return { ok: false, error: "백엔드 내보내기 서비스에 연결되지 않았습니다." };
+    }
+    const res = await this.claimAdapter.deleteExport({ export_id: exportId });
+    if (!res.ok) {
+      return { ok: false, error: res.error.message };
+    }
+    return { ok: true };
   }
 }

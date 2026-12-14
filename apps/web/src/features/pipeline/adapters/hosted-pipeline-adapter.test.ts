@@ -1,0 +1,539 @@
+import { describe, expect, it } from "vitest";
+import type { ClaimSummaryItem } from "@/domain/claim-review-models";
+import {
+  HostedPipelineAdapter,
+  selectPreferredClaimsByEvent,
+} from "./hosted-pipeline-adapter";
+
+function makeClaim(overrides: Partial<ClaimSummaryItem>): ClaimSummaryItem {
+  return {
+    claim_id: "claim-1",
+    workspace_id: "ws-1",
+    event_id: "ev-1",
+    version: 1,
+    supersedes_claim_id: null,
+    claim_text: "검색 게이트웨이를 구현했습니다.",
+    status: "SUPPORT_VALIDATED",
+    computed_verification: "SOURCE_VERIFIED",
+    atom_count: 1,
+    supported_atom_count: 1,
+    user_confirmed_atom_count: 0,
+    unsupported_atom_count: 0,
+    stale_atom_count: 0,
+    approvable: true,
+    approval_block_reasons: [],
+    support_graph_epoch: "sha256:" + "a".repeat(64),
+    approved_at: null,
+    last_verified_at: "2026-12-14T10:00:00Z",
+    generator_run_id: null,
+    last_verification_run_id: null,
+    created_at: "2026-12-14T10:00:00Z",
+    updated_at: "2026-12-14T10:00:00Z",
+    ...overrides,
+  };
+}
+
+describe("selectPreferredClaimsByEvent (ER-012 claim lineage resolution)", () => {
+  it("preserves a live APPROVED claim when a subsequent edit fails validation (DRAFT_INVALID)", () => {
+    const approvedV5 = makeClaim({
+      claim_id: "claim-v5",
+      version: 5,
+      status: "APPROVED",
+      claim_text: "검색 게이트웨이 구현을 완료했습니다.",
+      approved_at: "2026-12-14T10:05:00Z",
+      updated_at: "2026-12-14T10:05:00Z",
+    });
+    const failedV6 = makeClaim({
+      claim_id: "claim-v6",
+      version: 6,
+      supersedes_claim_id: "claim-v5",
+      status: "DRAFT_INVALID",
+      computed_verification: "UNVERIFIED",
+      approvable: false,
+      unsupported_atom_count: 1,
+      claim_text: "트래픽 500% 증가 달성",
+      updated_at: "2026-12-14T10:06:00Z",
+    });
+
+    // Server returns newest-first (v6 before v5)
+    const picked = selectPreferredClaimsByEvent([failedV6, approvedV5]);
+    expect(picked.get("ev-1")?.claim_id).toBe("claim-v5");
+    expect(picked.get("ev-1")?.status).toBe("APPROVED");
+
+    // Also invariant under oldest-first ordering
+    const pickedReverse = selectPreferredClaimsByEvent([approvedV5, failedV6]);
+    expect(pickedReverse.get("ev-1")?.claim_id).toBe("claim-v5");
+  });
+
+  it("preserves APPROVED v2 over both older APPROVED v1 and failed DRAFT v3", () => {
+    const approvedV1 = makeClaim({
+      claim_id: "claim-v1",
+      version: 1,
+      status: "APPROVED",
+      updated_at: "2026-12-14T10:01:00Z",
+    });
+    const approvedV2 = makeClaim({
+      claim_id: "claim-v2",
+      version: 2,
+      supersedes_claim_id: "claim-v1",
+      status: "APPROVED",
+      claim_text: "개선된 승인 문장",
+      updated_at: "2026-12-14T10:02:00Z",
+    });
+    const abandonedDraftV3 = makeClaim({
+      claim_id: "claim-v3",
+      version: 3,
+      supersedes_claim_id: "claim-v2",
+      status: "DRAFT",
+      computed_verification: "UNVERIFIED",
+      approvable: false,
+      updated_at: "2026-12-14T10:03:00Z",
+    });
+
+    const picked = selectPreferredClaimsByEvent([
+      abandonedDraftV3,
+      approvedV2,
+      approvedV1,
+    ]);
+    expect(picked.get("ev-1")?.claim_id).toBe("claim-v2");
+  });
+
+  it("prefers a newer REJECTED descendant over its superseded APPROVED parent", () => {
+    const approvedV1 = makeClaim({
+      claim_id: "claim-v1",
+      version: 1,
+      status: "APPROVED",
+      updated_at: "2026-12-14T10:01:00Z",
+    });
+    const rejectedV2 = makeClaim({
+      claim_id: "claim-v2",
+      version: 2,
+      supersedes_claim_id: "claim-v1",
+      status: "REJECTED",
+      approvable: false,
+      updated_at: "2026-12-14T10:02:00Z",
+    });
+
+    const picked = selectPreferredClaimsByEvent([rejectedV2, approvedV1]);
+    expect(picked.get("ev-1")?.claim_id).toBe("claim-v2");
+    expect(picked.get("ev-1")?.status).toBe("REJECTED");
+  });
+
+  it("prefers a newer STALE descendant (after Fact invalidation) over older APPROVED parent", () => {
+    const approvedV1 = makeClaim({
+      claim_id: "claim-v1",
+      version: 1,
+      status: "APPROVED",
+      updated_at: "2026-12-14T10:01:00Z",
+    });
+    const staleV2 = makeClaim({
+      claim_id: "claim-v2",
+      version: 2,
+      supersedes_claim_id: "claim-v1",
+      status: "STALE",
+      approvable: false,
+      stale_atom_count: 1,
+      updated_at: "2026-12-14T10:02:00Z",
+    });
+
+    const picked = selectPreferredClaimsByEvent([staleV2, approvedV1]);
+    expect(picked.get("ev-1")?.claim_id).toBe("claim-v2");
+    expect(picked.get("ev-1")?.status).toBe("STALE");
+  });
+
+  it("prefers a newly regenerated SUPPORT_VALIDATED claim over an older APPROVED or REJECTED claim", () => {
+    const oldApproved = makeClaim({
+      claim_id: "claim-old",
+      version: 4,
+      status: "APPROVED",
+      updated_at: "2026-12-14T10:01:00Z",
+    });
+    const regenerated = makeClaim({
+      claim_id: "claim-regen",
+      version: 1,
+      supersedes_claim_id: null,
+      status: "SUPPORT_VALIDATED",
+      claim_text: "AI 재생성 문장",
+      updated_at: "2026-12-14T10:05:00Z",
+    });
+
+    const picked = selectPreferredClaimsByEvent([oldApproved, regenerated]);
+    expect(picked.get("ev-1")?.claim_id).toBe("claim-regen");
+  });
+
+  it("keeps DRAFT_INVALID when no live APPROVED claim exists for the event", () => {
+    const failedOnly = makeClaim({
+      claim_id: "claim-invalid",
+      version: 2,
+      status: "DRAFT_INVALID",
+      computed_verification: "UNVERIFIED",
+      approvable: false,
+      unsupported_atom_count: 1,
+      updated_at: "2026-12-14T10:02:00Z",
+    });
+    const supersededParent = makeClaim({
+      claim_id: "claim-old",
+      version: 1,
+      status: "SUPERSEDED",
+      updated_at: "2026-12-14T10:01:00Z",
+    });
+
+    const picked = selectPreferredClaimsByEvent([failedOnly, supersededParent]);
+    expect(picked.get("ev-1")?.claim_id).toBe("claim-invalid");
+  });
+
+  it("preserves a live APPROVED claim when an unapproved SUPPORT_VALIDATED edit child supersedes it", () => {
+    const approvedV1 = makeClaim({
+      claim_id: "claim-v1",
+      version: 1,
+      status: "APPROVED",
+      claim_text: "원래 승인된 문장",
+      approved_at: "2026-12-14T10:01:00Z",
+      updated_at: "2026-12-14T10:01:00Z",
+    });
+    const unapprovedEditChildV2 = makeClaim({
+      claim_id: "claim-v2",
+      version: 2,
+      supersedes_claim_id: "claim-v1",
+      status: "SUPPORT_VALIDATED",
+      claim_text: "미승인 편집 초안",
+      updated_at: "2026-12-14T10:02:00Z",
+    });
+
+    const picked = selectPreferredClaimsByEvent([
+      unapprovedEditChildV2,
+      approvedV1,
+    ]);
+    expect(picked.get("ev-1")?.claim_id).toBe("claim-v1");
+    expect(picked.get("ev-1")?.status).toBe("APPROVED");
+
+    const pickedReverse = selectPreferredClaimsByEvent([
+      approvedV1,
+      unapprovedEditChildV2,
+    ]);
+    expect(pickedReverse.get("ev-1")?.claim_id).toBe("claim-v1");
+  });
+});
+
+describe("HostedPipelineAdapter rollback + hard-reload persistence via /auth/pipeline-state", () => {
+  const REPO_ID = "22222222-2222-4222-8222-222222222222";
+  const EVENT_1 = "33333333-3333-4333-8333-333333333331";
+  const EVENT_2 = "33333333-3333-4333-8333-333333333332";
+
+  function makeMockFetch(stateStore: {
+    pipelineState: {
+      active_repo_id: string | null;
+      repos: Record<
+        string,
+        {
+          step: number;
+          force_regenerate: boolean;
+          claims_after: string | null;
+          exports_after: string | null;
+          updated_at: string;
+        }
+      >;
+    };
+    claims: ClaimSummaryItem[];
+    exports: Array<{
+      export_id: string;
+      format: string;
+      export_policy: string;
+      status: string;
+      source_resource_id: string | null;
+      claim_ids: string[];
+      created_at: string;
+      updated_at: string;
+    }>;
+  }): typeof fetch {
+    const jsonRes = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    return (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.includes("/auth/session")) {
+        return jsonRes({
+          authenticated: true,
+          csrf_token: "csrf-test-token",
+          session: {
+            mode: "hosted",
+            workspace_id: "ws-1",
+            workspace_name: "Test Workspace",
+            user_id: "user-1",
+            user_display_name: "Test Dev",
+            user_email: "dev@example.com",
+            github_login: "devuser",
+            connected_account_id: "acc-1",
+            default_source_resource_id: REPO_ID,
+            default_confirmed_event_id: EVENT_1,
+            sample_repositories: [],
+            resources: [
+              {
+                source_resource_id: REPO_ID,
+                source_account_id: "acc-1",
+                provider_resource_id: "1001",
+                repository_full_name: "devuser/career-memory",
+                canonical_url: "https://github.com/devuser/career-memory",
+                visibility: "PUBLIC",
+                status: "ACTIVE",
+                default_branch: "main",
+                primary_language: "TypeScript",
+                description: "Test repo",
+                last_pushed_at: "2026-12-14T09:00:00Z",
+                latest_sync_run_id: "run-1",
+                latest_sync_run_status: "SUCCEEDED",
+                latest_import_ready: true,
+              },
+            ],
+          },
+        });
+      }
+
+      if (url.includes("/auth/ai-config")) {
+        return jsonRes({
+          configured: true,
+          provider: "gemini",
+          model: "gemini-3.5-flash-lite",
+          key_hint: "AQ.A...1xg",
+          consent_acknowledged: true,
+          verified_at: "2026-12-14T09:00:00Z",
+          presets: [],
+        });
+      }
+
+      if (url.includes("/auth/pipeline-state")) {
+        if (method === "GET") {
+          return jsonRes(stateStore.pipelineState);
+        }
+        if (method === "PUT") {
+          const payload = JSON.parse(String(init?.body ?? "{}")) as {
+            repo_id?: string;
+            step?: number;
+            force_regenerate?: boolean;
+            claims_after?: string | null;
+            exports_after?: string | null;
+            active_repo_id?: string | null;
+          };
+          if (payload.repo_id) {
+            const existing = stateStore.pipelineState.repos[payload.repo_id];
+            stateStore.pipelineState.repos[payload.repo_id] = {
+              step: payload.step ?? existing?.step ?? 2,
+              force_regenerate:
+                payload.force_regenerate ?? existing?.force_regenerate ?? false,
+              claims_after:
+                payload.claims_after !== undefined
+                  ? payload.claims_after
+                  : existing?.claims_after ?? null,
+              exports_after:
+                payload.exports_after !== undefined
+                  ? payload.exports_after
+                  : existing?.exports_after ?? null,
+              updated_at: "2026-12-14T10:10:00Z",
+            };
+          }
+          if (payload.active_repo_id !== undefined) {
+            stateStore.pipelineState.active_repo_id = payload.active_repo_id;
+          }
+          return jsonRes(stateStore.pipelineState);
+        }
+      }
+
+      if (url.includes("/bff/v1/work-events")) {
+        const isRejectedQuery = url.includes("status=REJECTED");
+        return jsonRes({
+          items: isRejectedQuery
+            ? []
+            : [
+                {
+                  event_id: EVENT_1,
+                  workspace_id: "ws-1",
+                  source_resource_id: REPO_ID,
+                  version: 1,
+                  etag: '"v1"',
+                  title: "PR #101: Add search",
+                  problem: null,
+                  action: null,
+                  outcome: null,
+                  status: "CONFIRMED",
+                  anchor_mode: "PR",
+                  created_by: "SYSTEM",
+                  evidence_count: 2,
+                  context_count: 0,
+                  review_flags: [],
+                  allowed_actions: ["EDIT", "SPLIT", "REJECT"],
+                  policy_state: { status: "ACTIVE" },
+                  activity_summary: { pr_number: 101, summary_line: "PR #101" },
+                  occurred_start_at: "2026-12-10T00:00:00Z",
+                  occurred_end_at: "2026-12-11T00:00:00Z",
+                  updated_at: "2026-12-14T09:00:00Z",
+                },
+                {
+                  event_id: EVENT_2,
+                  workspace_id: "ws-1",
+                  source_resource_id: REPO_ID,
+                  version: 1,
+                  etag: '"v1"',
+                  title: "PR #102: Add cache",
+                  problem: null,
+                  action: null,
+                  outcome: null,
+                  status: "CONFIRMED",
+                  anchor_mode: "PR",
+                  created_by: "SYSTEM",
+                  evidence_count: 2,
+                  context_count: 0,
+                  review_flags: [],
+                  allowed_actions: ["EDIT", "SPLIT", "REJECT"],
+                  policy_state: { status: "ACTIVE" },
+                  activity_summary: { pr_number: 102, summary_line: "PR #102" },
+                  occurred_start_at: "2026-12-11T00:00:00Z",
+                  occurred_end_at: "2026-12-12T00:00:00Z",
+                  updated_at: "2026-12-14T09:00:00Z",
+                },
+              ],
+          page: { next_cursor: null, has_more: false },
+          counts: { active_top_level_total: 2, by_status: { CONFIRMED: 2 } },
+        });
+      }
+
+      if (url.includes("/bff/v1/claims")) {
+        return jsonRes({
+          items: stateStore.claims,
+          page: { next_cursor: null, has_more: false },
+        });
+      }
+
+      if (url.includes("/bff/v1/exports")) {
+        return jsonRes({ items: stateStore.exports });
+      }
+
+      return jsonRes({ ok: true });
+    }) as typeof fetch;
+  }
+
+  it("stays on Step 2 after rollback + hard reload and never resurrects pre-rollback APPROVED claims or Step 4 exports on partial re-generation", async () => {
+    const oldClaim1 = makeClaim({
+      claim_id: "claim-old-1",
+      event_id: EVENT_1,
+      status: "APPROVED",
+      claim_text: "이전 승인 문장 1",
+      created_at: "2026-12-14T10:00:00Z",
+      updated_at: "2026-12-14T10:05:00Z",
+    });
+    const oldClaim2 = makeClaim({
+      claim_id: "claim-old-2",
+      event_id: EVENT_2,
+      status: "APPROVED",
+      claim_text: "이전 승인 문장 2",
+      created_at: "2026-12-14T10:00:00Z",
+      updated_at: "2026-12-14T10:06:00Z",
+    });
+
+    const store = {
+      pipelineState: {
+        active_repo_id: null as string | null,
+        repos: {} as Record<
+          string,
+          {
+            step: number;
+            force_regenerate: boolean;
+            claims_after: string | null;
+            exports_after: string | null;
+            updated_at: string;
+          }
+        >,
+      },
+      claims: [oldClaim1, oldClaim2],
+      exports: [
+        {
+          export_id: "exp-old-1",
+          format: "MARKDOWN",
+          export_policy: "SOURCE_VERIFIED_ONLY",
+          status: "READY",
+          source_resource_id: REPO_ID,
+          claim_ids: ["claim-old-1", "claim-old-2"],
+          created_at: "2026-12-14T10:07:00Z",
+          updated_at: "2026-12-14T10:07:00Z",
+        },
+      ],
+    };
+
+    const fetchImpl = makeMockFetch(store);
+
+    // 1. Initial load without rollback -> naturally resumes at Step 4
+    const adapter1 = new HostedPipelineAdapter({ mode: "hosted", fetchImpl });
+    const h1 = await adapter1.hydrate();
+    expect(h1.projects[0]?.currentStep).toBe(4);
+    expect(h1.projects[0]?.exportReceipts).toHaveLength(1);
+
+    // 2. User triggers Step 2 Rollback ("이 단계부터 다시 정리") -> persists PostgreSQL-clock watermarks
+    await adapter1.syncPipelineState({
+      repoId: REPO_ID,
+      step: 2,
+      forceRegenerate: true,
+      activeRepoId: REPO_ID,
+      watermarkAction: "snapshot_all",
+    });
+
+    // 3. Immediate Hard Reload (new HostedPipelineAdapter instance, zero Web Storage)
+    const adapter2 = new HostedPipelineAdapter({ mode: "hosted", fetchImpl });
+    const h2 = await adapter2.hydrate();
+    expect(h2.projects[0]?.currentStep).toBe(2);
+    expect(h2.projects[0]?.viewingStep).toBe(2);
+    expect(h2.projects[0]?.proposals).toHaveLength(0);
+    expect(h2.projects[0]?.exportReceipts).toHaveLength(0);
+    expect(h2.projects[0]?.lockedRepository?.repoId).toBe(REPO_ID);
+    expect(store.pipelineState.repos[REPO_ID]?.force_regenerate).toBe(true);
+
+    // 4. Partial re-generation succeeds for EVENT_1 only (EVENT_2 hit 429) -> advance to Step 3 -> Hard Reload!
+    // Old APPROVED claim on EVENT_2 and old READY export MUST stay filtered out by watermarks!
+    const freshClaim1 = makeClaim({
+      claim_id: "claim-fresh-1",
+      event_id: EVENT_1,
+      status: "SUPPORT_VALIDATED",
+      claim_text: "새로 생성된 문장 1",
+      created_at: "2026-12-14T10:15:00Z",
+      updated_at: "2026-12-14T10:15:00Z",
+    });
+    store.claims = [freshClaim1, oldClaim2, oldClaim1];
+    await adapter2.syncPipelineState({
+      repoId: REPO_ID,
+      step: 3,
+      forceRegenerate: false,
+      activeRepoId: REPO_ID,
+      watermarkAction: "preserve",
+    });
+
+    const adapter3 = new HostedPipelineAdapter({ mode: "hosted", fetchImpl });
+    const h3 = await adapter3.hydrate();
+    expect(h3.projects[0]?.currentStep).toBe(3);
+    expect(h3.projects[0]?.viewingStep).toBe(3);
+    expect(h3.projects[0]?.exportReceipts).toHaveLength(0);
+    const p1 = h3.projects[0]?.proposals.find((p) => p.eventId === EVENT_1);
+    const p2 = h3.projects[0]?.proposals.find((p) => p.eventId === EVENT_2);
+    expect(p1?.claimId).toBe("claim-fresh-1");
+    expect(p1?.status).toBe("pending");
+    // EVENT_2 must NOT resurrect pre-rollback APPROVED claim!
+    expect(p2?.claimId).toBeNull();
+    expect(p2?.claimGenerationState).toBe("not_generated");
+
+    // 5. Step 1 Rollback + Hard Reload -> stays on Step 1 preserving lockedRepository!
+    await adapter3.syncPipelineState({
+      repoId: REPO_ID,
+      step: 1,
+      forceRegenerate: true,
+      activeRepoId: REPO_ID,
+      watermarkAction: "snapshot_all",
+    });
+    const adapter4 = new HostedPipelineAdapter({ mode: "hosted", fetchImpl });
+    const h4 = await adapter4.hydrate();
+    expect(h4.projects[0]?.currentStep).toBe(1);
+    expect(h4.projects[0]?.viewingStep).toBe(1);
+    expect(h4.projects[0]?.lockedRepository?.repoId).toBe(REPO_ID);
+  });
+});

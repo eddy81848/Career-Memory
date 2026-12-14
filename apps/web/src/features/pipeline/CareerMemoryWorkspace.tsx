@@ -53,6 +53,8 @@ import {
   mapAiStatusToLlmConfig,
   type EphemeralEvidenceView,
   type ExportFileFormat,
+  type ExportPolicyMode,
+  type ExportReceipt,
   type PipelineRuntimeMode,
   type ProposalItem,
   type RepositoryCandidate,
@@ -147,7 +149,12 @@ export function CareerMemoryWorkspace({
   const [generatingMissing, setGeneratingMissing] = useState(false);
 
   const analysisAbortRef = useRef<AbortController | null>(null);
-  const lastGenerationEventsRef = useRef<WorkEventSummaryItem[]>([]);
+  const lastGenerationEventIdsByProjectRef = useRef<Map<string, string[]>>(
+    new Map()
+  );
+  const forceRegenerateProjectsRef = useRef<Set<string>>(new Set());
+  const evidenceReqIdRef = useRef(0);
+  const factReqIdRef = useRef(0);
   const hasMutatedRef = useRef(false);
 
   const memoryOpsAdapter = useMemo(
@@ -174,12 +181,39 @@ export function CareerMemoryWorkspace({
           projects: result.projects,
           activeProjectId: result.activeProjectId,
           view: routePath === "/search" ? "memory-ops" : "pipeline",
+          routePath,
+        },
+      });
+    } catch (err) {
+      dispatch({
+        type: "HYDRATE_RUNTIME",
+        payload: {
+          authStatus: "auth_unavailable_503",
+          authError:
+            err instanceof Error
+              ? err.message
+              : "워크스페이스 세션을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+          csrfToken: null,
+          account: null,
+          github: {
+            status: "disconnected",
+            accountHandle: null,
+            scopeSummary: "",
+            connectedAt: null,
+          },
+          llm: state.llm,
+          repositories: [],
+          projects: state.projects,
+          activeProjectId: state.activeProjectId,
+          view: routePath === "/search" ? "memory-ops" : "pipeline",
+          routePath,
         },
       });
     } finally {
       setHydrated(true);
       setBusyAction(false);
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [adapter, routePath]);
 
   useEffect(() => {
@@ -191,15 +225,24 @@ export function CareerMemoryWorkspace({
 
   // Persist non-secret Demo workspace state ONLY after user interaction & ONLY in Demo mode.
   // Hosted mode strictly writes ZERO Web Storage keys (N-10).
+  const latestDemoStateRef = useRef<{
+    activeProjectId: string | null;
+    signedIn: boolean;
+    llm: typeof state.llm;
+    projects: typeof state.projects;
+  } | null>(null);
+
   useEffect(() => {
     if (!hydrated || !hasMutatedRef.current) return;
     if (mode !== "demo" || !adapter.persistWorkspace) return;
-    adapter.persistWorkspace({
+    const snapshot = {
       activeProjectId: state.activeProjectId,
       signedIn: state.authStatus === "authenticated",
       llm: state.llm,
       projects: state.projects,
-    });
+    };
+    latestDemoStateRef.current = snapshot;
+    adapter.persistWorkspace(snapshot);
   }, [
     hydrated,
     mode,
@@ -209,6 +252,23 @@ export function CareerMemoryWorkspace({
     state.llm,
     state.projects,
   ]);
+
+  useEffect(() => {
+    if (mode !== "demo" || !adapter.persistWorkspace || typeof window === "undefined") {
+      return;
+    }
+    const flushDemoState = () => {
+      if (hasMutatedRef.current && latestDemoStateRef.current) {
+        adapter.persistWorkspace?.(latestDemoStateRef.current);
+      }
+    };
+    window.addEventListener("pagehide", flushDemoState);
+    window.addEventListener("beforeunload", flushDemoState);
+    return () => {
+      window.removeEventListener("pagehide", flushDemoState);
+      window.removeEventListener("beforeunload", flushDemoState);
+    };
+  }, [mode, adapter]);
 
   const markMutated = () => {
     hasMutatedRef.current = true;
@@ -231,6 +291,17 @@ export function CareerMemoryWorkspace({
           csrfToken: res.csrfToken,
         },
       });
+    } catch (err) {
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "danger",
+          message:
+            err instanceof Error
+              ? err.message
+              : "로그인 처리 중 오류가 발생했습니다.",
+        },
+      });
     } finally {
       setBusyAction(false);
     }
@@ -239,11 +310,26 @@ export function CareerMemoryWorkspace({
   const handleSignOut = async () => {
     markMutated();
     analysisAbortRef.current?.abort();
-    setSettingsModal({ open: false, tab: "profile" });
+    evidenceReqIdRef.current += 1;
+    factReqIdRef.current += 1;
+    setEvidenceModal({ open: false, proposal: null, evidence: null, loading: false });
+    setFactDrawer({ open: false, proposal: null, facts: [], loading: false, error: null });
     setBusyAction(true);
     try {
       await adapter.signOut(state.csrfToken);
+      setSettingsModal({ open: false, tab: "profile" });
       dispatch({ type: "SIGN_OUT" });
+    } catch (err) {
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "danger",
+          message:
+            err instanceof Error
+              ? `로그아웃 처리 중 오류가 발생했습니다: ${err.message}`
+              : "로그아웃 처리 중 오류가 발생했습니다.",
+        },
+      });
     } finally {
       setBusyAction(false);
     }
@@ -277,11 +363,29 @@ export function CareerMemoryWorkspace({
 
   const handleDisconnectLlm = async () => {
     markMutated();
-    const nextLlm = await adapter.disconnectLlmConfig(state.csrfToken);
-    dispatch({
-      type: "SET_LLM_CONFIG",
-      llm: nextLlm,
-    });
+    const res = await adapter.disconnectLlmConfig(state.csrfToken);
+    if (res.ok && res.llm) {
+      dispatch({
+        type: "SET_LLM_CONFIG",
+        llm: res.llm,
+      });
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "info",
+          message: "LLM API 연결을 해제했습니다.",
+        },
+      });
+    } else {
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "danger",
+          message: res.error ?? "LLM 연결 해제에 실패했습니다.",
+        },
+      });
+    }
+    return res;
   };
 
   // =========================================================================
@@ -290,29 +394,55 @@ export function CareerMemoryWorkspace({
   const executeImport = useCallback(
     async (
       lockedRepo: NonNullable<typeof activeProject>["lockedRepository"],
-      options?: { simulateRateLimit?: boolean }
+      options?: { simulateRateLimit?: boolean; projectId?: string }
     ) => {
       if (!lockedRepo) return;
+      const targetProjectId = options?.projectId ?? activeProject?.id;
       analysisAbortRef.current?.abort();
       const controller = new AbortController();
       analysisAbortRef.current = controller;
 
       dispatch({ type: "START_IMPORT" });
 
-      const result = await adapter.runRepositoryImport({
-        repository: lockedRepo,
-        simulateError: options?.simulateRateLimit ? "rate_limit" : null,
-        signal: controller.signal,
-        onProgress: (patch) => {
-          dispatch({ type: "UPDATE_ANALYSIS_PROGRESS", patch });
-        },
-      });
+      let result;
+      try {
+        result = await adapter.runRepositoryImport({
+          repository: lockedRepo,
+          simulateError: options?.simulateRateLimit ? "rate_limit" : null,
+          signal: controller.signal,
+          onProgress: (patch) => {
+            if (controller.signal.aborted) return;
+            dispatch({
+              type: "UPDATE_ANALYSIS_PROGRESS",
+              projectId: targetProjectId,
+              patch,
+            });
+          },
+        });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        dispatch({
+          type: "FAIL_ANALYSIS",
+          projectId: targetProjectId,
+          payload: {
+            phase: "failed",
+            errorCode: "IMPORT_EXCEPTION",
+            errorMessage:
+              err instanceof Error
+                ? err.message
+                : "저장소 수집 중 예기치 않은 오류가 발생했습니다.",
+            retryable: true,
+          },
+        });
+        return;
+      }
 
       if (controller.signal.aborted) return;
 
       if (!result.ok) {
         dispatch({
           type: "FAIL_ANALYSIS",
+          projectId: targetProjectId,
           payload: {
             phase:
               result.phase === "rate_limited" ? "rate_limited" : "failed",
@@ -329,6 +459,7 @@ export function CareerMemoryWorkspace({
 
       dispatch({
         type: "COMPLETE_IMPORT",
+        projectId: targetProjectId,
         payload: {
           phase:
             result.phase === "partial" || result.phase === "partial_with_limit"
@@ -341,8 +472,14 @@ export function CareerMemoryWorkspace({
           warningMessage: result.warningMessage,
         },
       });
+      void adapter.syncPipelineState?.({
+        repoId: lockedRepo.repoId,
+        step: 2,
+        activeRepoId: lockedRepo.repoId,
+        watermarkAction: "preserve",
+      });
     },
-    [adapter]
+    [adapter, activeProject?.id]
   );
 
   // =========================================================================
@@ -352,10 +489,16 @@ export function CareerMemoryWorkspace({
     async (
       lockedRepo: NonNullable<typeof activeProject>["lockedRepository"],
       events: WorkEventSummaryItem[],
-      options?: { forceRegenerate?: boolean }
+      options?: { forceRegenerate?: boolean; projectId?: string }
     ) => {
       if (!lockedRepo || events.length === 0) return;
-      lastGenerationEventsRef.current = events;
+      const targetProjectId = options?.projectId ?? activeProject?.id;
+      if (targetProjectId) {
+        lastGenerationEventIdsByProjectRef.current.set(
+          targetProjectId,
+          events.map((e) => e.event_id)
+        );
+      }
       analysisAbortRef.current?.abort();
       const controller = new AbortController();
       analysisAbortRef.current = controller;
@@ -365,22 +508,47 @@ export function CareerMemoryWorkspace({
         targetCount: events.length,
       });
 
-      const result = await adapter.generateClaimsForEvents({
-        repository: lockedRepo,
-        events,
-        llm: state.llm,
-        forceRegenerate: options?.forceRegenerate,
-        signal: controller.signal,
-        onProgress: (patch) => {
-          dispatch({ type: "UPDATE_ANALYSIS_PROGRESS", patch });
-        },
-      });
+      let result;
+      try {
+        result = await adapter.generateClaimsForEvents({
+          repository: lockedRepo,
+          events,
+          llm: state.llm,
+          forceRegenerate: options?.forceRegenerate,
+          signal: controller.signal,
+          onProgress: (patch) => {
+            if (controller.signal.aborted) return;
+            dispatch({
+              type: "UPDATE_ANALYSIS_PROGRESS",
+              projectId: targetProjectId,
+              patch,
+            });
+          },
+        });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        dispatch({
+          type: "FAIL_ANALYSIS",
+          projectId: targetProjectId,
+          payload: {
+            phase: "failed",
+            errorCode: "CLAIM_GENERATION_EXCEPTION",
+            errorMessage:
+              err instanceof Error
+                ? err.message
+                : "AI 성과 문장 생성 중 예기치 않은 오류가 발생했습니다.",
+            retryable: true,
+          },
+        });
+        return;
+      }
 
       if (controller.signal.aborted) return;
 
       if (!result.ok) {
         dispatch({
           type: "FAIL_ANALYSIS",
+          projectId: targetProjectId,
           payload: {
             phase:
               result.phase === "rate_limited" ? "rate_limited" : "failed",
@@ -397,6 +565,7 @@ export function CareerMemoryWorkspace({
 
       dispatch({
         type: "COMPLETE_ANALYSIS",
+        projectId: targetProjectId,
         payload: {
           phase:
             result.phase === "partial" || result.phase === "partial_with_limit"
@@ -409,8 +578,15 @@ export function CareerMemoryWorkspace({
           warningMessage: result.warningMessage,
         },
       });
+      void adapter.syncPipelineState?.({
+        repoId: lockedRepo.repoId,
+        step: 3,
+        forceRegenerate: false,
+        activeRepoId: lockedRepo.repoId,
+        watermarkAction: "preserve",
+      });
     },
-    [adapter, state.llm]
+    [adapter, state.llm, activeProject?.id]
   );
 
   const handleConfirmAndLockRepo = async (
@@ -418,6 +594,10 @@ export function CareerMemoryWorkspace({
     options?: { simulateRateLimit?: boolean }
   ) => {
     markMutated();
+    if (repo.visibility !== "public") {
+      dispatch({ type: "LOCK_REPOSITORY", repository: repo });
+      return;
+    }
     if (
       activeProject?.lockedRepository &&
       activeProject.lockedRepository.repoId !== repo.repoId
@@ -438,7 +618,7 @@ export function CareerMemoryWorkspace({
         canonicalUrl: repo.canonicalUrl,
         lockedAt: now,
       },
-      options
+      { ...options, projectId: activeProject?.id }
     );
   };
 
@@ -447,27 +627,93 @@ export function CareerMemoryWorkspace({
   }) => {
     markMutated();
     if (!activeProject?.lockedRepository) return;
-    if (
-      activeProject.analysis.stageMode === "generate" &&
-      lastGenerationEventsRef.current.length > 0
-    ) {
-      await executeClaimGeneration(
-        activeProject.lockedRepository,
-        lastGenerationEventsRef.current
+    if (activeProject.analysis.stageMode === "generate") {
+      const rememberedIds = lastGenerationEventIdsByProjectRef.current.get(
+        activeProject.id
       );
-      return;
+      const rememberedSet = rememberedIds ? new Set(rememberedIds) : null;
+      const fromRemembered = rememberedSet
+        ? activeProject.workEvents.filter(
+            (e) => e.status !== "REJECTED" && rememberedSet.has(e.event_id)
+          )
+        : [];
+      const fallbackConfirmed = activeProject.workEvents.filter(
+        (e) => e.status === "CONFIRMED"
+      );
+      const targets =
+        fromRemembered.length > 0 ? fromRemembered : fallbackConfirmed;
+      if (targets.length > 0) {
+        await executeClaimGeneration(activeProject.lockedRepository, targets, {
+          projectId: activeProject.id,
+        });
+        return;
+      }
     }
-    await executeImport(activeProject.lockedRepository, options);
+    await executeImport(activeProject.lockedRepository, {
+      ...options,
+      projectId: activeProject.id,
+    });
   };
 
   const handleConfirmRollback = async () => {
     markMutated();
+    analysisAbortRef.current?.abort();
     const targetStep = state.pendingRollback?.targetStep;
     const shouldAutoAnalyze = Boolean(state.pendingRollback?.autoStartReanalysis);
     const locked = activeProject?.lockedRepository ?? null;
+    const projectId = activeProject?.id;
+    if ((targetStep === 1 || targetStep === 2) && projectId) {
+      forceRegenerateProjectsRef.current.add(projectId);
+    }
+
+    // Persist rollback step & PostgreSQL-clock watermarks to HttpOnly BFF cookie BEFORE mutating UI
+    // so reloading immediately after rollback stays on the rewound step instead of jumping back!
+    let syncErr: string | undefined;
+    if (locked && targetStep && adapter.syncPipelineState) {
+      setBusyAction(true);
+      try {
+        const syncRes = await adapter.syncPipelineState({
+          repoId: locked.repoId,
+          step: targetStep,
+          forceRegenerate: targetStep <= 2,
+          watermarkAction:
+            targetStep <= 2 ? "snapshot_all" : "snapshot_exports",
+          activeRepoId: locked.repoId,
+        });
+        if (!syncRes.ok) {
+          syncErr = syncRes.error;
+        }
+      } finally {
+        setBusyAction(false);
+      }
+    }
+
     dispatch({ type: "CONFIRM_ROLLBACK" });
+    if (syncErr) {
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "warning",
+          message: `현재 화면은 Step ${targetStep}로 되돌렸으나 새로고침 복원 상태 저장에 실패했습니다 (${syncErr}).`,
+        },
+      });
+    }
+
+    // When rewinding to Step 2 in Hosted/Live mode, refresh WorkEvents from server so Step 3 exclusions/edits are in sync.
+    if (targetStep === 2 && locked && mode !== "demo" && adapter.refreshWorkEventsSafe) {
+      const refRes = await adapter.refreshWorkEventsSafe(locked.repoId);
+      if (refRes.ok && refRes.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          projectId,
+          workEvents: refRes.workEvents,
+          clearSelection: true,
+        });
+      }
+    }
+
     if (targetStep === 1 && shouldAutoAnalyze && locked) {
-      await executeImport(locked);
+      await executeImport(locked, { projectId });
     }
   };
 
@@ -477,12 +723,14 @@ export function CareerMemoryWorkspace({
   const handleConfirmWorkEvents = async (events: WorkEventSummaryItem[]) => {
     markMutated();
     if (events.length === 0) return;
+    const targetProjectId = activeProject?.id;
     setBusyAction(true);
     try {
       const res = await adapter.confirmWorkEvents(events);
       if (res.workEvents) {
         dispatch({
           type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
           workEvents: res.workEvents,
           clearSelection: true,
           bannerNotice: res.ok
@@ -512,12 +760,14 @@ export function CareerMemoryWorkspace({
   const handleExcludeWorkEvents = async (events: WorkEventSummaryItem[]) => {
     markMutated();
     if (events.length === 0) return;
+    const targetProjectId = activeProject?.id;
     setBusyAction(true);
     try {
       const res = await adapter.excludeWorkEvents(events);
       if (res.workEvents) {
         dispatch({
           type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
           workEvents: res.workEvents,
           clearSelection: true,
           bannerNotice: res.ok
@@ -544,25 +794,69 @@ export function CareerMemoryWorkspace({
     }
   };
 
+  const handleRestoreWorkEvents = async (events: WorkEventSummaryItem[]) => {
+    markMutated();
+    if (events.length === 0) return;
+    const targetProjectId = activeProject?.id;
+    setBusyAction(true);
+    try {
+      const res = await adapter.restoreWorkEvents(events);
+      if (res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
+          workEvents: res.workEvents,
+          clearSelection: true,
+          bannerNotice: res.ok
+            ? {
+                tone: "success",
+                message: `제외되었던 작업 단위 ${events.length}건을 검토 대기 상태로 복원했습니다.`,
+              }
+            : {
+                tone: "warning",
+                message: res.error ?? "일부 작업 단위 복원에 실패했습니다.",
+              },
+        });
+      } else if (!res.ok) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "작업 단위 복원에 실패했습니다.",
+          },
+        });
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const handleEditWorkEvent = async (input: {
     event: WorkEventSummaryItem;
     title: string;
     problem: string | null;
     action: string | null;
     outcome: string | null;
-  }) => {
+  }): Promise<{ ok: boolean; error?: string }> => {
     markMutated();
+    const targetProjectId = activeProject?.id;
     setBusyAction(true);
     try {
       const res = await adapter.editWorkEvent(input);
       if (res.workEvents) {
         dispatch({
           type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
           workEvents: res.workEvents,
-          bannerNotice: {
-            tone: "success",
-            message: "작업 단위 제목 및 요약을 수정했습니다.",
-          },
+          bannerNotice: res.ok
+            ? {
+                tone: "success",
+                message: "작업 단위 제목 및 요약을 수정했습니다.",
+              }
+            : {
+                tone: "danger",
+                message: res.error ?? "작업 단위 수정에 실패했습니다.",
+              },
         });
       } else if (!res.ok) {
         dispatch({
@@ -573,6 +867,7 @@ export function CareerMemoryWorkspace({
           },
         });
       }
+      return { ok: res.ok, error: res.error };
     } finally {
       setBusyAction(false);
     }
@@ -582,14 +877,16 @@ export function CareerMemoryWorkspace({
     members: WorkEventSummaryItem[];
     title: string;
     reason?: string;
-  }): Promise<boolean> => {
+  }): Promise<{ ok: boolean; error?: string }> => {
     markMutated();
+    const targetProjectId = activeProject?.id;
     setBusyAction(true);
     try {
       const res = await adapter.mergeWorkEvents(input);
       if (res.ok && res.workEvents) {
         dispatch({
           type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
           workEvents: res.workEvents,
           clearSelection: true,
           bannerNotice: {
@@ -597,29 +894,40 @@ export function CareerMemoryWorkspace({
             message: `${input.members.length}개의 작업을 '${input.title}' 통합 작업(USER_COMPOSITE)으로 병합했습니다. 구성 PR/커밋 근거가 모두 보존됩니다.`,
           },
         });
-        return true;
+        return { ok: true };
       }
-      dispatch({
-        type: "SET_BANNER",
-        notice: {
-          tone: "danger",
-          message: res.error ?? "작업 병합(USER_COMPOSITE)에 실패했습니다.",
-        },
-      });
-      return false;
+      const errMsg = res.error ?? "작업 병합(USER_COMPOSITE)에 실패했습니다.";
+      if (res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
+          workEvents: res.workEvents,
+          bannerNotice: { tone: "danger", message: errMsg },
+        });
+      } else {
+        dispatch({
+          type: "SET_BANNER",
+          notice: { tone: "danger", message: errMsg },
+        });
+      }
+      return { ok: false, error: errMsg };
     } finally {
       setBusyAction(false);
     }
   };
 
-  const handleDissolveWorkEvent = async (event: WorkEventSummaryItem) => {
+  const handleDissolveWorkEvent = async (
+    event: WorkEventSummaryItem
+  ): Promise<{ ok: boolean; error?: string }> => {
     markMutated();
+    const targetProjectId = activeProject?.id;
     setBusyAction(true);
     try {
       const res = await adapter.dissolveWorkEvent({ event });
       if (res.ok && res.workEvents) {
         dispatch({
           type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
           workEvents: res.workEvents,
           clearSelection: true,
           bannerNotice: {
@@ -628,15 +936,23 @@ export function CareerMemoryWorkspace({
               "통합 작업(USER_COMPOSITE)을 해체하고 구성 PR/커밋을 원래 개별 작업 단위로 복원했습니다.",
           },
         });
+        return { ok: true };
+      }
+      const errMsg = res.error ?? "통합 작업 해체에 실패했습니다.";
+      if (res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
+          workEvents: res.workEvents,
+          bannerNotice: { tone: "danger", message: errMsg },
+        });
       } else {
         dispatch({
           type: "SET_BANNER",
-          notice: {
-            tone: "danger",
-            message: res.error ?? "통합 작업 해체에 실패했습니다.",
-          },
+          notice: { tone: "danger", message: errMsg },
         });
       }
+      return { ok: false, error: errMsg };
     } finally {
       setBusyAction(false);
     }
@@ -646,31 +962,44 @@ export function CareerMemoryWorkspace({
     event: WorkEventSummaryItem;
     partitions: SplitPartitionInput[];
     reason?: string;
-  }): Promise<boolean> => {
+  }): Promise<{ ok: boolean; error?: string }> => {
     markMutated();
+    const targetProjectId = activeProject?.id;
     setBusyAction(true);
     try {
       const res = await adapter.splitWorkEvent(input);
       if (res.ok && res.workEvents) {
+        const segmentLabel =
+          input.event.anchor_mode === "DIRECT_COMMIT"
+            ? "커밋 범위"
+            : "세그먼트(PR_SEGMENT)";
         dispatch({
           type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
           workEvents: res.workEvents,
           clearSelection: true,
           bannerNotice: {
             tone: "success",
-            message: `작업 단위를 ${input.partitions.length}개 세그먼트(PR_SEGMENT)로 분할했습니다.`,
+            message: `작업 단위를 ${input.partitions.length}개 ${segmentLabel}로 분할했습니다.`,
           },
         });
-        return true;
+        return { ok: true };
       }
-      dispatch({
-        type: "SET_BANNER",
-        notice: {
-          tone: "danger",
-          message: res.error ?? "작업 분할에 실패했습니다.",
-        },
-      });
-      return false;
+      const errMsg = res.error ?? "작업 분할에 실패했습니다.";
+      if (res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
+          workEvents: res.workEvents,
+          bannerNotice: { tone: "danger", message: errMsg },
+        });
+      } else {
+        dispatch({
+          type: "SET_BANNER",
+          notice: { tone: "danger", message: errMsg },
+        });
+      }
+      return { ok: false, error: errMsg };
     } finally {
       setBusyAction(false);
     }
@@ -678,19 +1007,46 @@ export function CareerMemoryWorkspace({
 
   const handleRefreshWorkEvents = async () => {
     if (!activeProject?.lockedRepository) return;
+    const targetProjectId = activeProject.id;
     setBusyAction(true);
     try {
-      const workEvents = await adapter.refreshWorkEvents(
-        activeProject.lockedRepository.repoId
-      );
-      dispatch({
-        type: "SET_WORK_EVENTS",
-        workEvents,
-        bannerNotice: {
-          tone: "info",
-          message: `작업 단위 ${workEvents.length}건을 최신 상태로 불러왔습니다.`,
-        },
-      });
+      if (adapter.refreshWorkEventsSafe) {
+        const res = await adapter.refreshWorkEventsSafe(
+          activeProject.lockedRepository.repoId
+        );
+        if (!res.ok || !res.workEvents) {
+          dispatch({
+            type: "SET_BANNER",
+            notice: {
+              tone: "danger",
+              message: res.error ?? "작업 단위 목록을 새로고침하지 못했습니다.",
+            },
+          });
+          return;
+        }
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
+          workEvents: res.workEvents,
+          bannerNotice: {
+            tone: "info",
+            message: `작업 단위 ${res.workEvents.length}건을 최신 상태로 불러왔습니다.`,
+          },
+        });
+      } else {
+        const workEvents = await adapter.refreshWorkEvents(
+          activeProject.lockedRepository.repoId
+        );
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
+          workEvents,
+          bannerNotice: {
+            tone: "info",
+            message: `작업 단위 ${workEvents.length}건을 최신 상태로 불러왔습니다.`,
+          },
+        });
+      }
     } finally {
       setBusyAction(false);
     }
@@ -701,9 +1057,14 @@ export function CareerMemoryWorkspace({
   ) => {
     markMutated();
     if (!activeProject?.lockedRepository || confirmedEvents.length === 0) return;
+    const forceRegenerate = forceRegenerateProjectsRef.current.has(
+      activeProject.id
+    );
+    forceRegenerateProjectsRef.current.delete(activeProject.id);
     await executeClaimGeneration(
       activeProject.lockedRepository,
-      confirmedEvents
+      confirmedEvents,
+      { forceRegenerate, projectId: activeProject.id }
     );
   };
 
@@ -756,6 +1117,11 @@ export function CareerMemoryWorkspace({
       };
     });
 
+    const targetProjectId = activeProject.id;
+    analysisAbortRef.current?.abort();
+    const controller = new AbortController();
+    analysisAbortRef.current = controller;
+
     setGeneratingMissing(true);
     try {
       const res = await adapter.generateClaimsForEvents({
@@ -763,12 +1129,19 @@ export function CareerMemoryWorkspace({
         events: targetEvents,
         llm: state.llm,
         forceRegenerate: true,
+        signal: controller.signal,
         onProgress: () => {},
       });
+      if (controller.signal.aborted) return;
       if (res.proposals.length > 0) {
         dispatch({
           type: "MERGE_GENERATED_PROPOSALS",
+          projectId: targetProjectId,
           proposals: res.proposals,
+          phase:
+            res.phase === "partial" || res.phase === "partial_with_limit"
+              ? res.phase
+              : "succeeded",
           warningMessage: res.warningMessage,
         });
       } else if (!res.ok) {
@@ -780,12 +1153,49 @@ export function CareerMemoryWorkspace({
           },
         });
       }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "danger",
+          message:
+            err instanceof Error
+              ? err.message
+              : "미생성 항목의 AI 문장 생성에 실패했습니다.",
+        },
+      });
     } finally {
       setGeneratingMissing(false);
     }
   };
 
+  const syncInvalidatedClaimForEvent = async (
+    eventId: string,
+    projectId: string | undefined
+  ) => {
+    if (!adapter.refreshProposalForEvent) return;
+    const targetProposal = activeProject?.proposals.find(
+      (p) => p.eventId === eventId && p.claimId
+    );
+    if (!targetProposal) return;
+    const refreshed = await adapter.refreshProposalForEvent(targetProposal);
+    if (refreshed.ok && refreshed.patch) {
+      dispatch({
+        type: "APPLY_SERVER_PROPOSAL_UPDATES",
+        projectId,
+        updates: [refreshed.patch],
+        bannerNotice: {
+          tone: "warning",
+          message:
+            "핵심 사실(Fact) 변경으로 연결된 성과 문장이 재검증 필요(STALE) 상태로 전환되었습니다. 문구를 수정하거나 'AI 재생성'으로 다시 검증해 주세요.",
+        },
+      });
+    }
+  };
+
   const handleOpenFacts = async (proposal: ProposalItem) => {
+    const reqId = ++factReqIdRef.current;
     setFactDrawer({
       open: true,
       proposal,
@@ -793,46 +1203,87 @@ export function CareerMemoryWorkspace({
       loading: true,
       error: null,
     });
-    const res = await adapter.listEventFacts(proposal.eventId);
-    setFactDrawer({
-      open: true,
-      proposal,
-      facts: res.facts,
-      loading: false,
-      error: res.ok ? null : (res.error ?? "사실 목록을 불러오지 못했습니다."),
-    });
+    try {
+      const res = await adapter.listEventFacts(proposal.eventId);
+      if (factReqIdRef.current !== reqId) return;
+      setFactDrawer({
+        open: true,
+        proposal,
+        facts: res.facts,
+        loading: false,
+        error: res.ok ? null : (res.error ?? "사실 목록을 불러오지 못했습니다."),
+      });
+    } catch (err) {
+      if (factReqIdRef.current !== reqId) return;
+      setFactDrawer({
+        open: true,
+        proposal,
+        facts: [],
+        loading: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "사실 목록을 불러오지 못했습니다.",
+      });
+    }
   };
 
   const handleExtractFacts = async (eventId: string) => {
+    const reqId = ++factReqIdRef.current;
     setFactDrawer((prev) => ({ ...prev, loading: true, error: null }));
-    const res = await adapter.extractEventFacts(eventId);
-    setFactDrawer((prev) => ({
-      ...prev,
-      facts: res.ok ? res.facts : prev.facts,
-      loading: false,
-      error: res.ok ? null : (res.error ?? "사실 추출에 실패했습니다."),
-    }));
-    if (res.ok) {
-      dispatch({
-        type: "SET_BANNER",
-        notice: {
-          tone: "success",
-          message: `핵심 사실(Fact) ${res.facts.length}건을 추출했습니다.`,
-        },
-      });
+    try {
+      const res = await adapter.extractEventFacts(eventId);
+      if (factReqIdRef.current !== reqId) return;
+      if (res.ok) {
+        // Re-fetch authoritative full list so pre-existing user-edited/rejected facts are preserved
+        const fullList = await adapter.listEventFacts(eventId);
+        if (factReqIdRef.current !== reqId) return;
+        const authoritativeFacts = fullList.ok ? fullList.facts : res.facts;
+        setFactDrawer((prev) => ({
+          ...prev,
+          facts: authoritativeFacts,
+          loading: false,
+          error: null,
+        }));
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "success",
+            message: `핵심 사실(Fact) ${res.facts.length}건을 추출했습니다.`,
+          },
+        });
+      } else {
+        setFactDrawer((prev) => ({
+          ...prev,
+          loading: false,
+          error: res.error ?? "사실 추출에 실패했습니다.",
+        }));
+      }
+    } catch (err) {
+      if (factReqIdRef.current !== reqId) return;
+      setFactDrawer((prev) => ({
+        ...prev,
+        loading: false,
+        error:
+          err instanceof Error ? err.message : "사실 추출에 실패했습니다.",
+      }));
     }
   };
 
   const handleApproveFact = async (fact: FactSummaryItem) => {
     const res = await adapter.approveFact({ fact });
     if (res.ok && res.fact) {
-      setFactDrawer((prev) => ({
-        ...prev,
-        facts: prev.facts.map((f) =>
-          f.fact_id === res.fact!.fact_id ? res.fact! : f
-        ),
-        error: null,
-      }));
+      setFactDrawer((prev) =>
+        prev.proposal?.eventId === fact.event_id
+          ? {
+              ...prev,
+              facts: prev.facts.map((f) =>
+                f.fact_id === fact.fact_id ? res.fact! : f
+              ),
+              error: null,
+            }
+          : prev
+      );
     } else {
       setFactDrawer((prev) => ({
         ...prev,
@@ -845,34 +1296,59 @@ export function CareerMemoryWorkspace({
     fact: FactSummaryItem;
     predicate: string;
     objectText: string;
-  }) => {
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const targetProjectId = activeProject?.id;
     const res = await adapter.editFact(input);
     if (res.ok && res.fact) {
-      setFactDrawer((prev) => ({
-        ...prev,
-        facts: prev.facts.map((f) =>
-          f.fact_id === res.fact!.fact_id ? res.fact! : f
-        ),
-        error: null,
-      }));
-    } else {
-      setFactDrawer((prev) => ({
-        ...prev,
-        error: res.error ?? "사실 수정에 실패했습니다.",
-      }));
+      setFactDrawer((prev) =>
+        prev.proposal?.eventId === input.fact.event_id
+          ? {
+              ...prev,
+              // ER-012 rotates fact_id on PATCH /v1/facts/{id}, so match against the edited source fact_id!
+              facts: prev.facts.map((f) =>
+                f.fact_id === input.fact.fact_id ? res.fact! : f
+              ),
+              error: null,
+            }
+          : prev
+      );
+      if (
+        (res.invalidatedClaimsCount ?? 0) > 0 ||
+        (res.invalidatedClaimAtomsCount ?? 0) > 0
+      ) {
+        await syncInvalidatedClaimForEvent(input.fact.event_id, targetProjectId);
+      }
+      return { ok: true };
     }
+    const errMsg = res.error ?? "사실 수정에 실패했습니다.";
+    setFactDrawer((prev) => ({
+      ...prev,
+      error: errMsg,
+    }));
+    return { ok: false, error: errMsg };
   };
 
   const handleRejectFact = async (fact: FactSummaryItem, reason: string) => {
+    const targetProjectId = activeProject?.id;
     const res = await adapter.rejectFact({ fact, reason });
     if (res.ok && res.fact) {
-      setFactDrawer((prev) => ({
-        ...prev,
-        facts: prev.facts.map((f) =>
-          f.fact_id === res.fact!.fact_id ? res.fact! : f
-        ),
-        error: null,
-      }));
+      setFactDrawer((prev) =>
+        prev.proposal?.eventId === fact.event_id
+          ? {
+              ...prev,
+              facts: prev.facts.map((f) =>
+                f.fact_id === fact.fact_id ? res.fact! : f
+              ),
+              error: null,
+            }
+          : prev
+      );
+      if (
+        (res.invalidatedClaimsCount ?? 0) > 0 ||
+        (res.invalidatedClaimAtomsCount ?? 0) > 0
+      ) {
+        await syncInvalidatedClaimForEvent(fact.event_id, targetProjectId);
+      }
     } else {
       setFactDrawer((prev) => ({
         ...prev,
@@ -929,11 +1405,25 @@ export function CareerMemoryWorkspace({
   const handleConfirmAllVerified = async () => {
     markMutated();
     if (!activeProject) return;
+    // CLAIM-09: 1-click "원문 검증됨 모두 컨펌" strictly approves SOURCE_VERIFIED items only;
+    // USER_CONFIRMED / MIXED items require explicit acknowledgment via individual or checkbox confirm.
     const eligible = activeProject.proposals.filter(
-      (p) => p.status === "pending" && isProposalConfirmable(p)
+      (p) =>
+        p.status === "pending" &&
+        isProposalConfirmable(p) &&
+        p.verification === "SOURCE_VERIFIED"
     );
-    const skippedUnsupported = activeProject.proposals.filter(
-      (p) => p.status === "pending" && hasUnsupportedAtoms(p)
+    const skippedUserConfirmed = activeProject.proposals.filter(
+      (p) =>
+        p.status === "pending" &&
+        isProposalConfirmable(p) &&
+        p.verification !== "SOURCE_VERIFIED"
+    ).length;
+    const skippedBlocked = activeProject.proposals.filter(
+      (p) =>
+        p.status === "pending" &&
+        isProposalGenerated(p) &&
+        !isProposalConfirmable(p)
     ).length;
     const skippedUngenerated = activeProject.proposals.filter(
       (p) => p.status === "pending" && !isProposalGenerated(p)
@@ -942,7 +1432,7 @@ export function CareerMemoryWorkspace({
     if (mode === "demo") {
       dispatch({ type: "CONFIRM_ALL_VERIFIED_PROPOSALS" });
       if (eligible.length > 0) {
-        await adapter.confirmProposals(eligible);
+        await adapter.confirmProposals(eligible, { acknowledgeUserConfirmed: false });
       }
       return;
     }
@@ -954,29 +1444,39 @@ export function CareerMemoryWorkspace({
 
     setBusyAction(true);
     try {
-      const res = await adapter.confirmProposals(eligible);
+      const res = await adapter.confirmProposals(eligible, {
+        acknowledgeUserConfirmed: false,
+      });
       const updated = res.updatedItems ?? [];
       const failedCount = res.failedItems?.length ?? 0;
-      const notice =
-        failedCount > 0
-          ? {
-              tone: (updated.length > 0 ? "warning" : "danger") as
-                | "warning"
-                | "danger",
-              message:
-                updated.length > 0
-                  ? `${updated.length}건 컨펌 완료 · ${failedCount}건 실패 (${res.error ?? "서버 확인 필요"})`
-                  : res.error ?? "일괄 컨펌에 실패했습니다.",
-            }
-          : {
-              tone: (skippedUnsupported > 0 || skippedUngenerated > 0
-                ? "warning"
-                : "success") as "warning" | "success",
-              message:
-                skippedUnsupported > 0 || skippedUngenerated > 0
-                  ? `검증된 ${updated.length}건 일괄 컨펌 완료${skippedUngenerated > 0 ? ` · AI 미생성 ${skippedUngenerated}건 제외` : ""}${skippedUnsupported > 0 ? ` · 근거 미확인 ${skippedUnsupported}건 확인 필요` : ""}.`
-                  : `검증된 ${updated.length}건을 한 번에 컨펌했습니다.`,
-            };
+      const hasError = !res.ok || failedCount > 0;
+      const skipNotes: string[] = [];
+      if (skippedUngenerated > 0) skipNotes.push(`AI 미생성 ${skippedUngenerated}건 제외`);
+      if (skippedUserConfirmed > 0) {
+        skipNotes.push(`사용자 확인(USER_CONFIRMED) ${skippedUserConfirmed}건 별도 승인 필요`);
+      }
+      if (skippedBlocked > 0) {
+        skipNotes.push(`근거 미확인·만료 ${skippedBlocked}건 확인 필요`);
+      }
+      const notice = hasError
+        ? {
+            tone: (updated.length > 0 ? "warning" : "danger") as
+              | "warning"
+              | "danger",
+            message:
+              updated.length > 0
+                ? `${updated.length}건 컨펌 완료 · ${failedCount || eligible.length - updated.length}건 실패 (${res.error ?? "서버 확인 필요"})`
+                : res.error ?? "일괄 컨펌에 실패했습니다.",
+          }
+        : {
+            tone: (skipNotes.length > 0 ? "warning" : "success") as
+              | "warning"
+              | "success",
+            message:
+              skipNotes.length > 0
+                ? `원문 검증 ${updated.length}건 일괄 컨펌 완료 · ${skipNotes.join(", ")}.`
+                : `원문 검증된 ${updated.length}건을 한 번에 컨펌했습니다.`,
+          };
 
       dispatch({
         type: "APPLY_SERVER_PROPOSAL_UPDATES",
@@ -997,11 +1497,18 @@ export function CareerMemoryWorkspace({
       selectedSet.has(p.id)
     );
     const eligibleTargets = selectedTargets.filter(
-      (p) => p.status !== "confirmed" && isProposalConfirmable(p)
+      (p) => p.status === "pending" && isProposalConfirmable(p)
     );
-    const blockedCount = selectedTargets.filter(
-      (p) => p.status !== "confirmed" && !isProposalConfirmable(p)
+    const blockedUnsupportedCount = selectedTargets.filter(
+      (p) =>
+        p.status === "pending" &&
+        isProposalGenerated(p) &&
+        !isProposalConfirmable(p)
     ).length;
+    const blockedUngeneratedCount = selectedTargets.filter(
+      (p) => p.status === "pending" && !isProposalGenerated(p)
+    ).length;
+    const blockedCount = blockedUnsupportedCount + blockedUngeneratedCount;
 
     if (mode === "demo") {
       dispatch({ type: "BULK_CONFIRM_SELECTED" });
@@ -1021,32 +1528,40 @@ export function CareerMemoryWorkspace({
       const res = await adapter.confirmProposals(eligibleTargets);
       const updated = res.updatedItems ?? [];
       const failedCount = res.failedItems?.length ?? 0;
-      const notice =
-        failedCount > 0
+      const hasError = !res.ok || failedCount > 0;
+      const blockedDetail = [
+        blockedUngeneratedCount > 0 ? `AI 미생성 ${blockedUngeneratedCount}건` : null,
+        blockedUnsupportedCount > 0 ? `근거 미확인·재검증 필요 ${blockedUnsupportedCount}건` : null,
+      ]
+        .filter(Boolean)
+        .join(", ");
+      const notice = hasError
+        ? {
+            tone: (updated.length > 0 ? "warning" : "danger") as
+              | "warning"
+              | "danger",
+            message:
+              updated.length > 0
+                ? `${updated.length}건 일괄 컨펌 완료 · ${failedCount || eligibleTargets.length - updated.length}건 실패 (${res.error ?? "서버 오류"})`
+                : res.error ?? "선택 항목 일괄 컨펌에 실패했습니다.",
+          }
+        : blockedCount > 0
           ? {
-              tone: (updated.length > 0 ? "warning" : "danger") as
-                | "warning"
-                | "danger",
-              message:
-                updated.length > 0
-                  ? `${updated.length}건 일괄 컨펌 완료 · ${failedCount}건 실패 (${res.error ?? "서버 오류"})`
-                  : res.error ?? "선택 항목 일괄 컨펌에 실패했습니다.",
+              tone: "warning" as const,
+              code: "BULK_CONFIRM_PARTIAL_BLOCKED",
+              message: `${updated.length}건 일괄 컨펌 완료 · ${blockedDetail}은 과장 방지 정책에 따라 제외되었습니다.`,
             }
-          : blockedCount > 0
-            ? {
-                tone: "warning" as const,
-                code: "BULK_CONFIRM_PARTIAL_BLOCKED",
-                message: `${updated.length}건 일괄 컨펌 완료 · 근거 미확인(UNSUPPORTED) 항목 ${blockedCount}건은 과장 방지 정책에 따라 제외되었습니다.`,
-              }
-            : {
-                tone: "success" as const,
-                message: `선택한 ${updated.length}건의 AI 제안을 일괄 컨펌했습니다.`,
-              };
+          : {
+              tone: "success" as const,
+              message: `선택한 ${updated.length}건의 AI 제안을 일괄 컨펌했습니다.`,
+            };
 
       dispatch({
         type: "APPLY_SERVER_PROPOSAL_UPDATES",
         updates: updated,
-        clearSelectionIds: activeProject.selectedProposalIds,
+        clearSelectionIds: hasError
+          ? updated.map((u) => u.proposalId)
+          : activeProject.selectedProposalIds,
         bannerNotice: notice,
       });
     } finally {
@@ -1095,9 +1610,10 @@ export function CareerMemoryWorkspace({
     markMutated();
     if (!activeProject) return;
     const selectedSet = new Set(activeProject.selectedProposalIds);
-    const targets = activeProject.proposals.filter((p) =>
-      selectedSet.has(p.id)
+    const targets = activeProject.proposals.filter(
+      (p) => selectedSet.has(p.id) && p.status !== "excluded"
     );
+    if (targets.length === 0) return;
 
     if (mode === "demo") {
       dispatch({ type: "BULK_EXCLUDE_SELECTED" });
@@ -1109,18 +1625,25 @@ export function CareerMemoryWorkspace({
     try {
       const res = await adapter.excludeProposals(targets);
       const updated = res.updatedItems ?? [];
+      const failedCount = res.failedItems?.length ?? 0;
+      const hasError = !res.ok || failedCount > 0;
       dispatch({
         type: "APPLY_SERVER_PROPOSAL_UPDATES",
         updates: updated,
-        clearSelectionIds: activeProject.selectedProposalIds,
-        bannerNotice: res.ok
+        clearSelectionIds: hasError
+          ? updated.map((u) => u.proposalId)
+          : activeProject.selectedProposalIds,
+        bannerNotice: !hasError
           ? {
               tone: "info",
               message: `선택한 ${updated.length}건을 제외 상태로 전환했습니다. (원본은 보존되며 언제든 복원할 수 있습니다.)`,
             }
           : {
-              tone: "danger",
-              message: res.error ?? "일괄 제외 처리에 실패했습니다.",
+              tone: updated.length > 0 ? "warning" : "danger",
+              message:
+                updated.length > 0
+                  ? `${updated.length}건 제외 완료 · ${failedCount || targets.length - updated.length}건 실패 (${res.error ?? "서버 오류"})`
+                  : res.error ?? "일괄 제외 처리에 실패했습니다.",
             },
       });
     } finally {
@@ -1161,6 +1684,7 @@ export function CareerMemoryWorkspace({
             supportGraphEpoch: res.updated?.supportGraphEpoch,
             verification: res.updated?.verification,
             atoms: res.updated?.atoms,
+            approvable: res.updated?.approvable,
             status: "pending",
           },
         ],
@@ -1174,35 +1698,46 @@ export function CareerMemoryWorkspace({
     }
   };
 
-  const handleEditProposal = async (proposalId: string, nextText: string) => {
+  const handleEditProposal = async (
+    proposalId: string,
+    nextText: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     markMutated();
     const target = activeProject?.proposals.find((p) => p.id === proposalId);
-    if (!target) return;
+    if (!target) return { ok: false, error: "대상 항목을 찾을 수 없습니다." };
+    const trimmed = nextText.trim();
+    if (!trimmed) return { ok: false, error: "수정할 문장이 비어 있습니다." };
+    // Avoid no-op PATCH /v1/claims/{id} which rotates claim_id into SUPERSEDED on backend
+    if (trimmed === target.claimText.trim() && target.claimId !== null) {
+      return { ok: true };
+    }
     const shouldReApprove = target.status === "confirmed";
     setBusyAction(true);
     try {
-      const res = await adapter.editProposal(target, nextText, {
+      const res = await adapter.editProposal(target, trimmed, {
         reApproveIfConfirmed: shouldReApprove,
       });
       if (!res.ok) {
+        const errMsg = res.error ?? "문장 수정에 실패했습니다.";
         dispatch({
           type: "SET_BANNER",
           notice: {
             tone: "danger",
-            message: res.error ?? "문장 수정에 실패했습니다.",
+            message: errMsg,
           },
         });
-        return;
+        return { ok: false, error: errMsg };
       }
       dispatch({
         type: "EDIT_PROPOSAL_TEXT",
         proposalId,
-        claimText: nextText,
+        claimText: trimmed,
         claimId: res.claimId,
         claimVersion: res.claimVersion,
         supportGraphEpoch: res.supportGraphEpoch,
         verification: res.verification,
         atoms: res.atoms,
+        approvable: res.approvable,
       });
       if (res.reApproved) {
         dispatch({
@@ -1213,6 +1748,7 @@ export function CareerMemoryWorkspace({
           },
         });
       }
+      return { ok: true };
     } finally {
       setBusyAction(false);
     }
@@ -1229,6 +1765,10 @@ export function CareerMemoryWorkspace({
     }
 
     const lastSnapshot = target.editHistory[target.editHistory.length - 1];
+    if (!lastSnapshot.text.trim()) {
+      dispatch({ type: "UNDO_PROPOSAL_EDIT", proposalId });
+      return;
+    }
     const shouldReApprove = target.status === "confirmed";
     setBusyAction(true);
     try {
@@ -1253,6 +1793,7 @@ export function CareerMemoryWorkspace({
         supportGraphEpoch: res.supportGraphEpoch,
         verification: res.verification,
         atoms: res.atoms,
+        approvable: res.approvable,
       });
     } finally {
       setBusyAction(false);
@@ -1261,19 +1802,57 @@ export function CareerMemoryWorkspace({
 
   const handleRegenerateProposal = async (proposalId: string) => {
     markMutated();
+    const targetProjectId = activeProject?.id;
     const target = activeProject?.proposals.find((p) => p.id === proposalId);
     const locked = activeProject?.lockedRepository;
     if (!target || !locked) return;
 
+    if (mode === "hosted" && !state.llm.configured) {
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "warning",
+          message:
+            "LLM API 키가 연결되어 있지 않습니다. 우측 상단 'AI 키 연결'에서 키를 설정한 뒤 다시 시도해 주세요.",
+        },
+      });
+      return;
+    }
+
     dispatch({
       type: "SET_PROPOSAL_REGENERATING",
+      projectId: targetProjectId,
       proposalId,
       regenerating: true,
     });
-    const res = await adapter.regenerateProposal(target, locked);
-    if (!res.ok || !res.updated) {
+    try {
+      const res = await adapter.regenerateProposal(target, locked);
+      if (!res.ok || !res.updated) {
+        dispatch({
+          type: "SET_PROPOSAL_REGENERATING",
+          projectId: targetProjectId,
+          proposalId,
+          regenerating: false,
+        });
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "AI 재생성에 실패했습니다.",
+          },
+        });
+        return;
+      }
+      dispatch({
+        type: "APPLY_REGENERATED_PROPOSAL",
+        projectId: targetProjectId,
+        proposalId,
+        updated: res.updated,
+      });
+    } catch (err) {
       dispatch({
         type: "SET_PROPOSAL_REGENERATING",
+        projectId: targetProjectId,
         proposalId,
         regenerating: false,
       });
@@ -1281,41 +1860,80 @@ export function CareerMemoryWorkspace({
         type: "SET_BANNER",
         notice: {
           tone: "danger",
-          message: res.error ?? "AI 재생성에 실패했습니다.",
+          message:
+            err instanceof Error
+              ? err.message
+              : "AI 재생성 중 오류가 발생했습니다.",
         },
       });
-      return;
     }
-    dispatch({
-      type: "APPLY_REGENERATED_PROPOSAL",
-      proposalId,
-      updated: res.updated,
-    });
   };
 
   const handleOpenEvidence = async (proposal: ProposalItem) => {
+    const reqId = ++evidenceReqIdRef.current;
+    const targetProjectId = activeProject?.id;
     setEvidenceModal({
       open: true,
       proposal,
       evidence: null,
       loading: true,
     });
-    const ev = await adapter.fetchEphemeralEvidence(proposal);
-    setEvidenceModal({
-      open: true,
-      proposal,
-      evidence: ev,
-      loading: false,
-    });
+    try {
+      const ev = await adapter.fetchEphemeralEvidence(proposal);
+      if (evidenceReqIdRef.current !== reqId) return;
+      setEvidenceModal({
+        open: true,
+        proposal,
+        evidence: ev,
+        loading: false,
+      });
+      if (
+        ev.resolutionStatus === "REVISION_MISMATCH" ||
+        ev.resolutionStatus === "DELETED" ||
+        ev.resolutionStatus === "INVALID_LOCATOR"
+      ) {
+        await syncInvalidatedClaimForEvent(proposal.eventId, targetProjectId);
+      }
+    } catch (err) {
+      if (evidenceReqIdRef.current !== reqId) return;
+      setEvidenceModal({
+        open: true,
+        proposal,
+        evidence: {
+          proposalId: proposal.id,
+          proposalTitle: proposal.title,
+          contentUnitId: proposal.primaryContentUnitId ?? "unavailable",
+          resolutionStatus: "UNAVAILABLE",
+          filePath: null,
+          hunkHeader: null,
+          lineRange: null,
+          sourceUrl: proposal.sourceUrl,
+          revisionHash: null,
+          observedAt: null,
+          checkedAt: new Date().toISOString(),
+          excerptLines: [],
+          notice:
+            err instanceof Error
+              ? err.message
+              : "원문 근거를 조회하는 중 오류가 발생했습니다.",
+          retryable: true,
+        },
+        loading: false,
+      });
+    }
   };
 
   // =========================================================================
-  // Step 3 Export
+  // Step 4 Export (Create, Live Re-download, Delete)
   // =========================================================================
-  const handleExportFile = async (format: ExportFileFormat) => {
+  const handleExportFile = async (
+    format: ExportFileFormat,
+    requestedPolicy?: ExportPolicyMode
+  ) => {
     markMutated();
     if (!activeProject) return;
-    const policy = computeExportPolicyForProposals(activeProject.proposals);
+    const policy =
+      requestedPolicy ?? computeExportPolicyForProposals(activeProject.proposals);
     const res = await adapter.createExport({
       project: activeProject,
       format,
@@ -1348,6 +1966,80 @@ export function CareerMemoryWorkspace({
         message: `${format} Zero-Quote 내보내기가 완료되었습니다 (${res.receipt.claimCount}건 포함).`,
       },
     });
+  };
+
+  const handleDownloadExport = async (receipt: ExportReceipt) => {
+    if (!activeProject) return;
+    const repoSlug = (activeProject.lockedRepository?.name ?? "career-memory")
+      .replace(/[^a-zA-Z0-9_-]/g, "-");
+    if (receipt.renderedContent) {
+      triggerFileDownload(
+        `${repoSlug}-career-memory.${receipt.format === "JSON" ? "json" : "md"}`,
+        receipt.renderedContent,
+        receipt.format === "JSON"
+          ? "application/json;charset=utf-8"
+          : "text/markdown;charset=utf-8"
+      );
+      return;
+    }
+    if (!adapter.downloadExport) return;
+    setBusyAction(true);
+    try {
+      const res = await adapter.downloadExport(receipt.exportId);
+      if (!res.ok || !res.renderedContent) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message:
+              res.error ?? "내보내기 산출물을 다시 다운로드하지 못했습니다.",
+          },
+        });
+        return;
+      }
+      const fmt = res.format ?? receipt.format;
+      triggerFileDownload(
+        `${repoSlug}-career-memory.${fmt === "JSON" ? "json" : "md"}`,
+        res.renderedContent,
+        fmt === "JSON"
+          ? "application/json;charset=utf-8"
+          : "text/markdown;charset=utf-8"
+      );
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleDeleteExport = async (exportId: string) => {
+    markMutated();
+    if (mode === "demo" || !adapter.deleteExport) {
+      dispatch({ type: "REMOVE_EXPORT_RECEIPT", exportId });
+      return;
+    }
+    setBusyAction(true);
+    try {
+      const res = await adapter.deleteExport(exportId);
+      if (!res.ok) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "내보내기 이력 삭제에 실패했습니다.",
+          },
+        });
+        return;
+      }
+      dispatch({ type: "REMOVE_EXPORT_RECEIPT", exportId });
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "info",
+          message: "내보내기 산출물을 삭제했습니다.",
+        },
+      });
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   // =========================================================================
@@ -1457,6 +2149,7 @@ export function CareerMemoryWorkspace({
             size="sm"
             onClick={() => {
               markMutated();
+              analysisAbortRef.current?.abort();
               dispatch({ type: "CREATE_NEW_PROJECT" });
             }}
             data-testid="topbar-new-project-btn"
@@ -1554,28 +2247,74 @@ export function CareerMemoryWorkspace({
 
           {state.view === "hub" ? (
             <ProjectHubView
+              mode={mode}
               projects={state.projects}
               activeProjectId={state.activeProjectId}
               onResumeProject={(projectId) => {
                 markMutated();
+                if (projectId !== state.activeProjectId) {
+                  analysisAbortRef.current?.abort();
+                }
+                const targetProj = state.projects.find((p) => p.id === projectId);
+                if (targetProj?.lockedRepository) {
+                  void adapter.syncPipelineState?.({
+                    activeRepoId: targetProj.lockedRepository.repoId,
+                  });
+                }
                 dispatch({ type: "OPEN_PROJECT", projectId });
               }}
               onCreateNewProject={() => {
                 markMutated();
+                analysisAbortRef.current?.abort();
                 dispatch({ type: "CREATE_NEW_PROJECT" });
               }}
               onDeleteProject={(projectId) => {
                 markMutated();
+                if (projectId === state.activeProjectId) {
+                  analysisAbortRef.current?.abort();
+                }
                 dispatch({ type: "DELETE_PROJECT", projectId });
               }}
+              onOpenMemoryOps={() =>
+                dispatch({ type: "SET_VIEW", view: "memory-ops" })
+              }
             />
           ) : state.view === "memory-ops" ? (
             <MemoryOpsView
               adapter={memoryOpsAdapter}
               repositories={state.repositories}
-              onBackToPipeline={() =>
-                dispatch({ type: "SET_VIEW", view: "pipeline" })
-              }
+              onBackToPipeline={() => {
+                if (
+                  typeof window !== "undefined" &&
+                  window.location.pathname === "/search"
+                ) {
+                  window.history.replaceState(null, "", "/");
+                }
+                dispatch({ type: "SET_VIEW", view: "pipeline" });
+              }}
+              onSourceDeleted={async (deletedRepoId) => {
+                if (mode === "demo") {
+                  markMutated();
+                  dispatch({
+                    type: "SET_REPOSITORIES",
+                    repositories: state.repositories.filter(
+                      (r) => r.repoId !== deletedRepoId
+                    ),
+                  });
+                  const affected = state.projects.filter(
+                    (p) => p.lockedRepository?.repoId === deletedRepoId
+                  );
+                  for (const proj of affected) {
+                    dispatch({ type: "DELETE_PROJECT", projectId: proj.id });
+                  }
+                } else {
+                  await adapter.syncPipelineState?.({
+                    deleteRepoId: deletedRepoId,
+                  });
+                  await runHydrate();
+                  dispatch({ type: "SET_VIEW", view: "memory-ops" });
+                }
+              }}
             />
           ) : !activeProject ? null : showProgressView &&
             activeProject.lockedRepository ? (
@@ -1585,12 +2324,14 @@ export function CareerMemoryWorkspace({
               llmModelLabel={state.llm.model ?? "LLM"}
               onRetry={() => handleReanalyzeLockedRepo()}
               onCancel={() => {
+                markMutated();
                 analysisAbortRef.current?.abort();
                 dispatch({ type: "CANCEL_ANALYSIS" });
               }}
             />
           ) : activeProject.viewingStep === 1 ? (
             <Step1RepoSelect
+              key={activeProject.id}
               mode={mode}
               repositories={state.repositories}
               lockedRepository={activeProject.lockedRepository}
@@ -1616,15 +2357,36 @@ export function CareerMemoryWorkspace({
               }
               onCreateNewProject={() => {
                 markMutated();
+                analysisAbortRef.current?.abort();
                 dispatch({ type: "CREATE_NEW_PROJECT" });
               }}
               onRefreshRepos={async () => {
-                const repos = await adapter.refreshRepositories();
-                dispatch({ type: "SET_REPOSITORIES", repositories: repos });
+                if (adapter.refreshRepositoriesSafe) {
+                  const res = await adapter.refreshRepositoriesSafe();
+                  if (!res.ok || !res.repositories) {
+                    dispatch({
+                      type: "SET_BANNER",
+                      notice: {
+                        tone: "danger",
+                        message:
+                          res.error ?? "저장소 목록을 새로고침하지 못했습니다.",
+                      },
+                    });
+                    return;
+                  }
+                  dispatch({
+                    type: "SET_REPOSITORIES",
+                    repositories: res.repositories,
+                  });
+                } else {
+                  const repos = await adapter.refreshRepositories();
+                  dispatch({ type: "SET_REPOSITORIES", repositories: repos });
+                }
               }}
             />
           ) : activeProject.viewingStep === 2 ? (
             <Step2EventCuration
+              key={activeProject.id}
               workEvents={activeProject.workEvents}
               selectedEventIds={activeProject.selectedWorkEventIds}
               currentStep={activeProject.currentStep}
@@ -1639,11 +2401,13 @@ export function CareerMemoryWorkspace({
                 markMutated();
                 dispatch({ type: "SELECT_ALL_WORK_EVENTS", eventIds });
               }}
-              onClearSelection={() =>
-                dispatch({ type: "CLEAR_WORK_EVENT_SELECTION" })
-              }
+              onClearSelection={() => {
+                markMutated();
+                dispatch({ type: "CLEAR_WORK_EVENT_SELECTION" });
+              }}
               onConfirmEvents={handleConfirmWorkEvents}
               onExcludeEvents={handleExcludeWorkEvents}
+              onRestoreEvents={handleRestoreWorkEvents}
               onEditEvent={handleEditWorkEvent}
               onMergeEvents={handleMergeWorkEvents}
               onDissolveEvent={handleDissolveWorkEvent}
@@ -1663,6 +2427,7 @@ export function CareerMemoryWorkspace({
             />
           ) : activeProject.viewingStep === 3 ? (
             <Step2ProposalReview
+              key={activeProject.id}
               proposals={activeProject.proposals}
               selectedProposalIds={activeProject.selectedProposalIds}
               currentStep={activeProject.currentStep}
@@ -1677,9 +2442,10 @@ export function CareerMemoryWorkspace({
                 markMutated();
                 dispatch({ type: "SELECT_ALL_PROPOSALS", proposalIds });
               }}
-              onClearSelection={() =>
-                dispatch({ type: "CLEAR_PROPOSAL_SELECTION" })
-              }
+              onClearSelection={() => {
+                markMutated();
+                dispatch({ type: "CLEAR_PROPOSAL_SELECTION" });
+              }}
               onConfirmProposal={handleConfirmProposal}
               onConfirmAllVerified={handleConfirmAllVerified}
               onBulkConfirm={handleBulkConfirm}
@@ -1694,6 +2460,15 @@ export function CareerMemoryWorkspace({
               onOpenFacts={handleOpenFacts}
               onAdvanceToFinal={() => {
                 markMutated();
+                if (activeProject.lockedRepository) {
+                  void adapter.syncPipelineState?.({
+                    repoId: activeProject.lockedRepository.repoId,
+                    step: 4,
+                    forceRegenerate: false,
+                    activeRepoId: activeProject.lockedRepository.repoId,
+                    watermarkAction: "preserve",
+                  });
+                }
                 dispatch({ type: "ADVANCE_TO_FINAL" });
               }}
               onRequestRerunFromStep2={() =>
@@ -1705,6 +2480,7 @@ export function CareerMemoryWorkspace({
             />
           ) : (
             <Step3FinalResult
+              key={activeProject.id}
               project={activeProject}
               busy={busyAction}
               onEditProposal={handleEditProposal}
@@ -1714,11 +2490,14 @@ export function CareerMemoryWorkspace({
                 dispatch({ type: "UPDATE_FINAL_DOCUMENT", payload });
               }}
               onExportFile={handleExportFile}
+              onDownloadExport={handleDownloadExport}
+              onDeleteExport={handleDeleteExport}
               onOpenProjectHub={() =>
                 dispatch({ type: "SET_VIEW", view: "hub" })
               }
               onCreateNewProject={() => {
                 markMutated();
+                analysisAbortRef.current?.abort();
                 dispatch({ type: "CREATE_NEW_PROJECT" });
               }}
             />
@@ -1744,6 +2523,8 @@ export function CareerMemoryWorkspace({
       {/* Explicit Re-Run Confirmation Modal (Only on explicit "다시 실행" click) */}
       <RollbackConfirmModal
         request={state.pendingRollback}
+        mode={mode}
+        busy={busyAction}
         onCancel={() => dispatch({ type: "CANCEL_ROLLBACK" })}
         onConfirm={handleConfirmRollback}
       />
@@ -1754,14 +2535,15 @@ export function CareerMemoryWorkspace({
         proposal={evidenceModal.proposal}
         evidence={evidenceModal.evidence}
         loading={evidenceModal.loading}
-        onClose={() =>
+        onClose={() => {
+          evidenceReqIdRef.current += 1;
           setEvidenceModal({
             open: false,
             proposal: null,
             evidence: null,
             loading: false,
-          })
-        }
+          });
+        }}
         onRetryFetch={
           evidenceModal.proposal
             ? () => handleOpenEvidence(evidenceModal.proposal!)
@@ -1776,15 +2558,20 @@ export function CareerMemoryWorkspace({
         facts={factDrawer.facts}
         loading={factDrawer.loading}
         error={factDrawer.error}
-        onClose={() =>
+        readOnly={Boolean(activeProject && activeProject.currentStep > 3)}
+        onDismissError={() =>
+          setFactDrawer((prev) => ({ ...prev, error: null }))
+        }
+        onClose={() => {
+          factReqIdRef.current += 1;
           setFactDrawer({
             open: false,
             proposal: null,
             facts: [],
             loading: false,
             error: null,
-          })
-        }
+          });
+        }}
         onExtractFacts={handleExtractFacts}
         onApproveFact={handleApproveFact}
         onEditFact={handleEditFact}

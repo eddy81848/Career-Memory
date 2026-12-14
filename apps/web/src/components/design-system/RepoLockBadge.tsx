@@ -19,7 +19,8 @@ export function RepoLockBadge({ repository }: RepoLockBadgeProps) {
     <TooltipProvider delayDuration={150}>
       <Tooltip>
         <TooltipTrigger asChild>
-          <span
+          <button
+            type="button"
             className="cm-repo-lock-badge"
             data-testid="repo-lock-badge"
             aria-label={`고정된 레포지토리: ${repository.fullName} (변경 불가)`}
@@ -28,7 +29,7 @@ export function RepoLockBadge({ repository }: RepoLockBadgeProps) {
             <span className="mono cm-repo-lock-badge__name">
               {repository.fullName}
             </span>
-          </span>
+          </button>
         </TooltipTrigger>
         <TooltipContent side="bottom">
           이 프로젝트는 <strong>{repository.fullName}</strong>에 고정되어

@@ -509,6 +509,27 @@ def test_confirm_edit_reject_lifecycle_idempotency_policy_and_provenance_preserv
                 cur.execute("SELECT COUNT(*) FROM public.content_units WHERE source_object_revision_id = %s::uuid", (rev_a2,))
                 assert cur.fetchone()[0] == 1
 
+        # 6B. REOPEN (Restore Excluded): REJECTED -> CANDIDATE (v3) with idempotency replay & active list restoration
+        r_reopen = client.post(
+            f"/v1/work-events/{ev_2}/actions/reopen",
+            headers={"Idempotency-Key": "cmd-reopen-011", "If-Match": '"v2"'},
+            json={"expected_version": 2, "reason": "Restore accidentally excluded event"},
+        )
+        assert r_reopen.status_code == 200, r_reopen.text
+        assert r_reopen.headers["ETag"] == '"v3"'
+        assert r_reopen.json()["status"] == "CANDIDATE"
+        assert "CONFIRM" in r_reopen.json()["allowed_actions"]
+        # Restored back into active list
+        list_after_reopen = client.get("/v1/work-events").json()
+        assert set(item["event_id"] for item in list_after_reopen["items"]) == {ev_1, ev_2}
+        # Re-reject ev_2 so downstream assertions stay identical
+        r_rej_again = client.post(
+            f"/v1/work-events/{ev_2}/actions/reject",
+            headers={"Idempotency-Key": "cmd-reject-011-again", "If-Match": '"v3"'},
+            json={"expected_version": 3, "reason": "Re-exclude after reopen test"},
+        )
+        assert r_rej_again.status_code == 200
+
         # 7. Cross-workspace concealment -> 404 RESOURCE_NOT_FOUND with no details
         r_cross = client.post(
             f"/v1/work-events/{ev_b}/actions/confirm",
@@ -772,6 +793,65 @@ def test_split_pr_and_direct_commit_scope_guards_and_cannot_link(
         )
         assert r_dc_resplit.status_code == 409
         assert r_dc_resplit.json()["error"]["code"] == "SPLIT_NOT_ALLOWED"
+
+        # Valid PR split using strictly disjoint source_object_ids without explicit file_paths
+        pr_disjoint, _ = _insert_source_object(
+            pg18_cluster,
+            workspace_id=ws_id,
+            source_resource_id=res_id,
+            object_type=SourceObjectType.PR,
+            provider_object_id="PR#309",
+        )
+        c_disjoint_1, _ = _insert_source_object(
+            pg18_cluster,
+            workspace_id=ws_id,
+            source_resource_id=res_id,
+            object_type=SourceObjectType.COMMIT,
+            provider_object_id="c3090001",
+        )
+        c_disjoint_2, _ = _insert_source_object(
+            pg18_cluster,
+            workspace_id=ws_id,
+            source_resource_id=res_id,
+            object_type=SourceObjectType.COMMIT,
+            provider_object_id="c3090002",
+        )
+        ev_pr_disjoint = _insert_work_event_with_v1(
+            pg18_cluster,
+            access,
+            anchor_mode=WorkEventAnchorMode.PR,
+            title="PR #309: Disjoint commit split",
+            primary_anchor_source_object_id=pr_disjoint,
+            extra_must_link_ids=[
+                (c_disjoint_1, "PR_COMMIT"),
+                (c_disjoint_2, "PR_COMMIT"),
+            ],
+        )
+        r_disjoint = client.post(
+            f"/v1/work-events/{ev_pr_disjoint}/actions/split",
+            headers={"Idempotency-Key": "split-disjoint-src-1", "If-Match": '"v1"'},
+            json={
+                "expected_version": 1,
+                "partitions": [
+                    {"title": "PR #309 Part A", "source_object_ids": [pr_disjoint, c_disjoint_1]},
+                    {"title": "PR #309 Part B", "source_object_ids": [c_disjoint_2]},
+                ],
+            },
+        )
+        assert r_disjoint.status_code == 200, r_disjoint.text
+        dj_json = r_disjoint.json()
+        assert dj_json["superseded_parent"]["status"] == "SUPERSEDED"
+        assert len(dj_json["created_segments"]) == 2
+        assert dj_json["created_segments"][0]["anchor_mode"] == "PR_SEGMENT"
+        assert dj_json["created_segments"][1]["anchor_mode"] == "PR_SEGMENT"
+        assert dj_json["created_segments"][0]["anchor_scope"]["source_object_ids"] == [
+            pr_disjoint,
+            c_disjoint_1,
+        ]
+        assert dj_json["created_segments"][1]["anchor_scope"]["source_object_ids"] == [
+            c_disjoint_2,
+        ]
+        assert len(dj_json["pairwise_constraints_created"]) == 1
 
 
 # =============================================================================

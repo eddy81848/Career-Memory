@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -60,24 +60,27 @@ export interface Step2EventCurationProps {
   onClearSelection: () => void;
   onConfirmEvents: (events: WorkEventSummaryItem[]) => Promise<void>;
   onExcludeEvents: (events: WorkEventSummaryItem[]) => Promise<void>;
+  onRestoreEvents: (events: WorkEventSummaryItem[]) => Promise<void>;
   onEditEvent: (input: {
     event: WorkEventSummaryItem;
     title: string;
     problem: string | null;
     action: string | null;
     outcome: string | null;
-  }) => Promise<void>;
+  }) => Promise<{ ok: boolean; error?: string } | void>;
   onMergeEvents: (input: {
     members: WorkEventSummaryItem[];
     title: string;
     reason?: string;
-  }) => Promise<boolean>;
-  onDissolveEvent: (event: WorkEventSummaryItem) => Promise<void>;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onDissolveEvent: (
+    event: WorkEventSummaryItem
+  ) => Promise<{ ok: boolean; error?: string } | void>;
   onSplitEvent: (input: {
     event: WorkEventSummaryItem;
     partitions: SplitPartitionInput[];
     reason?: string;
-  }) => Promise<boolean>;
+  }) => Promise<{ ok: boolean; error?: string }>;
   onLoadEventDetail: (
     eventId: string
   ) => Promise<{ ok: boolean; detail?: WorkEventDetailResponse; error?: string }>;
@@ -106,6 +109,40 @@ const REVIEW_FLAG_LABELS: Record<ReviewFlagCode, string> = {
   REVIEW_REQUIRED_MULTI_PARENT: "다중 부모 병합 커밋 확인",
 };
 
+function formatEvidenceItemLabel(em: {
+  object_type: string;
+  provider_object_id: string;
+  title: string;
+}): string {
+  const rawType = (em.object_type || "").toUpperCase();
+  const pid = (em.provider_object_id || "").trim();
+  const title = (em.title || "").trim();
+  const isRawGenerated =
+    !title ||
+    title === `${rawType} ${pid}` ||
+    title.toUpperCase() === `${rawType} ${pid.toUpperCase()}`;
+
+  if (rawType === "PULL_REQUEST" || rawType === "PR") {
+    return isRawGenerated ? `PR #${pid || "?"}` : `PR #${pid} · ${title}`;
+  }
+  if (rawType === "COMMIT") {
+    const shortSha = pid.length > 10 ? pid.slice(0, 8) : pid;
+    return isRawGenerated ? `Commit ${shortSha}` : `Commit ${shortSha} · ${title}`;
+  }
+  return isRawGenerated ? `${rawType} ${pid}` : `[${rawType}] ${title}`;
+}
+
+function parseCommaOrLinePaths(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
 function formatPeriodShort(start?: string | null, end?: string | null): string {
   const fmt = (iso?: string | null) => {
     if (!iso) return "";
@@ -131,6 +168,7 @@ export function Step2EventCuration({
   onClearSelection,
   onConfirmEvents,
   onExcludeEvents,
+  onRestoreEvents,
   onEditEvent,
   onMergeEvents,
   onDissolveEvent,
@@ -149,23 +187,33 @@ export function Step2EventCuration({
   const [editProblem, setEditProblem] = useState("");
   const [editAction, setEditAction] = useState("");
   const [editOutcome, setEditOutcome] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
 
-  // Detail drill-down cache
+  // Detail drill-down cache (version-verified)
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [detailCache, setDetailCache] = useState<
     Record<string, WorkEventDetailResponse>
   >({});
+  const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
   const [loadingDetailId, setLoadingDetailId] = useState<string | null>(null);
+  const detailReqIdRef = useRef(0);
+  const splitReqIdRef = useRef(0);
 
   // Merge (USER_COMPOSITE) Modal state
   const [mergeModalOpen, setMergeModalOpen] = useState(false);
   const [mergeTitle, setMergeTitle] = useState("");
   const [mergeReason, setMergeReason] = useState("");
   const [mergeSubmitting, setMergeSubmitting] = useState(false);
+  const [mergeError, setMergeError] = useState<string | null>(null);
 
-  // Split Modal state
-  const [splitTarget, setSplitTarget] = useState<WorkEventSummaryItem | null>(
-    null
+  // Split Modal state (tracks live event_id so concurrent version updates never leave a stale snapshot)
+  const [splitTargetId, setSplitTargetId] = useState<string | null>(null);
+  const splitTarget = useMemo(
+    () =>
+      splitTargetId
+        ? workEvents.find((e) => e.event_id === splitTargetId) ?? null
+        : null,
+    [splitTargetId, workEvents]
   );
   const [splitDetail, setSplitDetail] =
     useState<WorkEventDetailResponse | null>(null);
@@ -173,29 +221,126 @@ export function Step2EventCuration({
   const [splitTitleA, setSplitTitleA] = useState("");
   const [splitTitleB, setSplitTitleB] = useState("");
   const [splitAssignB, setSplitAssignB] = useState<Record<string, boolean>>({});
+  const [splitPathsA, setSplitPathsA] = useState("");
+  const [splitPathsB, setSplitPathsB] = useState("");
   const [splitSubmitting, setSplitSubmitting] = useState(false);
   const [splitError, setSplitError] = useState<string | null>(null);
 
-  // Dissolve confirmation dialog
+  // Dissolve confirmation dialog (non-optimistic server-authoritative close)
   const [dissolveTarget, setDissolveTarget] =
     useState<WorkEventSummaryItem | null>(null);
+  const [dissolveSubmitting, setDissolveSubmitting] = useState(false);
+  const [dissolveError, setDissolveError] = useState<string | null>(null);
 
   const isInspectingCompleted = currentStep > 2;
 
+  const loadEventDetail = useCallback(
+    async (ev: WorkEventSummaryItem) => {
+      const reqId = ++detailReqIdRef.current;
+      setLoadingDetailId(ev.event_id);
+      setDetailErrors((prev) => {
+        if (!prev[ev.event_id]) return prev;
+        const next = { ...prev };
+        delete next[ev.event_id];
+        return next;
+      });
+      try {
+        const res = await onLoadEventDetail(ev.event_id);
+        if (detailReqIdRef.current !== reqId) return;
+        if (res.ok && res.detail) {
+          setDetailCache((prev) => ({ ...prev, [ev.event_id]: res.detail! }));
+        } else {
+          setDetailErrors((prev) => ({
+            ...prev,
+            [ev.event_id]: res.error ?? "상세 정보를 불러오지 못했습니다.",
+          }));
+        }
+      } catch (err) {
+        if (detailReqIdRef.current !== reqId) return;
+        setDetailErrors((prev) => ({
+          ...prev,
+          [ev.event_id]:
+            err instanceof Error
+              ? err.message
+              : "상세 정보를 불러오지 못했습니다.",
+        }));
+      } finally {
+        if (detailReqIdRef.current === reqId) {
+          setLoadingDetailId(null);
+        }
+      }
+    },
+    [onLoadEventDetail]
+  );
+
+  // Keep expandedId, editingId, splitTargetId, and detailCache coherent when workEvents change (edit/split/merge/dissolve/exclude)
+  useEffect(() => {
+    const byId = new Map(workEvents.map((e) => [e.event_id, e]));
+    if (expandedId && !byId.has(expandedId)) {
+      setExpandedId(null);
+    }
+    if (editingId) {
+      const target = byId.get(editingId);
+      if (!target || target.status === "REJECTED" || target.status === "SUPERSEDED") {
+        setEditingId(null);
+        setEditError(null);
+      }
+    }
+    if (splitTargetId && !splitSubmitting && !byId.has(splitTargetId)) {
+      setSplitTargetId(null);
+      setSplitDetail(null);
+      setSplitError(null);
+    }
+    setDetailCache((prev) => {
+      let changed = false;
+      const next: Record<string, WorkEventDetailResponse> = {};
+      for (const [id, detail] of Object.entries(prev)) {
+        const cur = byId.get(id);
+        if (cur && cur.version === detail.version) {
+          next[id] = detail;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [workEvents, expandedId, editingId, splitTargetId, splitSubmitting]);
+
+  // Auto-refetch expanded event detail after its version bumps (e.g. inline edit while expanded)
+  useEffect(() => {
+    if (!expandedId) return;
+    const ev = workEvents.find((e) => e.event_id === expandedId);
+    if (!ev) return;
+    const cached = detailCache[expandedId];
+    if (cached && cached.version === ev.version) return;
+    if (loadingDetailId === expandedId || detailErrors[expandedId]) return;
+    void loadEventDetail(ev);
+  }, [
+    expandedId,
+    workEvents,
+    detailCache,
+    loadingDetailId,
+    detailErrors,
+    loadEventDetail,
+  ]);
+
   const counts = useMemo(() => {
-    const candidate = workEvents.filter(
+    const activeEvents = workEvents.filter(
+      (e) => e.status !== "REJECTED" && e.status !== "SUPERSEDED"
+    );
+    const candidate = activeEvents.filter(
       (e) => e.status === "CANDIDATE" || e.status === "STALE"
     ).length;
-    const confirmed = workEvents.filter((e) => e.status === "CONFIRMED").length;
+    const confirmed = activeEvents.filter((e) => e.status === "CONFIRMED").length;
     const excluded = workEvents.filter((e) => e.status === "REJECTED").length;
-    const composite = workEvents.filter(
-      (e) => e.anchor_mode === "USER_COMPOSITE" && e.status !== "REJECTED"
+    const composite = activeEvents.filter(
+      (e) => e.anchor_mode === "USER_COMPOSITE"
     ).length;
-    const direct = workEvents.filter(
-      (e) => e.anchor_mode === "DIRECT_COMMIT" && e.status !== "REJECTED"
+    const direct = activeEvents.filter(
+      (e) => e.anchor_mode === "DIRECT_COMMIT"
     ).length;
     return {
-      all: workEvents.length,
+      all: activeEvents.length,
       candidate,
       confirmed,
       excluded,
@@ -207,17 +352,36 @@ export function Step2EventCuration({
   const visibleEvents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return workEvents.filter((e) => {
+      if (e.status === "SUPERSEDED") return false;
+      if (filter === "all" && e.status === "REJECTED") return false;
       if (filter === "candidate" && e.status !== "CANDIDATE" && e.status !== "STALE") {
         return false;
       }
       if (filter === "confirmed" && e.status !== "CONFIRMED") return false;
       if (filter === "excluded" && e.status !== "REJECTED") return false;
-      if (filter === "composite" && e.anchor_mode !== "USER_COMPOSITE") return false;
-      if (filter === "direct" && e.anchor_mode !== "DIRECT_COMMIT") return false;
+      if (filter === "composite" && (e.anchor_mode !== "USER_COMPOSITE" || e.status === "REJECTED")) return false;
+      if (filter === "direct" && (e.anchor_mode !== "DIRECT_COMMIT" || e.status === "REJECTED")) return false;
       if (q) {
-        const hay = `${e.title} ${e.activity_summary?.summary_line ?? ""} ${
-          e.activity_summary?.pr_number ? `pr #${e.activity_summary.pr_number}` : ""
-        }`.toLowerCase();
+        const hay = [
+          e.title,
+          e.problem ?? "",
+          e.action ?? "",
+          e.outcome ?? "",
+          e.activity_summary?.summary_line ?? "",
+          e.activity_summary?.pr_number
+            ? `pr #${e.activity_summary.pr_number} #${e.activity_summary.pr_number}`
+            : "",
+          ...(e.activity_summary?.top_paths ?? []),
+          ...(e.activity_summary?.labels ?? []),
+          ...(e.activity_summary?.file_extensions ?? []),
+          e.direct_commit_badge?.abbreviated_sha ?? "",
+          e.direct_commit_badge?.default_branch ?? "",
+          e.composite_summary?.merge_reason ?? "",
+          e.composite_summary?.badge_label ?? "",
+          e.anchor_mode,
+        ]
+          .join(" ")
+          .toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -229,9 +393,40 @@ export function Step2EventCuration({
     [selectedEventIds]
   );
 
+  const visibleIdSet = useMemo(
+    () => new Set(visibleEvents.map((e) => e.event_id)),
+    [visibleEvents]
+  );
+
+  // Scope bulk operations strictly to currently visible selected active items so hidden cross-tab items are never silently mutated
   const selectedEvents = useMemo(
-    () => workEvents.filter((e) => selectedSet.has(e.event_id)),
-    [workEvents, selectedSet]
+    () =>
+      workEvents.filter(
+        (e) => selectedSet.has(e.event_id) && visibleIdSet.has(e.event_id)
+      ),
+    [workEvents, selectedSet, visibleIdSet]
+  );
+
+  const confirmableSelectedEvents = useMemo(
+    () =>
+      selectedEvents.filter(
+        (e) =>
+          (e.status === "CANDIDATE" || e.status === "STALE") &&
+          e.policy_state.status === "ACTIVE"
+      ),
+    [selectedEvents]
+  );
+
+  const excludableSelectedEvents = useMemo(
+    () =>
+      selectedEvents.filter(
+        (e) =>
+          e.status !== "REJECTED" &&
+          e.status !== "SUPERSEDED" &&
+          e.anchor_mode !== "USER_COMPOSITE" &&
+          e.policy_state.status === "ACTIVE"
+      ),
+    [selectedEvents]
   );
 
   const mergeEligibility = useMemo(() => {
@@ -239,6 +434,12 @@ export function Step2EventCuration({
       return {
         canMerge: false,
         reason: "병합하려면 2개 이상의 작업을 선택하세요.",
+      };
+    }
+    if (selectedEvents.some((e) => e.policy_state.status !== "ACTIVE")) {
+      return {
+        canMerge: false,
+        reason: "정책 차단 또는 삭제 예정 상태의 작업은 병합할 수 없습니다.",
       };
     }
     if (selectedEvents.some((e) => e.anchor_mode === "USER_COMPOSITE")) {
@@ -263,12 +464,28 @@ export function Step2EventCuration({
     return { canMerge: true, reason: null };
   }, [selectedEvents]);
 
+  const restorableSelectedEvents = useMemo(
+    () =>
+      selectedEvents.filter(
+        (e) => e.status === "REJECTED" && e.policy_state.status === "ACTIVE"
+      ),
+    [selectedEvents]
+  );
+
   const selectableVisibleIds = useMemo(
     () =>
       visibleEvents
-        .filter((e) => e.status !== "REJECTED" && e.status !== "SUPERSEDED")
+        .filter((e) => {
+          if (e.status === "SUPERSEDED" || e.policy_state.status !== "ACTIVE") {
+            return false;
+          }
+          if (filter === "excluded") {
+            return e.status === "REJECTED";
+          }
+          return e.status !== "REJECTED";
+        })
         .map((e) => e.event_id),
-    [visibleEvents]
+    [visibleEvents, filter]
   );
 
   const allVisibleSelected =
@@ -276,31 +493,33 @@ export function Step2EventCuration({
     selectableVisibleIds.every((id) => selectedSet.has(id));
 
   const confirmedEvents = useMemo(
-    () => workEvents.filter((e) => e.status === "CONFIRMED"),
+    () =>
+      workEvents.filter(
+        (e) => e.status === "CONFIRMED" && e.policy_state.status === "ACTIVE"
+      ),
     [workEvents]
   );
 
+  // Exclude STALE from 1-click blind bulk confirm; STALE items require explicit review/selection
   const candidateEvents = useMemo(
     () =>
       workEvents.filter(
-        (e) => e.status === "CANDIDATE" || e.status === "STALE"
+        (e) => e.status === "CANDIDATE" && e.policy_state.status === "ACTIVE"
       ),
     [workEvents]
   );
 
   const handleToggleExpand = async (ev: WorkEventSummaryItem) => {
     if (expandedId === ev.event_id) {
+      detailReqIdRef.current += 1;
       setExpandedId(null);
+      setLoadingDetailId(null);
       return;
     }
     setExpandedId(ev.event_id);
-    if (!detailCache[ev.event_id]) {
-      setLoadingDetailId(ev.event_id);
-      const res = await onLoadEventDetail(ev.event_id);
-      setLoadingDetailId(null);
-      if (res.ok && res.detail) {
-        setDetailCache((prev) => ({ ...prev, [ev.event_id]: res.detail! }));
-      }
+    const cached = detailCache[ev.event_id];
+    if (!cached || cached.version !== ev.version) {
+      await loadEventDetail(ev);
     }
   };
 
@@ -310,18 +529,30 @@ export function Step2EventCuration({
     setEditProblem(ev.problem ?? "");
     setEditAction(ev.action ?? "");
     setEditOutcome(ev.outcome ?? "");
+    setEditError(null);
   };
 
   const submitEdit = async (ev: WorkEventSummaryItem) => {
     if (!editTitle.trim()) return;
-    await onEditEvent({
+    setEditError(null);
+    const res = await onEditEvent({
       event: ev,
       title: editTitle.trim(),
       problem: editProblem.trim() || null,
       action: editAction.trim() || null,
       outcome: editOutcome.trim() || null,
     });
+    if (res && !res.ok) {
+      setEditError(res.error ?? "작업 단위 수정에 실패했습니다.");
+      return;
+    }
+    setDetailCache((prev) => {
+      const next = { ...prev };
+      delete next[ev.event_id];
+      return next;
+    });
     setEditingId(null);
+    setEditError(null);
   };
 
   const openMergeModal = () => {
@@ -334,89 +565,161 @@ export function Step2EventCuration({
     setMergeReason(
       "동일한 기능·릴리스 목표를 달성하기 위한 연속 PR/커밋 작업을 하나의 경력 단위로 묶었습니다."
     );
+    setMergeError(null);
     setMergeModalOpen(true);
   };
 
   const confirmMerge = async () => {
     if (!mergeTitle.trim() || !mergeEligibility.canMerge) return;
     setMergeSubmitting(true);
-    const ok = await onMergeEvents({
+    setMergeError(null);
+    const res = await onMergeEvents({
       members: selectedEvents,
       title: mergeTitle.trim(),
       reason: mergeReason.trim() || undefined,
     });
     setMergeSubmitting(false);
-    if (ok) {
+    if (res.ok) {
       setMergeModalOpen(false);
       setMergeTitle("");
       setMergeReason("");
+      setMergeError(null);
+    } else {
+      setMergeError(res.error ?? "작업 병합에 실패했습니다.");
     }
   };
 
   const openSplitModal = async (ev: WorkEventSummaryItem) => {
-    setSplitTarget(ev);
+    const reqId = ++splitReqIdRef.current;
+    setSplitTargetId(ev.event_id);
     setSplitDetail(null);
     setSplitError(null);
     setSplitTitleA(`${ev.title} — 파트 1`);
     setSplitTitleB(`${ev.title} — 파트 2`);
     setSplitAssignB({});
+    const suggestedPaths = ev.activity_summary?.top_paths ?? [];
+    setSplitPathsA(suggestedPaths[0] ?? "");
+    setSplitPathsB(suggestedPaths.slice(1).join(", "));
     setSplitLoading(true);
-    const res = await onLoadEventDetail(ev.event_id);
-    setSplitLoading(false);
-    if (!res.ok || !res.detail) {
-      setSplitError(res.error ?? "상세 근거 목록을 불러오지 못했습니다.");
-      return;
-    }
-    setSplitDetail(res.detail);
-    const items = res.detail.evidence_memberships;
-    if (items.length >= 2) {
-      const half = Math.ceil(items.length / 2);
-      const nextAssign: Record<string, boolean> = {};
-      items.forEach((m, idx) => {
-        nextAssign[m.source_object_id] = idx >= half;
-      });
-      setSplitAssignB(nextAssign);
+    try {
+      const res = await onLoadEventDetail(ev.event_id);
+      if (splitReqIdRef.current !== reqId) return;
+      if (!res.ok || !res.detail) {
+        setSplitError(res.error ?? "상세 근거 목록을 불러오지 못했습니다.");
+        return;
+      }
+      setSplitDetail(res.detail);
+      const uniqueItems = Array.from(
+        new Map(
+          res.detail.evidence_memberships.map((m) => [m.source_object_id, m])
+        ).values()
+      );
+      if (uniqueItems.length >= 2) {
+        const half = Math.ceil(uniqueItems.length / 2);
+        const nextAssign: Record<string, boolean> = {};
+        uniqueItems.forEach((m, idx) => {
+          nextAssign[m.source_object_id] = idx >= half;
+        });
+        setSplitAssignB(nextAssign);
+      }
+    } finally {
+      if (splitReqIdRef.current === reqId) {
+        setSplitLoading(false);
+      }
     }
   };
 
   const confirmSplit = async () => {
     if (!splitTarget || !splitDetail) return;
-    const uniqueSourceIds = Array.from(
-      new Set(splitDetail.evidence_memberships.map((m) => m.source_object_id))
-    );
-    const groupA = uniqueSourceIds.filter((id) => !splitAssignB[id]);
-    const groupB = uniqueSourceIds.filter((id) => Boolean(splitAssignB[id]));
-
-    if (uniqueSourceIds.length < 2) {
-      setSplitError(
-        "이 작업 단위는 분리 가능한 개별 근거(PR/커밋/리뷰)가 1건뿐이어서 범위 분할할 수 없습니다."
-      );
-      return;
-    }
-    if (groupA.length === 0 || groupB.length === 0) {
-      setSplitError(
-        "분할 파트 A와 파트 B 모두 최소 1개 이상의 근거 항목이 포함되어야 합니다."
-      );
-      return;
-    }
     if (!splitTitleA.trim() || !splitTitleB.trim()) {
       setSplitError("분할될 두 작업의 제목을 모두 입력해 주세요.");
       return;
     }
 
+    const uniqueMembers = Array.from(
+      new Map(
+        splitDetail.evidence_memberships.map((m) => [m.source_object_id, m])
+      ).values()
+    );
+    const uniqueSourceIds = uniqueMembers.map((m) => m.source_object_id);
+
+    let partitionA: SplitPartitionInput;
+    let partitionB: SplitPartitionInput;
+
+    if (uniqueSourceIds.length >= 2) {
+      // Multi-evidence split: use ONLY the user-checked disjoint source_object_ids (never hidden top_paths!)
+      const groupA = uniqueSourceIds.filter((id) => !splitAssignB[id]);
+      const groupB = uniqueSourceIds.filter((id) => Boolean(splitAssignB[id]));
+      if (groupA.length === 0 || groupB.length === 0) {
+        setSplitError(
+          "분할 파트 A와 파트 B 모두 최소 1개 이상의 근거 항목이 포함되어야 합니다."
+        );
+        return;
+      }
+      const cuA = uniqueMembers
+        .filter((m) => !splitAssignB[m.source_object_id] && m.content_unit_id)
+        .map((m) => m.content_unit_id!);
+      const cuB = uniqueMembers
+        .filter((m) => Boolean(splitAssignB[m.source_object_id]) && m.content_unit_id)
+        .map((m) => m.content_unit_id!);
+
+      partitionA = {
+        title: splitTitleA.trim(),
+        source_object_ids: groupA,
+        ...(cuA.length > 0 ? { anchor_scope: { content_unit_ids: cuA } } : {}),
+      };
+      partitionB = {
+        title: splitTitleB.trim(),
+        source_object_ids: groupB,
+        ...(cuB.length > 0 ? { anchor_scope: { content_unit_ids: cuB } } : {}),
+      };
+    } else {
+      const pathsA = parseCommaOrLinePaths(splitPathsA);
+      const pathsB = parseCommaOrLinePaths(splitPathsB);
+      if (pathsA.length === 0 || pathsB.length === 0) {
+        setSplitError(
+          "개별 커밋/근거가 1건인 작업은 파트 A와 파트 B에 겹치지 않는 파일 경로(예: apps/web, apps/api)를 각각 입력해 분할해 주세요."
+        );
+        return;
+      }
+      const overlapPaths = pathsA.filter((p) => pathsB.includes(p));
+      if (overlapPaths.length > 0) {
+        setSplitError(
+          `파트 A와 파트 B의 파일 경로가 겹칩니다: ${overlapPaths.join(", ")}`
+        );
+        return;
+      }
+      partitionA = {
+        title: splitTitleA.trim(),
+        source_object_ids: uniqueSourceIds,
+        anchor_scope: { file_paths: pathsA },
+      };
+      partitionB = {
+        title: splitTitleB.trim(),
+        source_object_ids: uniqueSourceIds,
+        anchor_scope: { file_paths: pathsB },
+      };
+    }
+
     setSplitSubmitting(true);
     setSplitError(null);
-    const ok = await onSplitEvent({
+    const res = await onSplitEvent({
       event: splitTarget,
-      partitions: [
-        { title: splitTitleA.trim(), source_object_ids: groupA },
-        { title: splitTitleB.trim(), source_object_ids: groupB },
-      ],
+      partitions: [partitionA, partitionB],
     });
     setSplitSubmitting(false);
-    if (ok) {
-      setSplitTarget(null);
+    if (res.ok) {
+      const closedId = splitTarget.event_id;
+      setSplitTargetId(null);
       setSplitDetail(null);
+      setSplitError(null);
+      setDetailCache((prev) => {
+        const next = { ...prev };
+        delete next[closedId];
+        return next;
+      });
+    } else {
+      setSplitError(res.error ?? "작업 분할에 실패했습니다. 입력 범위를 확인해 주세요.");
     }
   };
 
@@ -476,22 +779,24 @@ export function Step2EventCuration({
           </p>
         </div>
 
-        <div className="cm-step-header__cta">
-          <Button
-            type="button"
-            variant="primary"
-            size="md"
-            disabled={busy || confirmedEvents.length === 0}
-            onClick={() => void onProceedToClaimGeneration(confirmedEvents)}
-            data-testid="step-2-generate-claims-btn"
-          >
-            <Sparkles className="ui-icon-sm" aria-hidden="true" />
-            {confirmedEvents.length > 0
-              ? `확정된 ${confirmedEvents.length}건으로 AI 성과 문장 생성`
-              : "먼저 작업을 1건 이상 확정해 주세요"}
-            <ArrowRight className="ui-icon-sm" aria-hidden="true" />
-          </Button>
-        </div>
+        {!isInspectingCompleted ? (
+          <div className="cm-step-header__cta">
+            <Button
+              type="button"
+              variant="primary"
+              size="md"
+              disabled={busy || confirmedEvents.length === 0}
+              onClick={() => void onProceedToClaimGeneration(confirmedEvents)}
+              data-testid="step-2-generate-claims-btn"
+            >
+              <Sparkles className="ui-icon-sm" aria-hidden="true" />
+              {confirmedEvents.length > 0
+                ? `확정된 ${confirmedEvents.length}건으로 AI 성과 문장 생성`
+                : "먼저 작업을 1건 이상 확정해 주세요"}
+              <ArrowRight className="ui-icon-sm" aria-hidden="true" />
+            </Button>
+          </div>
+        ) : null}
       </header>
 
       {/* Optional LLM reminder in Hosted mode if key not connected yet */}
@@ -518,24 +823,26 @@ export function Step2EventCuration({
       ) : null}
 
       {/* Filter, Search & Quick Actions Toolbar */}
-      <div className="cm-review-toolbar" style={{ flexWrap: "wrap", gap: "0.75rem" }}>
+      <div className="cm-review-toolbar">
         <div className="cm-review-toolbar__left">
-          <label className="cm-select-all-label">
-            <input
-              type="checkbox"
-              checked={allVisibleSelected}
-              disabled={busy || selectableVisibleIds.length === 0}
-              onChange={(e) => {
-                if (e.target.checked) {
-                  onSelectAll(selectableVisibleIds);
-                } else {
-                  onClearSelection();
-                }
-              }}
-              data-testid="event-select-all-checkbox"
-            />
-            <span>전체 선택 ({selectableVisibleIds.length})</span>
-          </label>
+          {!isInspectingCompleted ? (
+            <label className="cm-select-all-label">
+              <input
+                type="checkbox"
+                checked={allVisibleSelected}
+                disabled={busy || selectableVisibleIds.length === 0}
+                onChange={(e) => {
+                  if (e.target.checked) {
+                    onSelectAll(selectableVisibleIds);
+                  } else {
+                    onClearSelection();
+                  }
+                }}
+                data-testid="event-select-all-checkbox"
+              />
+              <span>전체 선택 ({selectableVisibleIds.length})</span>
+            </label>
+          ) : null}
 
           <div className="cm-filter-pills" role="tablist" aria-label="작업 단위 필터">
             {(
@@ -556,7 +863,10 @@ export function Step2EventCuration({
                 className={`cm-filter-pill ${
                   filter === tab.id ? "cm-filter-pill--active" : ""
                 }`}
-                onClick={() => setFilter(tab.id)}
+                onClick={() => {
+                  setFilter(tab.id);
+                  onClearSelection();
+                }}
                 data-testid={`event-filter-${tab.id}`}
               >
                 {tab.label}
@@ -565,20 +875,24 @@ export function Step2EventCuration({
           </div>
         </div>
 
-        <div className="cm-review-toolbar__right">
-          <div className="cm-search-box" style={{ maxWidth: 240 }}>
-            <Search className="ui-icon-xs" aria-hidden="true" />
+        <div className="cm-review-toolbar__right cm-review-toolbar__right--nowrap">
+          <div className="cm-search-box cm-search-box--compact">
+            <Search
+              className="ui-icon-xs cm-search-box__icon"
+              aria-hidden="true"
+            />
             <input
               type="search"
               className="cm-search-input"
               placeholder="PR 번호·제목 검색..."
+              aria-label="작업 단위 검색"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               data-testid="event-search-input"
             />
           </div>
 
-          {counts.candidate > 0 ? (
+          {!isInspectingCompleted && candidateEvents.length > 0 ? (
             <Button
               type="button"
               variant="secondary"
@@ -588,7 +902,7 @@ export function Step2EventCuration({
               data-testid="event-confirm-all-candidates-btn"
             >
               <CheckCheck className="ui-icon-xs" aria-hidden="true" />
-              대기 {counts.candidate}건 모두 확정
+              대기 {candidateEvents.length}건 모두 확정
             </Button>
           ) : null}
 
@@ -597,7 +911,10 @@ export function Step2EventCuration({
             variant="ghost"
             size="sm"
             disabled={busy}
-            onClick={() => void onRefreshEvents()}
+            onClick={() => {
+              setDetailCache({});
+              void onRefreshEvents();
+            }}
             title="최신 서버 작업 목록 새로고침"
           >
             <RefreshCw className="ui-icon-xs" aria-hidden="true" />
@@ -625,16 +942,24 @@ export function Step2EventCuration({
             const isExpanded = expandedId === ev.event_id;
             const detail = detailCache[ev.event_id] ?? null;
             const isExcluded = ev.status === "REJECTED";
+            const isSuperseded = ev.status === "SUPERSEDED";
             const isConfirmed = ev.status === "CONFIRMED";
             const isComposite = ev.anchor_mode === "USER_COMPOSITE";
             const isDirect = ev.anchor_mode === "DIRECT_COMMIT";
             const isSegment = ev.anchor_mode === "PR_SEGMENT";
+            const isPolicyActive = ev.policy_state.status === "ACTIVE";
+            const canMutateCard =
+              !isInspectingCompleted && !isSuperseded && isPolicyActive;
 
             const anchorLabel = isComposite
               ? ev.composite_summary?.badge_label ||
                 `${ev.composite_summary?.member_count ?? 2}개 Event 병합됨`
               : isDirect
-                ? `PR 없음 · ${ev.direct_commit_badge?.default_branch ?? "default"} 직접 반영`
+                ? `PR 없음 · ${ev.direct_commit_badge?.default_branch ?? "default"}${
+                    ev.direct_commit_badge?.abbreviated_sha
+                      ? `@${ev.direct_commit_badge.abbreviated_sha}`
+                      : ""
+                  } 직접 반영`
                 : ev.activity_summary?.pr_number
                   ? isSegment
                     ? `PR #${ev.activity_summary.pr_number} (분할)`
@@ -656,16 +981,23 @@ export function Step2EventCuration({
                 data-anchor-mode={ev.anchor_mode}
               >
                 <CardContent className="cm-proposal-card__body">
-                  <div className="cm-proposal-card__select">
-                    <input
-                      type="checkbox"
-                      checked={isSelected}
-                      disabled={busy || isExcluded}
-                      aria-label={`${ev.title} 선택`}
-                      onChange={() => onToggleSelect(ev.event_id)}
-                      data-testid={`event-checkbox-${ev.event_id}`}
-                    />
-                  </div>
+                  {!isInspectingCompleted ? (
+                    <div className="cm-proposal-card__select">
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        disabled={
+                          busy ||
+                          isSuperseded ||
+                          !isPolicyActive ||
+                          (isExcluded && filter !== "excluded")
+                        }
+                        aria-label={`${ev.title} 선택`}
+                        onChange={() => onToggleSelect(ev.event_id)}
+                        data-testid={`event-checkbox-${ev.event_id}`}
+                      />
+                    </div>
+                  ) : null}
 
                   <div className="cm-proposal-card__main">
                     <div className="cm-proposal-card__top">
@@ -713,9 +1045,23 @@ export function Step2EventCuration({
                                 : "검토 대기"}
                         </Badge>
 
-                        <Badge tone="neutral">
-                          MUST_LINK 근거 {ev.evidence_count}건
-                        </Badge>
+                        {!isPolicyActive ? (
+                          <Badge tone="danger">
+                            {ev.policy_state.status === "DELETION_PENDING"
+                              ? "삭제 예정"
+                              : "정책 차단됨"}
+                          </Badge>
+                        ) : null}
+
+                        {isComposite ? (
+                          <Badge tone="neutral">
+                            병합 멤버 {ev.composite_summary?.member_count ?? 2}건
+                          </Badge>
+                        ) : (
+                          <Badge tone="neutral">
+                            MUST_LINK 근거 {ev.evidence_count}건
+                          </Badge>
+                        )}
                         {ev.context_count > 0 ? (
                           <Badge tone="neutral">
                             Context 참조 {ev.context_count}건
@@ -779,16 +1125,32 @@ export function Step2EventCuration({
                             />
                           </label>
                         </div>
+                        {editError ? (
+                          <div
+                            className="cm-callout cm-callout--danger"
+                            role="alert"
+                            style={{ marginTop: "0.5rem" }}
+                            data-testid={`event-edit-error-${ev.event_id}`}
+                          >
+                            <AlertTriangle className="ui-icon-xs" aria-hidden="true" />
+                            <span>{editError}</span>
+                          </div>
+                        ) : null}
                         <div className="cm-inline-editor__footer" style={{ marginTop: "0.5rem" }}>
                           <span className="cm-inline-editor__hint">
                             작업 단위 수정은 새 버전(v{ev.version + 1})으로 기록됩니다.
+                            {isConfirmed ? " 수정 시 검토 대기 상태로 재확인이 필요합니다." : ""}
                           </span>
                           <div className="cm-inline-actions">
                             <Button
                               type="button"
                               variant="ghost"
                               size="sm"
-                              onClick={() => setEditingId(null)}
+                              disabled={busy}
+                              onClick={() => {
+                                setEditingId(null);
+                                setEditError(null);
+                              }}
                             >
                               취소
                             </Button>
@@ -815,6 +1177,38 @@ export function Step2EventCuration({
                                 `${ev.composite_summary?.member_count ?? 2}개 작업이 하나의 논리적 Work Event로 통합되었습니다.`
                               : `${anchorLabel} · 확인된 근거 ${ev.evidence_count}건`)}
                         </p>
+                        {ev.problem || ev.action || ev.outcome ? (
+                          <dl
+                            className="cm-event-pao"
+                            style={{
+                              display: "grid",
+                              gap: "0.25rem",
+                              margin: "0.45rem 0 0",
+                              fontSize: "0.82rem",
+                              color: "var(--cm-text-muted)",
+                            }}
+                            data-testid={`event-pao-${ev.event_id}`}
+                          >
+                            {ev.problem ? (
+                              <div>
+                                <strong style={{ color: "var(--cm-text)" }}>문제:</strong>{" "}
+                                {ev.problem}
+                              </div>
+                            ) : null}
+                            {ev.action ? (
+                              <div>
+                                <strong style={{ color: "var(--cm-text)" }}>행동:</strong>{" "}
+                                {ev.action}
+                              </div>
+                            ) : null}
+                            {ev.outcome ? (
+                              <div>
+                                <strong style={{ color: "var(--cm-text)" }}>결과:</strong>{" "}
+                                {ev.outcome}
+                              </div>
+                            ) : null}
+                          </dl>
+                        ) : null}
                       </>
                     )}
 
@@ -872,28 +1266,31 @@ export function Step2EventCuration({
                               </div>
                             ) : null}
 
-                            <div className="cm-event-detail-section">
-                              <h4>
-                                MUST_LINK 핵심 근거 ({detail.evidence_memberships.length}건)
-                              </h4>
-                              {detail.evidence_memberships.length === 0 ? (
-                                <p className="cm-muted">연결된 MUST_LINK 항목이 없습니다.</p>
-                              ) : (
-                                <ul className="cm-event-detail-list">
-                                  {detail.evidence_memberships.map((em) => (
-                                    <li key={em.membership_id}>
-                                      <Badge tone="success" className="mono">
-                                        {em.object_type}
-                                      </Badge>{" "}
-                                      <span>{em.title}</span>
-                                      {em.subtitle ? (
-                                        <span className="cm-muted"> · {em.subtitle}</span>
-                                      ) : null}
-                                    </li>
-                                  ))}
-                                </ul>
-                              )}
-                            </div>
+                            {!detail.composite_details ||
+                            detail.evidence_memberships.length > 0 ? (
+                              <div className="cm-event-detail-section">
+                                <h4>
+                                  MUST_LINK 핵심 근거 ({detail.evidence_memberships.length}건)
+                                </h4>
+                                {detail.evidence_memberships.length === 0 ? (
+                                  <p className="cm-muted">연결된 MUST_LINK 항목이 없습니다.</p>
+                                ) : (
+                                  <ul className="cm-event-detail-list">
+                                    {detail.evidence_memberships.map((em) => (
+                                      <li key={em.membership_id}>
+                                        <Badge tone="success" className="mono">
+                                          {em.object_type}
+                                        </Badge>{" "}
+                                        <span>{formatEvidenceItemLabel(em)}</span>
+                                        {em.subtitle ? (
+                                          <span className="cm-muted"> · {em.subtitle}</span>
+                                        ) : null}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+                            ) : null}
 
                             {detail.context_relations.length > 0 ? (
                               <div className="cm-event-detail-section">
@@ -914,9 +1311,48 @@ export function Step2EventCuration({
                                 </ul>
                               </div>
                             ) : null}
+
+                            {detail.downstream_impact.fact_count > 0 ||
+                            detail.downstream_impact.claim_count > 0 ||
+                            detail.downstream_impact.export_count > 0 ? (
+                              <div className="cm-event-detail-section">
+                                <h4>하위 영향 범위 (수정·제외·분할 시 재검토 대상)</h4>
+                                <p className="cm-muted mono">
+                                  Fact {detail.downstream_impact.fact_count}건 · Claim{" "}
+                                  {detail.downstream_impact.claim_count}건 · Export{" "}
+                                  {detail.downstream_impact.export_count}건
+                                </p>
+                              </div>
+                            ) : null}
+
+                            {detail.cannot_link_constraints.constraints.length > 0 ? (
+                              <div className="cm-event-detail-section">
+                                <h4>
+                                  분리 제약 (CANNOT_LINK {detail.cannot_link_constraints.constraints.length}건)
+                                </h4>
+                                <p className="cm-muted">
+                                  분할 이력으로 인해 재병합 방지 제약이 기록되어 있습니다.
+                                </p>
+                              </div>
+                            ) : null}
                           </div>
                         ) : (
-                          <p className="cm-muted">상세 정보를 불러오지 못했습니다.</p>
+                          <div className="cm-inline-actions">
+                            <p className="cm-muted">
+                              {detailErrors[ev.event_id] ??
+                                "상세 정보를 불러오지 못했습니다."}
+                            </p>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => void loadEventDetail(ev)}
+                              data-testid={`event-detail-retry-${ev.event_id}`}
+                            >
+                              <RefreshCw className="ui-icon-xs" aria-hidden="true" />
+                              다시 불러오기
+                            </Button>
+                          </div>
                         )}
                       </div>
                     ) : null}
@@ -941,7 +1377,10 @@ export function Step2EventCuration({
                             : "근거 · 컨텍스트 보기"}
                         </Button>
 
-                        {!isExcluded && !isEditing ? (
+                        {canMutateCard &&
+                        !isExcluded &&
+                        !isEditing &&
+                        ev.allowed_actions.includes("EDIT") ? (
                           <Button
                             type="button"
                             variant="ghost"
@@ -955,7 +1394,12 @@ export function Step2EventCuration({
                           </Button>
                         ) : null}
 
-                        {!isExcluded && !isComposite ? (
+                        {canMutateCard &&
+                        !isExcluded &&
+                        !isEditing &&
+                        !isComposite &&
+                        ev.anchor_mode !== "PR_SEGMENT" &&
+                        ev.allowed_actions.includes("SPLIT") ? (
                           <Button
                             type="button"
                             variant="ghost"
@@ -969,7 +1413,11 @@ export function Step2EventCuration({
                           </Button>
                         ) : null}
 
-                        {!isExcluded && isComposite ? (
+                        {canMutateCard &&
+                        !isExcluded &&
+                        !isEditing &&
+                        isComposite &&
+                        ev.allowed_actions.includes("DISSOLVE") ? (
                           <Button
                             type="button"
                             variant="ghost"
@@ -985,20 +1433,36 @@ export function Step2EventCuration({
                       </div>
 
                       <div className="cm-proposal-card__primary-actions">
-                        {!isExcluded ? (
-                          <>
+                        {isInspectingCompleted ? null : isExcluded ? (
+                          isPolicyActive ? (
                             <Button
                               type="button"
-                              variant="ghost"
+                              variant="outline"
                               size="sm"
                               disabled={busy}
-                              onClick={() => void onExcludeEvents([ev])}
-                              data-testid={`event-exclude-btn-${ev.event_id}`}
-                              title="검토 목록에서 제외합니다 (원본은 삭제되지 않음)"
+                              onClick={() => void onRestoreEvents([ev])}
+                              data-testid={`event-restore-btn-${ev.event_id}`}
                             >
-                              <EyeOff className="ui-icon-xs" aria-hidden="true" />
-                              제외
+                              <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+                              제외 복원
                             </Button>
+                          ) : null
+                        ) : canMutateCard && !isEditing ? (
+                          <>
+                            {!isComposite && ev.allowed_actions.includes("REJECT") ? (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                disabled={busy}
+                                onClick={() => void onExcludeEvents([ev])}
+                                data-testid={`event-exclude-btn-${ev.event_id}`}
+                                title="검토 목록에서 제외합니다 (원본은 삭제되지 않음)"
+                              >
+                                <EyeOff className="ui-icon-xs" aria-hidden="true" />
+                                제외
+                              </Button>
+                            ) : null}
 
                             {!isConfirmed ? (
                               <Button
@@ -1019,9 +1483,7 @@ export function Step2EventCuration({
                               </Badge>
                             )}
                           </>
-                        ) : (
-                          <Badge tone="neutral">제외 상태 (원본 보존)</Badge>
-                        )}
+                        ) : null}
                       </div>
                     </div>
                   </div>
@@ -1033,7 +1495,7 @@ export function Step2EventCuration({
       )}
 
       {/* Floating Bulk Action Bar: Bulk Confirm + Merge into USER_COMPOSITE + Exclude */}
-      {selectedEventIds.length > 0 ? (
+      {!isInspectingCompleted && selectedEvents.length > 0 ? (
         <div
           className="cm-floating-bar"
           role="region"
@@ -1042,9 +1504,9 @@ export function Step2EventCuration({
         >
           <div className="cm-floating-bar__info">
             <span className="cm-floating-bar__count">
-              {selectedEventIds.length}개 작업 선택됨
+              {selectedEvents.length}개 작업 선택됨
             </span>
-            {!mergeEligibility.canMerge && selectedEventIds.length >= 2 ? (
+            {!mergeEligibility.canMerge && selectedEvents.length >= 2 ? (
               <span className="cm-floating-bar__warning">
                 {mergeEligibility.reason}
               </span>
@@ -1060,46 +1522,78 @@ export function Step2EventCuration({
             >
               선택 해제
             </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={busy}
-              onClick={() => void onExcludeEvents(selectedEvents)}
-              data-testid="event-bulk-exclude-btn"
-            >
-              <EyeOff className="ui-icon-xs" aria-hidden="true" />
-              일괄 제외
-            </Button>
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              disabled={busy || !mergeEligibility.canMerge}
-              onClick={openMergeModal}
-              data-testid="event-bulk-merge-btn"
-              title={mergeEligibility.reason ?? "선택한 작업을 하나의 USER_COMPOSITE로 병합"}
-            >
-              <GitMerge className="ui-icon-xs" aria-hidden="true" />
-              선택 {selectedEventIds.length}건 병합
-            </Button>
-            <Button
-              type="button"
-              variant="primary"
-              size="sm"
-              disabled={busy}
-              onClick={() => void onConfirmEvents(selectedEvents)}
-              data-testid="event-bulk-confirm-btn"
-            >
-              <CheckCheck className="ui-icon-xs" aria-hidden="true" />
-              일괄 확정
-            </Button>
+            {filter === "excluded" ? (
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                disabled={busy || restorableSelectedEvents.length === 0}
+                onClick={() => void onRestoreEvents(restorableSelectedEvents)}
+                data-testid="event-bulk-restore-btn"
+              >
+                <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+                일괄 복원 ({restorableSelectedEvents.length})
+              </Button>
+            ) : (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={busy || excludableSelectedEvents.length === 0}
+                  onClick={() => void onExcludeEvents(excludableSelectedEvents)}
+                  data-testid="event-bulk-exclude-btn"
+                  title={
+                    excludableSelectedEvents.length === 0
+                      ? "병합된 작업(USER_COMPOSITE)은 제외 대신 '병합 해제'를 사용해 주세요."
+                      : `선택 항목 중 ${excludableSelectedEvents.length}건을 제외합니다`
+                  }
+                >
+                  <EyeOff className="ui-icon-xs" aria-hidden="true" />
+                  일괄 제외 ({excludableSelectedEvents.length})
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy || !mergeEligibility.canMerge}
+                  onClick={openMergeModal}
+                  data-testid="event-bulk-merge-btn"
+                  title={mergeEligibility.reason ?? "선택한 작업을 하나의 USER_COMPOSITE로 병합"}
+                >
+                  <GitMerge className="ui-icon-xs" aria-hidden="true" />
+                  선택 {selectedEvents.length}건 병합
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  disabled={busy || confirmableSelectedEvents.length === 0}
+                  onClick={() => void onConfirmEvents(confirmableSelectedEvents)}
+                  data-testid="event-bulk-confirm-btn"
+                  title={
+                    confirmableSelectedEvents.length === 0
+                      ? "선택한 작업은 이미 확정되었습니다."
+                      : `선택 항목 중 대기 ${confirmableSelectedEvents.length}건을 확정합니다`
+                  }
+                >
+                  <CheckCheck className="ui-icon-xs" aria-hidden="true" />
+                  일괄 확정 ({confirmableSelectedEvents.length})
+                </Button>
+              </>
+            )}
           </div>
         </div>
       ) : null}
 
       {/* Merge (USER_COMPOSITE) Modal — Strictly Server Transaction Authoritative (T-304B) */}
-      <Dialog open={mergeModalOpen} onOpenChange={setMergeModalOpen}>
+      <Dialog
+        open={mergeModalOpen}
+        onOpenChange={(open) => {
+          if (!open && mergeSubmitting) return;
+          setMergeModalOpen(open);
+        }}
+      >
         <DialogContent data-testid="event-merge-modal">
           <DialogHeader>
             <DialogTitle>
@@ -1137,6 +1631,17 @@ export function Step2EventCuration({
               </ul>
             </div>
 
+            {mergeError ? (
+              <div
+                className="cm-callout cm-callout--danger"
+                role="alert"
+                data-testid="merge-modal-error"
+              >
+                <AlertTriangle className="ui-icon-sm" aria-hidden="true" />
+                <span>{mergeError}</span>
+              </div>
+            ) : null}
+
             <label className="cm-field-label">
               통합 작업 제목 (필수)
               <input
@@ -1170,7 +1675,9 @@ export function Step2EventCuration({
             <Button
               type="button"
               variant="primary"
-              disabled={mergeSubmitting || !mergeTitle.trim()}
+              disabled={
+                mergeSubmitting || !mergeTitle.trim() || !mergeEligibility.canMerge
+              }
               onClick={() => void confirmMerge()}
               data-testid="confirm-merge-btn"
             >
@@ -1191,9 +1698,12 @@ export function Step2EventCuration({
       <Dialog
         open={splitTarget !== null}
         onOpenChange={(open) => {
+          if (!open && splitSubmitting) return;
           if (!open) {
-            setSplitTarget(null);
+            splitReqIdRef.current += 1;
+            setSplitTargetId(null);
             setSplitDetail(null);
+            setSplitError(null);
           }
         }}
       >
@@ -1210,57 +1720,57 @@ export function Step2EventCuration({
           </DialogHeader>
 
           <div className="cm-modal-stack">
+            {splitError ? (
+              <div
+                className="cm-callout cm-callout--danger"
+                role="alert"
+                data-testid="split-modal-error"
+              >
+                <AlertTriangle className="ui-icon-sm" aria-hidden="true" />
+                <span>{splitError}</span>
+              </div>
+            ) : null}
+
             {splitLoading ? (
               <div className="cm-inline-actions">
                 <Loader2 className="ui-icon-sm cm-spin" aria-hidden="true" />
                 <span>분할 가능한 근거 목록을 불러오는 중...</span>
               </div>
-            ) : splitError ? (
-              <div className="cm-callout cm-callout--warning">
-                <AlertTriangle className="ui-icon-sm" aria-hidden="true" />
-                <span>{splitError}</span>
-              </div>
             ) : splitDetail ? (
               <>
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "1fr 1fr",
-                    gap: "0.75rem",
-                  }}
-                >
-                  <label className="cm-field-label">
-                    분할 작업 A 제목
-                    <input
-                      type="text"
-                      className="cm-input"
-                      value={splitTitleA}
-                      onChange={(e) => setSplitTitleA(e.target.value)}
-                      data-testid="split-title-a-input"
-                    />
-                  </label>
-                  <label className="cm-field-label">
-                    분할 작업 B 제목
-                    <input
-                      type="text"
-                      className="cm-input"
-                      value={splitTitleB}
-                      onChange={(e) => setSplitTitleB(e.target.value)}
-                      data-testid="split-title-b-input"
-                    />
-                  </label>
-                </div>
+                <label className="cm-field-label">
+                  분할 작업 A 제목
+                  <input
+                    type="text"
+                    className="cm-input"
+                    value={splitTitleA}
+                    onChange={(e) => setSplitTitleA(e.target.value)}
+                    data-testid="split-title-a-input"
+                  />
+                </label>
+                <label className="cm-field-label">
+                  분할 작업 B 제목
+                  <input
+                    type="text"
+                    className="cm-input"
+                    value={splitTitleB}
+                    onChange={(e) => setSplitTitleB(e.target.value)}
+                    data-testid="split-title-b-input"
+                  />
+                </label>
 
-                <div className="cm-event-detail-section">
-                  <h4>
-                    근거 항목 배정 (체크하면 파트 B, 미체크는 파트 A에 배정)
-                  </h4>
-                  {splitDetail.evidence_memberships.length < 2 ? (
-                    <p className="cm-muted">
-                      분할 가능한 개별 근거 항목이 2건 미만({splitDetail.evidence_memberships.length}건)이어서
-                      분할할 수 없습니다.
-                    </p>
-                  ) : (
+                {Array.from(
+                  new Map(
+                    splitDetail.evidence_memberships.map((m) => [
+                      m.source_object_id,
+                      m,
+                    ])
+                  ).values()
+                ).length >= 2 ? (
+                  <div className="cm-event-detail-section">
+                    <h4>
+                      근거 항목 배정 (체크하면 파트 B, 미체크는 파트 A에 배정)
+                    </h4>
                     <ul className="cm-event-detail-list">
                       {Array.from(
                         new Map(
@@ -1291,15 +1801,45 @@ export function Step2EventCuration({
                             >
                               {splitAssignB[em.source_object_id] ? "파트 B" : "파트 A"}
                             </Badge>
-                            <span>
-                              [{em.object_type}] {em.title}
+                            <span className="mono">
+                              {formatEvidenceItemLabel(em)}
                             </span>
                           </label>
                         </li>
                       ))}
                     </ul>
-                  )}
-                </div>
+                  </div>
+                ) : (
+                  <div className="cm-event-detail-section">
+                    <h4>파일 경로 범위로 분할 (쉼표로 구분, 파트 간 중복 불가)</h4>
+                    <p className="cm-muted">
+                      단일 PR/커밋 근거로 구성된 작업은 파트 A와 파트 B의 대상 파일
+                      경로를 나누어 분할할 수 있습니다.
+                    </p>
+                    <label className="cm-field-label">
+                      파트 A 파일 경로
+                      <input
+                        type="text"
+                        className="cm-input mono"
+                        value={splitPathsA}
+                        onChange={(e) => setSplitPathsA(e.target.value)}
+                        placeholder="예: apps/web"
+                        data-testid="split-paths-a-input"
+                      />
+                    </label>
+                    <label className="cm-field-label">
+                      파트 B 파일 경로
+                      <input
+                        type="text"
+                        className="cm-input mono"
+                        value={splitPathsB}
+                        onChange={(e) => setSplitPathsB(e.target.value)}
+                        placeholder="예: apps/api"
+                        data-testid="split-paths-b-input"
+                      />
+                    </label>
+                  </div>
+                )}
               </>
             ) : null}
           </div>
@@ -1313,12 +1853,7 @@ export function Step2EventCuration({
             <Button
               type="button"
               variant="primary"
-              disabled={
-                splitSubmitting ||
-                splitLoading ||
-                !splitDetail ||
-                splitDetail.evidence_memberships.length < 2
-              }
+              disabled={splitSubmitting || splitLoading || !splitDetail}
               onClick={() => void confirmSplit()}
               data-testid="confirm-split-btn"
             >
@@ -1332,7 +1867,11 @@ export function Step2EventCuration({
       <Dialog
         open={dissolveTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setDissolveTarget(null);
+          if (!open && dissolveSubmitting) return;
+          if (!open) {
+            setDissolveTarget(null);
+            setDissolveError(null);
+          }
         }}
       >
         <DialogContent data-testid="event-dissolve-modal">
@@ -1347,25 +1886,56 @@ export function Step2EventCuration({
               생성된 기존 Fact/Claim은 STALE 상태로 전환됩니다.
             </DialogDescription>
           </DialogHeader>
+          {dissolveError ? (
+            <div
+              className="cm-callout cm-callout--danger"
+              role="alert"
+              data-testid="dissolve-modal-error"
+            >
+              <AlertTriangle className="ui-icon-sm" aria-hidden="true" />
+              <span>{dissolveError}</span>
+            </div>
+          ) : null}
           <DialogFooter>
             <DialogClose asChild>
-              <Button type="button" variant="outline">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={dissolveSubmitting}
+              >
                 취소
               </Button>
             </DialogClose>
             <Button
               type="button"
               variant="danger"
-              disabled={busy}
+              disabled={busy || dissolveSubmitting}
               onClick={async () => {
                 if (!dissolveTarget) return;
                 const target = dissolveTarget;
-                setDissolveTarget(null);
-                await onDissolveEvent(target);
+                setDissolveSubmitting(true);
+                setDissolveError(null);
+                try {
+                  const res = await onDissolveEvent(target);
+                  if (res && !res.ok) {
+                    setDissolveError(res.error ?? "병합 해제에 실패했습니다.");
+                    return;
+                  }
+                  setDissolveTarget(null);
+                  setDissolveError(null);
+                } catch (err) {
+                  setDissolveError(
+                    err instanceof Error
+                      ? err.message
+                      : "병합 해제에 실패했습니다."
+                  );
+                } finally {
+                  setDissolveSubmitting(false);
+                }
               }}
               data-testid="confirm-dissolve-btn"
             >
-              병합 해제 실행
+              {dissolveSubmitting ? "병합 해제 처리 중..." : "병합 해제 실행"}
             </Button>
           </DialogFooter>
         </DialogContent>

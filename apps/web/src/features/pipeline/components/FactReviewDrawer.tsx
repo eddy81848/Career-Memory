@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -10,6 +10,7 @@ import {
   Pencil,
   RefreshCw,
   ShieldAlert,
+  X,
   XCircle,
 } from "lucide-react";
 import {
@@ -36,6 +37,8 @@ export interface FactReviewDrawerProps {
   facts: FactSummaryItem[];
   loading: boolean;
   error: string | null;
+  readOnly?: boolean;
+  onDismissError?: () => void;
   onClose: () => void;
   onExtractFacts: (eventId: string) => Promise<void>;
   onApproveFact: (fact: FactSummaryItem) => Promise<void>;
@@ -43,7 +46,7 @@ export interface FactReviewDrawerProps {
     fact: FactSummaryItem;
     predicate: string;
     objectText: string;
-  }) => Promise<void>;
+  }) => Promise<{ ok: boolean; error?: string } | void>;
   onRejectFact: (fact: FactSummaryItem, reason: string) => Promise<void>;
   onLoadSupports: (
     factId: string
@@ -69,6 +72,8 @@ export function FactReviewDrawer({
   facts,
   loading,
   error,
+  readOnly = false,
+  onDismissError,
   onClose,
   onExtractFacts,
   onApproveFact,
@@ -83,7 +88,25 @@ export function FactReviewDrawer({
   const [supportsByFact, setSupportsByFact] = useState<
     Record<string, FactSupportsResponse>
   >({});
-  const [loadingSupportId, setLoadingSupportId] = useState<string | null>(null);
+  const [supportErrorByFact, setSupportErrorByFact] = useState<
+    Record<string, string>
+  >({});
+  const [loadingSupportIds, setLoadingSupportIds] = useState<
+    Record<string, boolean>
+  >({});
+  const drawerSessionRef = useRef(0);
+
+  // Reset all transient drawer state whenever closed or switched to a different proposal/event
+  useEffect(() => {
+    drawerSessionRef.current += 1;
+    setEditingFactId(null);
+    setEditPredicate("");
+    setEditObjectText("");
+    setBusyFactId(null);
+    setSupportsByFact({});
+    setSupportErrorByFact({});
+    setLoadingSupportIds({});
+  }, [open, proposal?.eventId]);
 
   const startEdit = (f: FactSummaryItem) => {
     setEditingFactId(f.fact_id);
@@ -94,22 +117,62 @@ export function FactReviewDrawer({
   const handleSaveEdit = async (f: FactSummaryItem) => {
     if (!editPredicate.trim() || !editObjectText.trim()) return;
     setBusyFactId(f.fact_id);
-    await onEditFact({
-      fact: f,
-      predicate: editPredicate.trim(),
-      objectText: editObjectText.trim(),
-    });
-    setBusyFactId(null);
-    setEditingFactId(null);
+    try {
+      const res = await onEditFact({
+        fact: f,
+        predicate: editPredicate.trim(),
+        objectText: editObjectText.trim(),
+      });
+      if (!res || res.ok) {
+        setSupportsByFact((prev) => {
+          const next = { ...prev };
+          delete next[f.fact_id];
+          return next;
+        });
+        setEditingFactId(null);
+      }
+    } finally {
+      setBusyFactId(null);
+    }
   };
 
   const handleInspectSupports = async (factId: string) => {
-    if (supportsByFact[factId]) return;
-    setLoadingSupportId(factId);
-    const res = await onLoadSupports(factId);
-    setLoadingSupportId(null);
-    if (res.ok && res.supports) {
-      setSupportsByFact((prev) => ({ ...prev, [factId]: res.supports! }));
+    if (supportsByFact[factId] || loadingSupportIds[factId]) return;
+    const sessionId = drawerSessionRef.current;
+    setLoadingSupportIds((prev) => ({ ...prev, [factId]: true }));
+    setSupportErrorByFact((prev) => {
+      const next = { ...prev };
+      delete next[factId];
+      return next;
+    });
+    try {
+      const res = await onLoadSupports(factId);
+      if (drawerSessionRef.current !== sessionId) return;
+      if (res.ok && res.supports) {
+        setSupportsByFact((prev) => ({ ...prev, [factId]: res.supports! }));
+      } else {
+        setSupportErrorByFact((prev) => ({
+          ...prev,
+          [factId]: res.error ?? "원문 스팬 위치를 불러오지 못했습니다.",
+        }));
+      }
+    } catch (err) {
+      if (drawerSessionRef.current !== sessionId) return;
+      setSupportErrorByFact((prev) => ({
+        ...prev,
+        [factId]:
+          err instanceof Error
+            ? err.message
+            : "원문 스팬 위치를 불러오지 못했습니다.",
+      }));
+    } finally {
+      if (drawerSessionRef.current === sessionId) {
+        setLoadingSupportIds((prev) => {
+          const next = { ...prev };
+          delete next[factId];
+          return next;
+        });
+      }
     }
   };
 
@@ -141,11 +204,11 @@ export function FactReviewDrawer({
           <div className="cm-callout cm-callout--info">
             <CheckCircle2 className="ui-icon-sm" aria-hidden="true" />
             <div className="cm-callout__body">
-              사용자가 수정한 사실은 AI 재생성으로 임의로 덮어쓰지 않습니다. 원문
-              직접 지지(DIRECT)가 없는 수정 사실은 <code>USER_CONFIRMED</code>로
-              구분됩니다.
+              {readOnly
+                ? "이전 단계 검토 내역을 읽기 전용으로 확인하고 있습니다. 사실을 변경하려면 Step 3부터 다시 검토를 진행해 주세요."
+                : "사용자가 수정한 사실은 AI 재생성으로 임의로 덮어쓰지 않습니다. 원문 직접 지지(DIRECT)가 없는 수정 사실은 USER_CONFIRMED로 구분됩니다."}
             </div>
-            {proposal ? (
+            {proposal && !readOnly ? (
               <Button
                 type="button"
                 variant="outline"
@@ -160,22 +223,41 @@ export function FactReviewDrawer({
             ) : null}
           </div>
 
+          {/* Inline dismissible error banner — NEVER unmounts the facts list! */}
+          {error ? (
+            <div
+              className="cm-callout cm-callout--warning"
+              role="alert"
+              data-testid="fact-drawer-error"
+            >
+              <AlertTriangle className="ui-icon-sm" aria-hidden="true" />
+              <span style={{ flex: 1 }}>{error}</span>
+              {onDismissError ? (
+                <button
+                  type="button"
+                  className="cm-banner__close"
+                  aria-label="오류 닫기"
+                  onClick={onDismissError}
+                >
+                  <X className="ui-icon-xs" aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
           {loading ? (
             <div className="cm-inline-actions" style={{ padding: "1rem 0" }}>
               <Loader2 className="ui-icon-sm cm-spin" aria-hidden="true" />
               <span>추출된 사실 목록을 불러오고 있습니다...</span>
             </div>
-          ) : error ? (
-            <div className="cm-callout cm-callout--warning">
-              <AlertTriangle className="ui-icon-sm" aria-hidden="true" />
-              <span>{error}</span>
-            </div>
           ) : facts.length === 0 ? (
             <div className="cm-callout cm-callout--neutral">
               <ShieldAlert className="ui-icon-sm" aria-hidden="true" />
               <div className="cm-callout__body">
-                아직 이 작업 단위에서 추출된 Canonical Fact가 없습니다. 상단의
-                &apos;사실 추출&apos; 또는 &apos;AI 문장 생성&apos;을 실행해 주세요.
+                아직 이 작업 단위에서 추출된 Canonical Fact가 없습니다.
+                {!readOnly
+                  ? " 상단의 '사실 추출' 또는 'AI 문장 생성'을 실행해 주세요."
+                  : ""}
               </div>
             </div>
           ) : (
@@ -183,9 +265,17 @@ export function FactReviewDrawer({
               {facts.map((fact) => {
                 const meta =
                   FACT_STATUS_META[fact.status] ?? FACT_STATUS_META.CANDIDATE;
-                const isEditing = editingFactId === fact.fact_id;
+                const isEditing = !readOnly && editingFactId === fact.fact_id;
                 const isBusy = busyFactId === fact.fact_id;
                 const supports = supportsByFact[fact.fact_id];
+                const supportErr = supportErrorByFact[fact.fact_id];
+                const canMutateFact =
+                  !readOnly &&
+                  fact.status !== "REJECTED" &&
+                  fact.status !== "SUPERSEDED";
+                const canApproveFact =
+                  !readOnly &&
+                  (fact.status === "CANDIDATE" || fact.status === "CONFLICTED");
 
                 return (
                   <div
@@ -223,7 +313,10 @@ export function FactReviewDrawer({
                             data-testid={`fact-edit-predicate-${fact.fact_id}`}
                           />
                         </label>
-                        <label className="cm-field-label" style={{ marginTop: "0.4rem" }}>
+                        <label
+                          className="cm-field-label"
+                          style={{ marginTop: "0.4rem" }}
+                        >
                           대상·내용(Object)
                           <textarea
                             className="cm-textarea"
@@ -233,11 +326,15 @@ export function FactReviewDrawer({
                             data-testid={`fact-edit-object-${fact.fact_id}`}
                           />
                         </label>
-                        <div className="cm-inline-actions" style={{ marginTop: "0.5rem" }}>
+                        <div
+                          className="cm-inline-actions"
+                          style={{ marginTop: "0.5rem" }}
+                        >
                           <Button
                             type="button"
                             variant="ghost"
                             size="sm"
+                            disabled={isBusy}
                             onClick={() => setEditingFactId(null)}
                           >
                             취소
@@ -246,7 +343,11 @@ export function FactReviewDrawer({
                             type="button"
                             variant="primary"
                             size="sm"
-                            disabled={isBusy}
+                            disabled={
+                              isBusy ||
+                              !editPredicate.trim() ||
+                              !editObjectText.trim()
+                            }
                             onClick={() => void handleSaveEdit(fact)}
                             data-testid={`fact-save-edit-${fact.fact_id}`}
                           >
@@ -259,6 +360,13 @@ export function FactReviewDrawer({
                         <strong>{fact.predicate}:</strong> {fact.object_text}
                       </p>
                     )}
+
+                    {supportErr ? (
+                      <div className="cm-callout cm-callout--warning">
+                        <AlertTriangle className="ui-icon-xs" aria-hidden="true" />
+                        <span>{supportErr}</span>
+                      </div>
+                    ) : null}
 
                     {supports ? (
                       <div className="cm-fact-supports-box">
@@ -303,15 +411,19 @@ export function FactReviewDrawer({
                         type="button"
                         variant="ghost"
                         size="sm"
-                        disabled={loadingSupportId === fact.fact_id}
+                        disabled={Boolean(loadingSupportIds[fact.fact_id])}
                         onClick={() => void handleInspectSupports(fact.fact_id)}
                       >
                         <FileSearch className="ui-icon-xs" aria-hidden="true" />
-                        {supports ? "근거 위치 표시됨" : "원문 스팬 위치 보기"}
+                        {loadingSupportIds[fact.fact_id]
+                          ? "불러오는 중..."
+                          : supports
+                            ? "근거 위치 표시됨"
+                            : "원문 스팬 위치 보기"}
                       </Button>
 
                       <div className="cm-inline-actions">
-                        {fact.status !== "REJECTED" ? (
+                        {canMutateFact ? (
                           <>
                             <Button
                               type="button"
@@ -331,19 +443,21 @@ export function FactReviewDrawer({
                               disabled={isBusy}
                               onClick={async () => {
                                 setBusyFactId(fact.fact_id);
-                                await onRejectFact(
-                                  fact,
-                                  "USER_REJECTED_IN_FACT_REVIEW"
-                                );
-                                setBusyFactId(null);
+                                try {
+                                  await onRejectFact(
+                                    fact,
+                                    "USER_REJECTED_IN_FACT_REVIEW"
+                                  );
+                                } finally {
+                                  setBusyFactId(null);
+                                }
                               }}
                               data-testid={`fact-reject-btn-${fact.fact_id}`}
                             >
                               <XCircle className="ui-icon-xs" aria-hidden="true" />
                               거절
                             </Button>
-                            {fact.status !== "SUPPORTED" &&
-                            fact.status !== "USER_CONFIRMED" ? (
+                            {canApproveFact ? (
                               <Button
                                 type="button"
                                 variant="primary"
@@ -351,8 +465,11 @@ export function FactReviewDrawer({
                                 disabled={isBusy}
                                 onClick={async () => {
                                   setBusyFactId(fact.fact_id);
-                                  await onApproveFact(fact);
-                                  setBusyFactId(null);
+                                  try {
+                                    await onApproveFact(fact);
+                                  } finally {
+                                    setBusyFactId(null);
+                                  }
                                 }}
                                 data-testid={`fact-approve-btn-${fact.fact_id}`}
                               >
@@ -373,7 +490,11 @@ export function FactReviewDrawer({
 
         <DialogFooter>
           <DialogClose asChild>
-            <Button type="button" variant="outline" data-testid="fact-drawer-close-btn">
+            <Button
+              type="button"
+              variant="outline"
+              data-testid="fact-drawer-close-btn"
+            >
               닫기
             </Button>
           </DialogClose>

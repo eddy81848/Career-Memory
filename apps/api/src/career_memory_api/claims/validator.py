@@ -78,32 +78,38 @@ from career_memory_api.schema_contracts.enums import (
 
 CLAIM_SUPPORT_VALIDATION_SCHEMA_ID = f"{SCHEMA_BASE_URI}/claim_support_validation.v1.schema.json"
 
-_PRODUCTION_ASSERTION_RE = re.compile(r"\b(production|prod|live traffic)\b", re.IGNORECASE)
+_PRODUCTION_ASSERTION_RE = re.compile(
+    r"(?:\b(production|prod|live traffic)\b|프로덕션|실서비스|운영\s*환경|운영\s*트래픽)",
+    re.IGNORECASE,
+)
 _NON_PRODUCTION_QUALIFIER_RE = re.compile(
-    r"\b(?:before|prior to|not deployed to|never deployed to|without|preventing|blocked before)\s+(?:production|prod|live traffic)\b",
+    r"(?:\b(?:before|prior to|not deployed to|never deployed to|without|preventing|blocked before)\s+(?:production|prod|live traffic)\b|(?:프로덕션|운영)\s*(?:배포\s*전|이전|미배포))",
     re.IGNORECASE,
 )
 _CAUSAL_ASSERTION_RE = re.compile(
-    r"\b(caused|drove|directly resulted in|directly increased|directly reduced|solely caused)\b",
+    r"(?:\b(caused|drove|directly resulted in|directly increased|directly reduced|solely caused)\b|직접\s*(?:유발|견인|증가시켰|감소시켰)|단독\s*원인)",
     re.IGNORECASE,
 )
 _INDIVIDUAL_ASSERTION_RE = re.compile(
-    r"\b(i |my |personally|solely|individually|as tech lead|led the|owned the)\b",
+    r"(?:\b(i |my |personally|solely|individually|as tech lead|led the|owned the)\b|단독\s*(?:구현|설계|리드|주도|개발)|총괄|테크\s*리드)",
     re.IGNORECASE,
 )
 _OVERGENERAL_SCOPE_RE = re.compile(
-    r"\b(company-wide|all services|across the entire company|annual|yearly|all teams|org-wide)\b",
+    r"(?:\b(company-wide|all services|across the entire company|annual|yearly|all teams|org-wide)\b|전사|모든\s*서비스|전체\s*팀|전\s*조직)",
     re.IGNORECASE,
 )
 _PLANNED_WORDING_RE = re.compile(
-    r"\b(planned|plan to|roadmap|todo|scheduled|upcoming|intend to|proposed)\b",
+    r"(?:\b(planned|plan to|roadmap|todo|scheduled|upcoming|intend to|proposed)\b|예정|계획|로드맵)",
     re.IGNORECASE,
 )
 _NEGATED_WORDING_RE = re.compile(
-    r"\b(not deployed|rolled back|did not|unmet|failed to|not achieved|reverted|never shipped)\b",
+    r"(?:\b(not deployed|rolled back|did not|unmet|failed to|not achieved|reverted|never shipped)\b|롤백|미배포|미달성|철회|실패)",
     re.IGNORECASE,
 )
-_NUMBER_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?(?:\s*%|\s*ms|\s*s|\s*x)?\b", re.IGNORECASE)
+_NUMBER_TOKEN_RE = re.compile(
+    r"(?:(?<!\w)\d+(?:\.\d+)?(?:\s*%|\s*ms|\s*s|\s*x|배|건|개|명|억|만)?(?!\w))",
+    re.IGNORECASE,
+)
 
 
 def _norm_str(val: str | None) -> str:
@@ -345,6 +351,23 @@ class DeterministicClaimValidatorAdapter:
                 )
 
             if best_fact.status is FactStatus.USER_CONFIRMED:
+                sem_err = _semantic_fidelity_check(
+                    atom_type=atom_type,
+                    atom_text=atom_text,
+                    fact=best_fact,
+                )
+                if sem_err is not None:
+                    atom_validations.append(
+                        {
+                            "ordinal": ordinal,
+                            "atom_type": atom_type.value,
+                            "status": ClaimAtomStatus.UNSUPPORTED.value,
+                            "fact_bindings": bindings,
+                            "unsupported_reason": sem_err,
+                        }
+                    )
+                    statuses.append(ClaimAtomStatus.UNSUPPORTED.value)
+                    continue
                 atom_validations.append(
                     {
                         "ordinal": ordinal,
@@ -936,6 +959,21 @@ class ClaimSupportValidator:
                     fact_bindings=bindings_tuple,
                     unsupported_reason="NO_DIRECT_SUPPORTED_FACT",
                 )
+            for ufact in direct_user_confirmed_facts:
+                sem_err = _semantic_fidelity_check(
+                    atom_type=atom.atom_type,
+                    atom_text=atom.atom_text,
+                    fact=ufact,
+                )
+                if sem_err is not None:
+                    return AtomValidationOutcome(
+                        ordinal=atom.ordinal,
+                        atom_type=atom.atom_type,
+                        atom_text=atom.atom_text,
+                        status=ClaimAtomStatus.UNSUPPORTED,
+                        fact_bindings=bindings_tuple,
+                        unsupported_reason=sem_err,
+                    )
             return AtomValidationOutcome(
                 ordinal=atom.ordinal,
                 atom_type=atom.atom_type,

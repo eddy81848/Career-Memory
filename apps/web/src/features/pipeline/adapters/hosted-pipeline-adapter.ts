@@ -2830,7 +2830,9 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     let activeRun = startRes.data.run;
 
     if (
-      (activeRun.status === "failed" || activeRun.status === "canceled") &&
+      (activeRun.status === "partial" ||
+        activeRun.status === "failed" ||
+        activeRun.status === "canceled") &&
       activeRun.retryPolicy.allowed
     ) {
       const retryRes = await this.importAdapter.retryImportRun(activeRun.runId, {
@@ -2991,20 +2993,42 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     if (
       activeRun.status === "failed" ||
       activeRun.status === "canceled" ||
-      activeRun.status === "permission_revoked"
+      activeRun.status === "permission_revoked" ||
+      activeRun.status === "partial" ||
+      activeRun.status === "limit_reached" ||
+      !activeRun.readiness.importReady
     ) {
-      const isRateLimited = activeRun.limitDetail?.kind === "rate_limited";
+      const isRateLimited =
+        activeRun.limitDetail?.kind === "rate_limited" ||
+        activeRun.error?.code === "RATE_LIMITED" ||
+        activeRun.error?.code === "PROVIDER_RATE_LIMITED" ||
+        (activeRun.remainingRange ?? "").includes("RATE_LIMITED");
       const errMsg =
-        activeRun.error?.message ??
-        activeRun.limitDetail?.explanation ??
-        "저장소 스냅샷 수집이 완료되지 않았습니다.";
+        activeRun.status === "partial" && activeRun.retryPolicy.allowed
+          ? isRateLimited
+            ? "GitHub API 요청 제한으로 수집이 일시 중단되었습니다. 지금까지 수집된 구간은 체크포인트에 저장되었으니 잠시 후 '다시 시도'를 눌러 이어서 완료해 주세요."
+            : "일시적인 오류로 수집이 중단되었습니다. 저장된 체크포인트부터 '다시 시도'를 누르면 이어서 완료됩니다."
+          : activeRun.error?.message ??
+            activeRun.limitDetail?.explanation ??
+            "저장소 스냅샷 수집이 완료되지 않았습니다. '다시 시도'를 눌러 다시 진행해 주세요.";
       return {
         ok: false,
-        phase: isRateLimited ? "rate_limited" : "failed",
+        phase: isRateLimited
+          ? "rate_limited"
+          : activeRun.status === "limit_reached"
+            ? "partial_with_limit"
+            : "failed",
         syncRunId: activeRun.runId,
         workEvents: [],
         logs: markLog(0, "failed", errMsg),
-        errorCode: activeRun.error?.code ?? "IMPORT_FAILED",
+        errorCode:
+          activeRun.error?.code ??
+          activeRun.failureReason ??
+          (activeRun.status === "limit_reached"
+            ? "LIMIT_EXCEEDED"
+            : activeRun.status === "partial"
+              ? "IMPORT_PARTIAL"
+              : "IMPORT_FAILED"),
         errorMessage: errMsg,
         retryable:
           activeRun.retryPolicy.allowed ||
@@ -3096,6 +3120,21 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         workEvents.push(ev);
       }
     }
+    if (workEvents.length === 0) {
+      const noEventsMsg =
+        "최근 12개월 내 공개 PR 또는 기본 브랜치 커밋에서 식별된 작업 단위가 없습니다. 저장소의 공개 활동 내역을 확인한 뒤 다시 시도해 주세요.";
+      return {
+        ok: false,
+        phase: "failed",
+        syncRunId: activeRun.runId,
+        workEvents: [],
+        logs: markLog(1, "failed", noEventsMsg),
+        errorCode: "NO_WORK_EVENTS_FOUND",
+        errorMessage: noEventsMsg,
+        retryable: true,
+      };
+    }
+
     markLog(
       1,
       "completed",
@@ -3104,19 +3143,11 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
     return {
       ok: true,
-      phase:
-        activeRun.status === "limit_reached"
-          ? "partial_with_limit"
-          : activeRun.status === "partial"
-            ? "partial"
-            : "succeeded",
+      phase: "succeeded",
       syncRunId: activeRun.runId,
       workEvents,
       logs: [...logs],
-      warningMessage:
-        activeRun.status === "limit_reached"
-          ? "설정된 수집 상한에 도달하여 일부 기간만 포함되었습니다."
-          : null,
+      warningMessage: null,
     };
   }
 

@@ -429,6 +429,9 @@ class InitialBackfillOrchestrator:
         max_pr_enrichment_seconds: float | None = None,
         pr_reviews_batch_size: int = 1,
         github_concurrency: int = 1,
+        transient_retry_max_attempts: int = 0,
+        transient_retry_max_sleep_seconds: float = 15.0,
+        chunk_pause_seconds: float = 0.0,
     ) -> None:
         self._worker_connection_factory = worker_connection_factory
         self._github_client = github_client
@@ -451,6 +454,45 @@ class InitialBackfillOrchestrator:
         )
         self._pr_reviews_batch_size = max(1, int(pr_reviews_batch_size))
         self._github_concurrency = max(1, min(12, int(github_concurrency)))
+        self._transient_retry_max_attempts = max(0, min(5, int(transient_retry_max_attempts)))
+        self._transient_retry_max_sleep_seconds = max(0.0, float(transient_retry_max_sleep_seconds))
+        self._chunk_pause_seconds = max(0.0, min(2.0, float(chunk_pause_seconds)))
+
+    def _call_with_transient_retry(
+        self,
+        fn: Callable[[], Any],
+        *,
+        slice_deadline_monotonic: float | None = None,
+    ) -> Any:
+        """Retry bounded transient GitHub errors (429/secondary 403/5xx/timeout) when enabled.
+
+        Default ``transient_retry_max_attempts=0`` preserves immediate fail-to-PARTIAL behavior
+        for deterministic unit and fault-injection suites.
+        """
+        attempt_idx = 0
+        while True:
+            try:
+                return fn()
+            except GitHubProviderError as exc:
+                if (
+                    attempt_idx >= self._transient_retry_max_attempts
+                    or exc.code not in _TRANSIENT_ERROR_CODES
+                ):
+                    raise
+                if exc.retry_after_seconds is not None and exc.retry_after_seconds > 0:
+                    delay_s = float(exc.retry_after_seconds)
+                else:
+                    delay_s = min(2.0 * (2**attempt_idx), 8.0)
+                if delay_s > self._transient_retry_max_sleep_seconds:
+                    raise
+                if (
+                    slice_deadline_monotonic is not None
+                    and time.monotonic() + delay_s + 2.0 >= slice_deadline_monotonic
+                ):
+                    raise
+                if delay_s > 0.0:
+                    time.sleep(delay_s)
+                attempt_idx += 1
 
     @property
     def page_committer(self) -> PostgresBackfillPageCommitter:
@@ -978,10 +1020,13 @@ class InitialBackfillOrchestrator:
                         stream_name=BackfillStreamName.PRS.value,
                         page_number=page,
                         clock=self._clock,
-                        fn=lambda p=page: self._github_client.fetch_merged_pull_requests_page(
-                            plan,
-                            page=p,
-                            token_secret_ref=token_secret_ref,
+                        fn=lambda p=page: self._call_with_transient_retry(
+                            lambda page_val=p: self._github_client.fetch_merged_pull_requests_page(
+                                plan,
+                                page=page_val,
+                                token_secret_ref=token_secret_ref,
+                            ),
+                            slice_deadline_monotonic=slice_deadline_monotonic,
                         ),
                     )
                 except GitHubProviderError as exc:
@@ -1230,25 +1275,34 @@ class InitialBackfillOrchestrator:
                             cur_sp = t_sp
                             while True:
                                 if t_kind == "reviews":
-                                    pg = self._github_client.fetch_pull_request_reviews_page(
-                                        plan,
-                                        pr_number=t_pn,
-                                        page=cur_sp,
-                                        token_secret_ref=token_secret_ref,
+                                    pg = self._call_with_transient_retry(
+                                        lambda pn=t_pn, sp=cur_sp: self._github_client.fetch_pull_request_reviews_page(
+                                            plan,
+                                            pr_number=pn,
+                                            page=sp,
+                                            token_secret_ref=token_secret_ref,
+                                        ),
+                                        slice_deadline_monotonic=slice_deadline_monotonic,
                                     )
                                 elif t_kind == "review_comments":
-                                    pg = self._github_client.fetch_pull_request_review_comments_page(
-                                        plan,
-                                        pr_number=t_pn,
-                                        page=cur_sp,
-                                        token_secret_ref=token_secret_ref,
+                                    pg = self._call_with_transient_retry(
+                                        lambda pn=t_pn, sp=cur_sp: self._github_client.fetch_pull_request_review_comments_page(
+                                            plan,
+                                            pr_number=pn,
+                                            page=sp,
+                                            token_secret_ref=token_secret_ref,
+                                        ),
+                                        slice_deadline_monotonic=slice_deadline_monotonic,
                                     )
                                 else:
-                                    pg = self._github_client.fetch_pull_request_issue_comments_page(
-                                        plan,
-                                        pr_number=t_pn,
-                                        page=cur_sp,
-                                        token_secret_ref=token_secret_ref,
+                                    pg = self._call_with_transient_retry(
+                                        lambda pn=t_pn, sp=cur_sp: self._github_client.fetch_pull_request_issue_comments_page(
+                                            plan,
+                                            pr_number=pn,
+                                            page=sp,
+                                            token_secret_ref=token_secret_ref,
+                                        ),
+                                        slice_deadline_monotonic=slice_deadline_monotonic,
                                     )
                                 collected_items.extend(pg.items)
                                 req_used += pg.requests_used
@@ -1627,10 +1681,13 @@ class InitialBackfillOrchestrator:
                         stream_name=BackfillStreamName.DEFAULT_BRANCH_COMMITS.value,
                         page_number=page,
                         clock=self._clock,
-                        fn=lambda p=page: self._github_client.fetch_default_branch_commits_page(
-                            plan,
-                            page=p,
-                            token_secret_ref=token_secret_ref,
+                        fn=lambda p=page: self._call_with_transient_retry(
+                            lambda page_val=p: self._github_client.fetch_default_branch_commits_page(
+                                plan,
+                                page=page_val,
+                                token_secret_ref=token_secret_ref,
+                            ),
+                            slice_deadline_monotonic=slice_deadline_monotonic,
                         ),
                     )
                 except GitHubProviderError as exc:
@@ -1856,19 +1913,31 @@ class InitialBackfillOrchestrator:
 
                         def _lookup_one_sha(s: str) -> tuple[str, Any, GitHubProviderError | None]:
                             try:
-                                res = self._github_client.fetch_commit_pull_request_associations(
-                                    plan,
-                                    commit_sha=s,
-                                    token_secret_ref=token_secret_ref,
+                                res = self._call_with_transient_retry(
+                                    lambda sha_val=s: self._github_client.fetch_commit_pull_request_associations(
+                                        plan,
+                                        commit_sha=sha_val,
+                                        token_secret_ref=token_secret_ref,
+                                    ),
+                                    slice_deadline_monotonic=slice_deadline_monotonic,
                                 )
                                 return s, res, None
                             except GitHubProviderError as exc:
                                 return s, None, exc
 
+                        assoc_outcomes: list[tuple[str, Any, GitHubProviderError | None]] = []
+                        chunk_size = 12
                         with ThreadPoolExecutor(
                             max_workers=min(self._github_concurrency, len(unknown_shas))
                         ) as pool:
-                            assoc_outcomes = list(pool.map(_lookup_one_sha, unknown_shas))
+                            for start_i in range(0, len(unknown_shas), chunk_size):
+                                chunk_shas = unknown_shas[start_i : start_i + chunk_size]
+                                assoc_outcomes.extend(pool.map(_lookup_one_sha, chunk_shas))
+                                if (
+                                    self._chunk_pause_seconds > 0.0
+                                    and start_i + chunk_size < len(unknown_shas)
+                                ):
+                                    time.sleep(self._chunk_pause_seconds)
                         if recorder is not None:
                             recorder.record_span(
                                 stage_category=StageCategory.GITHUB_API,
@@ -2201,10 +2270,13 @@ class InitialBackfillOrchestrator:
                         inum: int,
                     ) -> tuple[int, ObservedGitHubRevision | None, GitHubProviderError | None]:
                         try:
-                            r = self._github_client.fetch_referenced_issue(
-                                plan,
-                                issue_number=inum,
-                                token_secret_ref=token_secret_ref,
+                            r = self._call_with_transient_retry(
+                                lambda num=inum: self._github_client.fetch_referenced_issue(
+                                    plan,
+                                    issue_number=num,
+                                    token_secret_ref=token_secret_ref,
+                                ),
+                                slice_deadline_monotonic=slice_deadline_monotonic,
                             )
                             return inum, r, None
                         except GitHubProviderError as exc:
@@ -2213,10 +2285,19 @@ class InitialBackfillOrchestrator:
                     if self._github_concurrency > 1 and len(batch_issues) > 1:
                         iss_t0 = time.perf_counter()
                         iss_started = self._clock()
+                        issue_results = []
+                        chunk_size = 12
                         with ThreadPoolExecutor(
                             max_workers=min(self._github_concurrency, len(batch_issues))
                         ) as pool:
-                            issue_results = list(pool.map(_fetch_issue_entry, batch_issues))
+                            for start_i in range(0, len(batch_issues), chunk_size):
+                                chunk_nums = batch_issues[start_i : start_i + chunk_size]
+                                issue_results.extend(pool.map(_fetch_issue_entry, chunk_nums))
+                                if (
+                                    self._chunk_pause_seconds > 0.0
+                                    and start_i + chunk_size < len(batch_issues)
+                                ):
+                                    time.sleep(self._chunk_pause_seconds)
                         if recorder is not None:
                             recorder.record_span(
                                 stage_category=StageCategory.GITHUB_API,
@@ -2392,11 +2473,14 @@ class InitialBackfillOrchestrator:
                 stream_name="COMPLETION_GATE",
                 page_number=None,
                 clock=self._clock,
-                fn=lambda: self._github_client.fetch_repository_snapshot(
-                    owner=owner,
-                    repo=repo_name,
-                    token_secret_ref=token_secret_ref,
-                    provider_resource_id=plan.provider_resource_id,
+                fn=lambda: self._call_with_transient_retry(
+                    lambda: self._github_client.fetch_repository_snapshot(
+                        owner=owner,
+                        repo=repo_name,
+                        token_secret_ref=token_secret_ref,
+                        provider_resource_id=plan.provider_resource_id,
+                    ),
+                    slice_deadline_monotonic=slice_deadline_monotonic,
                 ),
             )
         except GitHubProviderError as exc:
@@ -2459,9 +2543,12 @@ class InitialBackfillOrchestrator:
                 stream_name="COMPLETION_GATE",
                 page_number=None,
                 clock=self._clock,
-                fn=lambda: self._github_client.enumerate_merged_pr_cues(
-                    plan,
-                    token_secret_ref=token_secret_ref,
+                fn=lambda: self._call_with_transient_retry(
+                    lambda: self._github_client.enumerate_merged_pr_cues(
+                        plan,
+                        token_secret_ref=token_secret_ref,
+                    ),
+                    slice_deadline_monotonic=slice_deadline_monotonic,
                 ),
             )
         except GitHubProviderError as exc:

@@ -718,17 +718,23 @@ export function CareerMemoryWorkspace({
 
       if (controller.signal.aborted) return;
 
-      if (!result.ok) {
+      if (!result.ok || result.workEvents.length === 0) {
         dispatch({
           type: "FAIL_ANALYSIS",
           projectId: targetProjectId,
           payload: {
             phase:
               result.phase === "rate_limited" ? "rate_limited" : "failed",
-            errorCode: result.errorCode ?? "IMPORT_FAILED",
+            errorCode:
+              result.errorCode ??
+              (result.workEvents.length === 0
+                ? "NO_WORK_EVENTS_FOUND"
+                : "IMPORT_FAILED"),
             errorMessage:
               result.errorMessage ??
-              "저장소 수집 중 오류가 발생했습니다. 다시 시도해 주세요.",
+              (result.workEvents.length === 0
+                ? "식별된 작업 단위가 없어 다음 단계로 이동할 수 없습니다. 잠시 후 다시 시도해 주세요."
+                : "저장소 수집 중 오류가 발생했습니다. 다시 시도해 주세요."),
             retryable: result.retryable ?? true,
             logs: result.logs,
           },

@@ -329,21 +329,6 @@ def extract_activity_summary(
     Returns ``None`` when no recognized C1 fields yield a valid non-None value.
     """
     meta_map: Mapping[str, Any] = summary_metadata if isinstance(summary_metadata, Mapping) else {}
-    raw_subjects: list[str] | None = None
-    if commit_subjects is not None:
-        cleaned_subjects = _coerce_str_list(list(commit_subjects), max_items=5, max_item_len=200)
-        if cleaned_subjects:
-            raw_subjects = cleaned_subjects
-    elif "commit_subjects" in meta_map:
-        cleaned_subjects = _coerce_str_list(
-            meta_map.get("commit_subjects"), max_items=5, max_item_len=200
-        )
-        if cleaned_subjects:
-            raw_subjects = cleaned_subjects
-
-    if not meta_map and not raw_subjects:
-        return None
-
     raw_kind = meta_map.get("activity_kind")
     activity_kind: Literal["PULL_REQUEST", "DIRECT_COMMIT"] | None = None
     if isinstance(raw_kind, str):
@@ -352,6 +337,29 @@ def extract_activity_summary(
             activity_kind = "PULL_REQUEST"
         elif upper_kind == "DIRECT_COMMIT":
             activity_kind = "DIRECT_COMMIT"
+
+    raw_subjects: list[str] | None = None
+    if commit_subjects is not None:
+        cleaned_subjects = _coerce_str_list(list(commit_subjects), max_items=5, max_item_len=200)
+        if cleaned_subjects and activity_kind != "DIRECT_COMMIT":
+            cleaned_subjects = [
+                s for s in cleaned_subjects if not s.strip().lower().startswith("merge pull request #")
+            ]
+        if cleaned_subjects:
+            raw_subjects = cleaned_subjects
+    elif "commit_subjects" in meta_map:
+        cleaned_subjects = _coerce_str_list(
+            meta_map.get("commit_subjects"), max_items=5, max_item_len=200
+        )
+        if cleaned_subjects and activity_kind != "DIRECT_COMMIT":
+            cleaned_subjects = [
+                s for s in cleaned_subjects if not s.strip().lower().startswith("merge pull request #")
+            ]
+        if cleaned_subjects:
+            raw_subjects = cleaned_subjects
+
+    if not meta_map and not raw_subjects:
+        return None
 
     raw_state = meta_map.get("pr_state")
     pr_state: Literal["MERGED", "CLOSED", "OPEN"] | None = None
@@ -512,6 +520,7 @@ class EventSourceRelationItem(BaseModel):
     occurred_at: datetime | None = None
     content_unit_id: str | None = None
     content_unit_ids: list[str] | None = Field(default=None, max_length=12)
+    is_merge_commit: bool = False
 
 
 class PairwiseEventConstraintItem(BaseModel):

@@ -26,8 +26,12 @@ from career_memory_api.event_candidates.postgres_builder import (
     _optional_int,
 )
 from career_memory_api.event_candidates.summary_builder import (
+    build_deterministic_summary_line,
     build_direct_commit_summary_metadata,
     build_pr_summary_metadata,
+    is_merge_pr_commit_subject,
+    is_redundant_pr_merge_commit,
+    normalize_commit_sha_for_match,
 )
 from career_memory_api.github_provider.models import (
     sanitize_github_html_url,
@@ -216,6 +220,9 @@ def _resolve_read_time_event_projection(
     occurred_start_at: datetime | None,
     fallback_rule_title: str | None = None,
     fallback_rule_meta: dict[str, Any] | None = None,
+    matched_commit_count: int | None = None,
+    has_redundant_merge_commit: bool = False,
+    total_commit_members: int = 0,
 ) -> tuple[str, Any]:
     """Heal placeholder RULE titles and missing C1 summaries on read from stored metadata/history."""
     effective_title = title
@@ -287,8 +294,10 @@ def _resolve_read_time_event_projection(
                 labels=_as_str_list(primary_meta.get("labels")),
                 linked_issue_count=int(merged_meta.get("linked_issue_count") or 0),
                 commit_timestamps=(),
-                matched_commit_count=int(
-                    primary_meta.get("commit_count") or len(commit_subjects)
+                matched_commit_count=(
+                    matched_commit_count
+                    if matched_commit_count is not None
+                    else int(primary_meta.get("commit_count") or len(commit_subjects))
                 ),
                 include_summary_version=False,
             )
@@ -326,6 +335,61 @@ def _resolve_read_time_event_projection(
                         merged_meta[k] = v
                 if not summary_metadata.get("summary_line") and rebuilt.get("summary_line"):
                     merged_meta["summary_line"] = rebuilt["summary_line"]
+
+    # Heal unenriched PR fallback commit_count that previously counted GitHub merge commit wrappers
+    if (
+        anchor_mode is WorkEventAnchorMode.PR
+        and has_redundant_merge_commit
+        and matched_commit_count is not None
+        and matched_commit_count > 0
+        and summary_metadata.get("summary_version") is None
+        and _optional_int(primary_meta.get("commit_count")) is None
+        and _optional_int(merged_meta.get("commit_count")) == total_commit_members
+        and matched_commit_count != total_commit_members
+    ):
+        merged_meta["commit_count"] = matched_commit_count
+        pr_num_heal = (
+            _optional_int(merged_meta.get("pr_number"))
+            or _optional_int(primary_meta.get("provider_number"))
+            or _optional_int(primary_pid)
+        )
+        merged_meta["summary_line"] = build_deterministic_summary_line(
+            activity_kind="PULL_REQUEST",
+            pr_number=pr_num_heal,
+            pr_state=(
+                str(merged_meta["pr_state"])
+                if isinstance(merged_meta.get("pr_state"), str)
+                else None
+            ),
+            default_branch=(
+                str(merged_meta["default_branch"])
+                if isinstance(merged_meta.get("default_branch"), str)
+                else None
+            ),
+            base_ref=(
+                str(merged_meta["base_ref"])
+                if isinstance(merged_meta.get("base_ref"), str)
+                else None
+            ),
+            commit_count=matched_commit_count,
+            changed_files=_optional_int(merged_meta.get("changed_files")),
+            additions=_optional_int(merged_meta.get("additions")),
+            deletions=_optional_int(merged_meta.get("deletions")),
+            top_paths=_as_str_list(merged_meta.get("top_paths")),
+            labels=_as_str_list(merged_meta.get("labels")),
+            author_login=(
+                str(merged_meta["author_login"])
+                if isinstance(merged_meta.get("author_login"), str)
+                else None
+            ),
+        )
+    elif (
+        anchor_mode is WorkEventAnchorMode.PR_SEGMENT
+        and merged_meta.get("commit_count") is None
+        and matched_commit_count is not None
+        and matched_commit_count > 0
+    ):
+        merged_meta["commit_count"] = matched_commit_count
 
     activity_summary = extract_activity_summary(
         merged_meta,
@@ -1052,8 +1116,32 @@ class PostgresWorkEventsReadService:
         cannot_link_so_ids_set: set[str] = set()
         must_link_res_set: set[str] = set()
 
+        pr_merge_sha = normalize_commit_sha_for_match(
+            pa_rev_meta.get("merge_commit_sha") or summary_metadata.get("merge_commit_sha")
+        )
+        pr_head_sha = normalize_commit_sha_for_match(
+            pa_rev_meta.get("head_sha") or summary_metadata.get("head_sha")
+        )
+        reported_pr_commits = _optional_int(pa_rev_meta.get("commit_count")) or _optional_int(
+            summary_metadata.get("commit_count")
+        )
+        all_must_link_commit_shas: list[str] = []
+        for m in memberships_raw:
+            if (
+                str(m.get("relation_class")) == "MUST_LINK"
+                and str(m.get("object_type")) == SourceObjectType.COMMIT.value
+            ):
+                m_rev = m.get("rev_meta") if isinstance(m.get("rev_meta"), dict) else {}
+                c_sha = normalize_commit_sha_for_match(
+                    m_rev.get("head_sha") or m.get("provider_object_id")
+                )
+                if c_sha:
+                    all_must_link_commit_shas.append(c_sha)
+
         detail_commit_subjects: list[str] = []
         seen_detail_subjects: set[str] = set()
+        detail_non_merge_commit_count = 0
+        detail_merge_commit_count = 0
         for m in memberships_raw:
             rel_class = str(m["relation_class"])
             if rel_class == "CANNOT_LINK":
@@ -1075,6 +1163,24 @@ class PostgresWorkEventsReadService:
                 if isinstance(raw_cu_ids, list)
                 else []
             )
+            is_merge_commit = False
+            if (
+                rel_class == "MUST_LINK"
+                and obj_type is SourceObjectType.COMMIT
+                and anchor_mode in (WorkEventAnchorMode.PR, WorkEventAnchorMode.PR_SEGMENT)
+            ):
+                c_sha = normalize_commit_sha_for_match(
+                    rev_meta_dict.get("head_sha") or m.get("provider_object_id")
+                )
+                is_merge_commit = is_redundant_pr_merge_commit(
+                    commit_sha=c_sha,
+                    commit_subject=disp["title"],
+                    pr_merge_sha=pr_merge_sha,
+                    pr_head_sha=pr_head_sha,
+                    all_pr_commit_shas=all_must_link_commit_shas,
+                    commit_parent_count=_optional_int(rev_meta_dict.get("parent_count")),
+                    reported_pr_commit_count=reported_pr_commits,
+                )
             item = EventSourceRelationItem(
                 relation_id=str(m["relation_id"]),
                 source_object_id=str(m["source_object_id"]),
@@ -1095,17 +1201,23 @@ class PostgresWorkEventsReadService:
                 occurred_at=disp["occurred_at"],
                 content_unit_id=cu_ids[0] if cu_ids else None,
                 content_unit_ids=cu_ids or None,
+                is_merge_commit=is_merge_commit,
             )
             if rel_class == "MUST_LINK":
                 evidence_memberships.append(item)
-                if (
-                    obj_type is SourceObjectType.COMMIT
-                    and item.title
-                    and item.title not in seen_detail_subjects
-                    and len(detail_commit_subjects) < 5
-                ):
-                    seen_detail_subjects.add(item.title)
-                    detail_commit_subjects.append(item.title)
+                if obj_type is SourceObjectType.COMMIT:
+                    if is_merge_commit:
+                        detail_merge_commit_count += 1
+                    else:
+                        detail_non_merge_commit_count += 1
+                        if (
+                            item.title
+                            and not is_merge_pr_commit_subject(item.title)
+                            and item.title not in seen_detail_subjects
+                            and len(detail_commit_subjects) < 5
+                        ):
+                            seen_detail_subjects.add(item.title)
+                            detail_commit_subjects.append(item.title)
                 if m.get("source_resource_id") is not None:
                     must_link_res_set.add(str(m["source_resource_id"]))
             elif rel_class == "CONTEXT_ONLY":
@@ -1394,30 +1506,98 @@ class PostgresWorkEventsReadService:
             occurred_start_at=occurred_start_at,
             fallback_rule_title=detail_hist_rule_title,
             fallback_rule_meta=detail_hist_rule_meta or None,
+            matched_commit_count=detail_non_merge_commit_count,
+            has_redundant_merge_commit=(detail_merge_commit_count > 0),
+            total_commit_members=len(all_must_link_commit_shas),
         )
 
-        # Backfill missing legacy revision title/html_url on the PRIMARY_ANCHOR relation
-        # from the resolved event title & activity_summary so Step 2 detail/drawer show real titles.
-        if effective_title and not _is_placeholder_title(effective_title):
-            fallback_url = (
-                effective_activity_summary.html_url
+        # Backfill missing legacy revision titles/subtitles on PRIMARY_ANCHOR, sole non-merge COMMIT,
+        # and redundant merge COMMITs so Step 2 detail/drawer clearly distinguish real work vs merge commits.
+        fallback_url = (
+            effective_activity_summary.html_url
+            if effective_activity_summary is not None
+            else None
+        )
+        resolved_pr_num = (
+            (
+                effective_activity_summary.pr_number
                 if effective_activity_summary is not None
                 else None
             )
-            evidence_memberships = [
-                (
-                    em.model_copy(
-                        update={
-                            "title": em.title or effective_title[:200],
-                            "html_url": em.html_url or fallback_url,
-                        }
+            or _optional_int(pa_rev_meta.get("provider_number"))
+            or _optional_int(summary_metadata.get("pr_number"))
+            or _optional_int(pa_provider_object_id)
+        )
+        non_merge_commits = [
+            em
+            for em in evidence_memberships
+            if em.object_type is SourceObjectType.COMMIT and not em.is_merge_commit
+        ]
+        resolved_subjects = (
+            list(effective_activity_summary.commit_subjects or [])
+            if effective_activity_summary is not None
+            else []
+        )
+        single_commit_subject_fallback: str | None = (
+            resolved_subjects[0][:200]
+            if (
+                len(non_merge_commits) == 1
+                and non_merge_commits[0].title is None
+                and len(resolved_subjects) >= 1
+                and (
+                    len(resolved_subjects) == 1
+                    or (
+                        effective_activity_summary is not None
+                        and effective_activity_summary.commit_count == 1
                     )
-                    if em.relation_type == "PRIMARY_ANCHOR"
-                    and (em.title is None or em.html_url is None)
-                    else em
                 )
-                for em in evidence_memberships
-            ]
+            )
+            else None
+        )
+        has_real_event_title = bool(effective_title and not _is_placeholder_title(effective_title))
+
+        updated_evidence: list[EventSourceRelationItem] = []
+        for em in evidence_memberships:
+            updates: dict[str, Any] = {}
+            if (
+                em.relation_type == "PRIMARY_ANCHOR"
+                and has_real_event_title
+                and (em.title is None or em.html_url is None)
+            ):
+                if em.title is None:
+                    updates["title"] = effective_title[:200]
+                if em.html_url is None and fallback_url is not None:
+                    updates["html_url"] = fallback_url
+            elif em.is_merge_commit:
+                if em.title is None:
+                    updates["title"] = (
+                        f"PR #{resolved_pr_num} 머지 커밋"
+                        if resolved_pr_num is not None
+                        else "PR 머지 커밋"
+                    )
+                if not em.subtitle:
+                    updates["subtitle"] = "GitHub 자동 병합 커밋"
+                elif "자동 병합" not in em.subtitle:
+                    updates["subtitle"] = f"GitHub 자동 병합 커밋 · {em.subtitle}"[:240]
+            elif (
+                em.object_type is SourceObjectType.COMMIT
+                and not em.is_merge_commit
+                and em.title is None
+                and single_commit_subject_fallback is not None
+            ):
+                updates["title"] = single_commit_subject_fallback
+            updated_evidence.append(em.model_copy(update=updates) if updates else em)
+
+        def _evidence_sort_rank(item: EventSourceRelationItem) -> int:
+            if item.relation_type == "PRIMARY_ANCHOR":
+                return 0
+            if item.object_type is SourceObjectType.COMMIT and not item.is_merge_commit:
+                return 1
+            if item.object_type is SourceObjectType.COMMIT and item.is_merge_commit:
+                return 2
+            return 3
+
+        evidence_memberships = sorted(updated_evidence, key=_evidence_sort_rank)
 
         return WorkEventDetailResponse(
             event_id=event_id,
@@ -1621,17 +1801,38 @@ class PostgresWorkEventsReadService:
                 if isinstance(rev_meta, dict) and rev_meta:
                     anchor_rev_meta_by_obj[oid_s] = dict(rev_meta)
 
-        # 3. Batch MUST_LINK membership source_resource_ids + COMMIT subjects per event (0 extra SQL)
+        # 3. Batch MUST_LINK membership source_resource_ids + COMMIT subjects/counts per event (0 extra SQL)
+        row_pr_ctx_by_event: dict[str, tuple[WorkEventAnchorMode, str, str, int | None]] = {}
+        for r in rows:
+            ev_s = str(r[0])
+            pa_id = str(r[2]) if r[2] is not None else None
+            am = WorkEventAnchorMode(str(r[3]))
+            s_meta = dict(r[10] or {})
+            p_meta = anchor_rev_meta_by_obj.get(pa_id, {}) if pa_id else {}
+            row_pr_ctx_by_event[ev_s] = (
+                am,
+                normalize_commit_sha_for_match(
+                    p_meta.get("merge_commit_sha") or s_meta.get("merge_commit_sha")
+                ),
+                normalize_commit_sha_for_match(
+                    p_meta.get("head_sha") or s_meta.get("head_sha")
+                ),
+                _optional_int(p_meta.get("commit_count"))
+                or _optional_int(s_meta.get("commit_count")),
+            )
+
         must_link_res_sets: dict[str, set[str]] = {}
-        commit_subjects_by_event: dict[str, list[str]] = {}
-        commit_subject_seen: dict[str, set[str]] = {}
+        raw_commits_by_event: dict[str, list[tuple[str, str | None, int | None]]] = {}
         cur.execute(
             """
             SELECT
                 em.event_id::text,
                 so.source_resource_id::text,
                 so.object_type,
-                rev.normalized_metadata ->> 'subject' AS commit_subject
+                so.provider_object_id,
+                rev.normalized_metadata ->> 'subject' AS commit_subject,
+                rev.normalized_metadata ->> 'head_sha' AS commit_head_sha,
+                rev.normalized_metadata ->> 'parent_count' AS commit_parent_count
             FROM public.event_memberships em
             INNER JOIN public.source_objects so
                 ON so.workspace_id = em.workspace_id
@@ -1657,18 +1858,61 @@ class PostgresWorkEventsReadService:
             """,
             (workspace_id, event_ids),
         )
-        for ev_id, res_id, obj_type_raw, raw_subject in cur.fetchall():
+        for ev_id, res_id, obj_type_raw, so_pid, raw_subject, raw_head_sha, raw_parent_cnt in cur.fetchall():
             ev_s = str(ev_id)
             if res_id is not None:
                 must_link_res_sets.setdefault(ev_s, set()).add(str(res_id))
-            if str(obj_type_raw) == SourceObjectType.COMMIT.value and raw_subject:
-                clean_subj = sanitize_single_line_title(raw_subject)
-                if clean_subj:
-                    seen_s = commit_subject_seen.setdefault(ev_s, set())
-                    bucket_s = commit_subjects_by_event.setdefault(ev_s, [])
-                    if clean_subj not in seen_s and len(bucket_s) < 5:
-                        seen_s.add(clean_subj)
-                        bucket_s.append(clean_subj)
+            if str(obj_type_raw) == SourceObjectType.COMMIT.value:
+                c_sha = normalize_commit_sha_for_match(raw_head_sha or so_pid)
+                clean_subj = sanitize_single_line_title(raw_subject) if raw_subject else None
+                raw_commits_by_event.setdefault(ev_s, []).append(
+                    (c_sha, clean_subj, _optional_int(raw_parent_cnt))
+                )
+
+        commit_subjects_by_event: dict[str, list[str]] = {}
+        non_merge_commit_count_by_event: dict[str, int] = {}
+        merge_commit_count_by_event: dict[str, int] = {}
+        total_commit_count_by_event: dict[str, int] = {}
+        for ev_s, commit_entries in raw_commits_by_event.items():
+            am, pr_merge_sha, pr_head_sha, reported_commits = row_pr_ctx_by_event.get(
+                ev_s, (WorkEventAnchorMode.PR, "", "", None)
+            )
+            all_shas = [entry[0] for entry in commit_entries if entry[0]]
+            total_commit_count_by_event[ev_s] = len(commit_entries)
+            non_merge_cnt = 0
+            merge_cnt = 0
+            seen_s: set[str] = set()
+            bucket_s: list[str] = []
+            for c_sha, clean_subj, c_parent_count in commit_entries:
+                is_merge = (
+                    am in (WorkEventAnchorMode.PR, WorkEventAnchorMode.PR_SEGMENT)
+                    and is_redundant_pr_merge_commit(
+                        commit_sha=c_sha,
+                        commit_subject=clean_subj,
+                        pr_merge_sha=pr_merge_sha,
+                        pr_head_sha=pr_head_sha,
+                        all_pr_commit_shas=all_shas,
+                        commit_parent_count=c_parent_count,
+                        reported_pr_commit_count=reported_commits,
+                    )
+                )
+                if is_merge:
+                    merge_cnt += 1
+                    continue
+                non_merge_cnt += 1
+                if (
+                    clean_subj
+                    and not is_merge_pr_commit_subject(clean_subj)
+                    and clean_subj not in seen_s
+                    and len(bucket_s) < 5
+                ):
+                    seen_s.add(clean_subj)
+                    bucket_s.append(clean_subj)
+            if bucket_s:
+                commit_subjects_by_event[ev_s] = bucket_s
+            non_merge_commit_count_by_event[ev_s] = non_merge_cnt
+            merge_commit_count_by_event[ev_s] = merge_cnt
+
         must_link_res_by_event: dict[str, list[str]] = {
             ev_s: sorted(rids) for ev_s, rids in must_link_res_sets.items()
         }
@@ -1955,6 +2199,9 @@ class PostgresWorkEventsReadService:
                 occurred_start_at=occurred_start_at,
                 fallback_rule_title=hist_t,
                 fallback_rule_meta=hist_m or None,
+                matched_commit_count=non_merge_commit_count_by_event.get(event_id),
+                has_redundant_merge_commit=(merge_commit_count_by_event.get(event_id, 0) > 0),
+                total_commit_members=total_commit_count_by_event.get(event_id, 0),
             )
 
             results.append(

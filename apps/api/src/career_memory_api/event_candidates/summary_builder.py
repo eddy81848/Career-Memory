@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -35,6 +35,74 @@ SUMMARY_METADATA_VERSION = 2
 MAX_SUMMARY_LINE_LEN = 240
 _WHITESPACE_RUN_RE = re.compile(r"\s+")
 _EXT_SAFE_RE = re.compile(r"^\.[a-z0-9][a-z0-9_-]{0,14}$")
+
+
+def normalize_commit_sha_for_match(raw: Any) -> str:
+    """Normalize a commit SHA or ``commit:<sha>`` provider_object_id for exact comparison."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip().lower()
+    if cleaned.startswith("commit:"):
+        cleaned = cleaned[7:].strip()
+    return cleaned
+
+
+def is_merge_pr_commit_subject(raw: Any) -> bool:
+    """Return True if a commit subject is GitHub's auto-generated PR merge commit headline."""
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower().startswith("merge pull request #")
+
+
+def is_redundant_pr_merge_commit(
+    *,
+    commit_sha: str | None,
+    commit_subject: str | None,
+    pr_merge_sha: str | None,
+    pr_head_sha: str | None,
+    all_pr_commit_shas: Collection[str],
+    commit_parent_count: int | None = None,
+    reported_pr_commit_count: int | None = None,
+) -> bool:
+    """Identify GitHub's auto-generated merge commit wrapper among a PR's linked COMMITs.
+
+    Preserves squash commits (sole commit on default branch, ``parent_count == 1``) and
+    rebase-merged commits (original ``head_sha`` absent & matched commit count == PR commits)
+    as genuine work commits while flagging ``Merge pull request #N`` wrappers.
+    """
+    if is_merge_pr_commit_subject(commit_subject):
+        return True
+
+    sha = normalize_commit_sha_for_match(commit_sha)
+    merge_sha = normalize_commit_sha_for_match(pr_merge_sha)
+    if not sha or not merge_sha or sha != merge_sha:
+        return False
+
+    head_sha = normalize_commit_sha_for_match(pr_head_sha)
+    if head_sha and merge_sha == head_sha:
+        return False
+
+    if commit_parent_count is not None and commit_parent_count >= 2:
+        return True
+
+    norm_shas = {
+        s
+        for raw_s in all_pr_commit_shas
+        if (s := normalize_commit_sha_for_match(raw_s))
+    }
+    total_commits = len(norm_shas)
+    if total_commits < 2:
+        return False
+
+    if head_sha and head_sha in norm_shas:
+        return True
+    if (
+        reported_pr_commit_count is not None
+        and reported_pr_commit_count >= 1
+        and total_commits == reported_pr_commit_count + 1
+    ):
+        return True
+    return False
 
 
 def _format_utc_iso(ts: datetime | None) -> str | None:
@@ -337,7 +405,11 @@ def build_pr_summary_metadata(
             continue
         first_line = raw_subj.splitlines()[0] if raw_subj.splitlines() else ""
         cleaned_subj = _clean_single_line_text(first_line, max_len=200)
-        if cleaned_subj and cleaned_subj not in seen_subjects:
+        if (
+            cleaned_subj
+            and not is_merge_pr_commit_subject(cleaned_subj)
+            and cleaned_subj not in seen_subjects
+        ):
             seen_subjects.add(cleaned_subj)
             clean_commit_subjects.append(cleaned_subj)
             if len(clean_commit_subjects) >= 5:

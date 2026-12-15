@@ -60,6 +60,7 @@ GITHUB_NORMALIZED_METADATA_ALLOWED_KEYS: frozenset[str] = (
         {
             "title",
             "subject",
+            "parent_count",
             "top_paths",
             "file_extensions",
         }

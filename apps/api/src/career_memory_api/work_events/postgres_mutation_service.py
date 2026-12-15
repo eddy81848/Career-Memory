@@ -1571,6 +1571,8 @@ class PostgresWorkEventMutationService:
                         "opened_at",
                         "merged_at",
                         "file_extensions",
+                        "head_sha",
+                        "merge_commit_sha",
                         "summary_version",
                     ):
                         if shared_meta_key in parent.summary_metadata:

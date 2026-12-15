@@ -313,6 +313,7 @@ function normalizeEvidenceMembership(raw: unknown): EvidenceMembershipItem {
         : typeof obj.created_at === "string"
           ? obj.created_at
           : null,
+    is_merge_commit: Boolean(obj.is_merge_commit),
   };
 }
 

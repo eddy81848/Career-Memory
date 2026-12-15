@@ -57,6 +57,8 @@ from career_memory_api.event_candidates.models import (
 from career_memory_api.event_candidates.summary_builder import (
     build_direct_commit_summary_metadata,
     build_pr_summary_metadata,
+    is_redundant_pr_merge_commit,
+    normalize_commit_sha_for_match,
 )
 from career_memory_api.github_provider.models import sanitize_single_line_title
 from career_memory_api.jobs.postgres_runtime import (
@@ -749,17 +751,42 @@ class PostgresEventCandidateBuilder:
                             all_pr_raw_paths.extend(_as_str_list(c_obj.metadata.get("changed_paths")))
                             all_pr_raw_paths.extend(unit_paths_by_obj.get(c_obj.source_object_id, ()))
 
+                        pr_merge_sha = normalize_commit_sha_for_match(
+                            pr.metadata.get("merge_commit_sha")
+                        )
+                        pr_head_sha = normalize_commit_sha_for_match(pr.metadata.get("head_sha"))
+                        reported_pr_commits = _optional_int(pr.metadata.get("commit_count"))
+                        all_pr_commit_shas = [
+                            normalize_commit_sha_for_match(
+                                c_obj.metadata.get("head_sha") or c_obj.provider_object_id
+                            )
+                            for c_obj in pr_commit_objs
+                        ]
+                        non_merge_pr_commits: list[_SourceObjectSnapshot] = []
                         pr_commit_subjects: list[str] = []
                         seen_pr_commit_subjects: set[str] = set()
                         for c_obj in pr_commit_objs:
+                            c_sha = normalize_commit_sha_for_match(
+                                c_obj.metadata.get("head_sha") or c_obj.provider_object_id
+                            )
                             subj = _extract_first_line_title(
                                 c_obj.metadata.get("subject") or c_obj.metadata.get("title")
                             )
-                            if subj and subj not in seen_pr_commit_subjects:
+                            c_parent_count = _optional_int(c_obj.metadata.get("parent_count"))
+                            if is_redundant_pr_merge_commit(
+                                commit_sha=c_sha,
+                                commit_subject=subj,
+                                pr_merge_sha=pr_merge_sha,
+                                pr_head_sha=pr_head_sha,
+                                all_pr_commit_shas=all_pr_commit_shas,
+                                commit_parent_count=c_parent_count,
+                                reported_pr_commit_count=reported_pr_commits,
+                            ):
+                                continue
+                            non_merge_pr_commits.append(c_obj)
+                            if subj and subj not in seen_pr_commit_subjects and len(pr_commit_subjects) < 5:
                                 seen_pr_commit_subjects.add(subj)
                                 pr_commit_subjects.append(subj)
-                                if len(pr_commit_subjects) >= 5:
-                                    break
 
                         # Build Plan C non-raw C1 summary_metadata
                         pr_summary_meta = build_pr_summary_metadata(
@@ -771,7 +798,7 @@ class PostgresEventCandidateBuilder:
                             labels=labels,
                             linked_issue_count=len(issue_flag_keys),
                             commit_timestamps=pr_commit_timestamps,
-                            matched_commit_count=len(pr_commit_objs),
+                            matched_commit_count=len(non_merge_pr_commits),
                             raw_file_paths=all_pr_raw_paths,
                             commit_subjects=pr_commit_subjects,
                         )

@@ -729,3 +729,314 @@ def test_step1_rewind_preserves_enriched_title_summary_and_surfaces_commit_subje
     assert healed_detail.title == enriched_title
     assert healed_detail.activity_summary is not None
     assert healed_detail.activity_summary.summary_line == enriched_summary_line
+
+
+def test_merge_commit_pr_and_squash_pr_commit_counts_and_is_merge_commit_pg18(
+    pg18_cluster: EphemeralBackfillPg18Cluster,
+) -> None:
+    """PR with GitHub merge commit marks wrapper is_merge_commit=True without dropping provenance,
+    backfills sole legacy commit subject, preserves squash commit as real work, and heals stale counts."""
+    now = datetime(2026, 11, 20, 10, 0, tzinfo=UTC)
+    seed = seed_workspace_repo_and_sync_run(pg18_cluster, default_branch="main")
+    ws_id = seed["workspace_id"]
+    res_id = seed["source_resource_id"]
+    access = _access_for(seed)
+
+    def _seed_source_object_with_rev(
+        cur: Any,
+        *,
+        object_type: str,
+        provider_object_id: str,
+        metadata: dict[str, Any],
+    ) -> str:
+        so_id = str(uuid.uuid4())
+        rev_id = str(uuid.uuid4())
+        cur.execute(
+            """
+            INSERT INTO public.source_objects (
+                id, workspace_id, source_resource_id, object_type,
+                provider_object_id, lifecycle_state
+            )
+            VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, 'ACTIVE')
+            """,
+            (so_id, ws_id, res_id, object_type, provider_object_id),
+        )
+        cur.execute(
+            """
+            INSERT INTO public.source_object_revisions (
+                id, workspace_id, source_object_id, content_hash,
+                hash_policy_version, observed_at, provider_updated_at,
+                normalized_metadata, connector_version, schema_version, is_tombstone
+            )
+            VALUES (%s::uuid, %s::uuid, %s::uuid, %s, 'cm-canon-v1', %s, %s, %s::jsonb, 'gh-1', '1', false)
+            """,
+            (
+                rev_id,
+                ws_id,
+                so_id,
+                "sha256:" + hashlib.sha256(f"{object_type}:{provider_object_id}".encode()).hexdigest(),
+                now,
+                now,
+                json.dumps(metadata),
+            ),
+        )
+        return so_id
+
+    head_sha = "c9634093f56e8ab906332248a89143949c00fb7e"
+    merge_sha = "1343536808df52ffad6a38a271f5a7b9fd9b6647"
+    squash_sha = "e980c1c7a9d47fa184d769ce59a0d6d2f7fc6a8f"
+    squash_orig_head = "2e130fe111111111111111111111111111111111"
+    unenriched_head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    unenriched_merge = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    pr4_title = "feat(m3-t301): implement source-anchored PR & DIRECT_COMMIT candidate builder (#3)"
+    pr4_commit_subj = "feat(m3): implement source-anchored PR/DIRECT_COMMIT event candidate builder (T-301, T-301A)"
+    pr4_ev_id = str(uuid.uuid4())
+    pr110_ev_id = str(uuid.uuid4())
+    pr55_ev_id = str(uuid.uuid4())
+
+    with pg18_cluster.admin_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                # 1. Legacy Merge-Commit PR #4 (1 work commit + 1 GitHub merge commit, legacy commits lack subject)
+                pr4_so = _seed_source_object_with_rev(
+                    cur,
+                    object_type="PR",
+                    provider_object_id="4",
+                    metadata={
+                        "provider_number": 4,
+                        "head_sha": head_sha,
+                        "merge_commit_sha": merge_sha,
+                        "author_login": "eddy81848",
+                        "html_url": "https://github.com/eddy81848/Career-Memory/pull/4",
+                    },
+                )
+                c_head_so = _seed_source_object_with_rev(
+                    cur,
+                    object_type="COMMIT",
+                    provider_object_id=head_sha,
+                    metadata={
+                        "head_sha": head_sha,
+                        "author_login": "eddy81848",
+                        "html_url": f"https://github.com/eddy81848/Career-Memory/commit/{head_sha}",
+                    },
+                )
+                c_merge_so = _seed_source_object_with_rev(
+                    cur,
+                    object_type="COMMIT",
+                    provider_object_id=merge_sha,
+                    metadata={
+                        "head_sha": merge_sha,
+                        "author_login": "eddy81848",
+                        "html_url": f"https://github.com/eddy81848/Career-Memory/commit/{merge_sha}",
+                    },
+                )
+                pr4_meta = {
+                    "activity_kind": "PULL_REQUEST",
+                    "pr_number": 4,
+                    "pr_state": "MERGED",
+                    "head_sha": head_sha,
+                    "merge_commit_sha": merge_sha,
+                    "commit_count": 1,
+                    "changed_files": 9,
+                    "additions": 5077,
+                    "deletions": 0,
+                    "top_paths": ["apps/api"],
+                    "commit_subjects": [pr4_commit_subj],
+                    "html_url": "https://github.com/eddy81848/Career-Memory/pull/4",
+                    "summary_line": "PR #4 · 커밋 1개 · 파일 9개 변경(+5077/−0) · 주요 경로 apps/api",
+                    "summary_version": 2,
+                }
+                cur.execute(
+                    """
+                    INSERT INTO public.work_events (
+                        id, workspace_id, primary_anchor_source_object_id, anchor_mode,
+                        version, title, summary_metadata, status, created_by,
+                        occurred_start_at, occurred_end_at, created_at, updated_at
+                    )
+                    VALUES (%s::uuid, %s::uuid, %s::uuid, 'PR', 1, %s, %s::jsonb, 'CANDIDATE', 'RULE', %s, %s, %s, %s)
+                    """,
+                    (pr4_ev_id, ws_id, pr4_so, pr4_title, json.dumps(pr4_meta), now, now, now, now),
+                )
+                for so_id, rel_type in (
+                    (pr4_so, "PRIMARY_ANCHOR"),
+                    (c_merge_so, "PR_COMMIT"),
+                    (c_head_so, "PR_COMMIT"),
+                ):
+                    cur.execute(
+                        """
+                        INSERT INTO public.event_memberships (
+                            id, workspace_id, event_id, source_object_id,
+                            relation_class, relation_type, origin, status, created_at
+                        )
+                        VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, 'MUST_LINK', %s, 'SOURCE', 'ACTIVE', %s)
+                        """,
+                        (str(uuid.uuid4()), ws_id, pr4_ev_id, so_id, rel_type, now),
+                    )
+
+                # 2. Squash-Merge PR #110 (2 branch commits squashed into 1 main commit = merge_commit_sha)
+                pr110_so = _seed_source_object_with_rev(
+                    cur,
+                    object_type="PR",
+                    provider_object_id="110",
+                    metadata={
+                        "provider_number": 110,
+                        "title": "perf(api,db,web): full-stack latency optimization (#110)",
+                        "head_sha": squash_orig_head,
+                        "merge_commit_sha": squash_sha,
+                        "commit_count": 2,
+                    },
+                )
+                c_squash_so = _seed_source_object_with_rev(
+                    cur,
+                    object_type="COMMIT",
+                    provider_object_id=squash_sha,
+                    metadata={
+                        "head_sha": squash_sha,
+                        "subject": "perf(api,db,web): full-stack latency optimization (#110)",
+                        "parent_count": 1,
+                    },
+                )
+                pr110_meta = {
+                    "activity_kind": "PULL_REQUEST",
+                    "pr_number": 110,
+                    "pr_state": "MERGED",
+                    "head_sha": squash_orig_head,
+                    "merge_commit_sha": squash_sha,
+                    "commit_count": 2,
+                    "summary_line": "PR #110 · 커밋 2개",
+                    "summary_version": 2,
+                }
+                cur.execute(
+                    """
+                    INSERT INTO public.work_events (
+                        id, workspace_id, primary_anchor_source_object_id, anchor_mode,
+                        version, title, summary_metadata, status, created_by,
+                        occurred_start_at, occurred_end_at, created_at, updated_at
+                    )
+                    VALUES (%s::uuid, %s::uuid, %s::uuid, 'PR', 1, %s, %s::jsonb, 'CANDIDATE', 'RULE', %s, %s, %s, %s)
+                    """,
+                    (
+                        pr110_ev_id,
+                        ws_id,
+                        pr110_so,
+                        "perf(api,db,web): full-stack latency optimization (#110)",
+                        json.dumps(pr110_meta),
+                        now,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+                for so_id, rel_type in ((pr110_so, "PRIMARY_ANCHOR"), (c_squash_so, "PR_COMMIT")):
+                    cur.execute(
+                        """
+                        INSERT INTO public.event_memberships (
+                            id, workspace_id, event_id, source_object_id,
+                            relation_class, relation_type, origin, status, created_at
+                        )
+                        VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, 'MUST_LINK', %s, 'SOURCE', 'ACTIVE', %s)
+                        """,
+                        (str(uuid.uuid4()), ws_id, pr110_ev_id, so_id, rel_type, now),
+                    )
+
+                # 3. Unenriched Merge-Commit PR #55 with stale fallback commit_count=2 (including merge commit)
+                pr55_so = _seed_source_object_with_rev(
+                    cur,
+                    object_type="PR",
+                    provider_object_id="55",
+                    metadata={
+                        "provider_number": 55,
+                        "title": "fix(ci): harden workflow (#55)",
+                        "head_sha": unenriched_head,
+                        "merge_commit_sha": unenriched_merge,
+                    },
+                )
+                c55_head_so = _seed_source_object_with_rev(
+                    cur,
+                    object_type="COMMIT",
+                    provider_object_id=unenriched_head,
+                    metadata={"head_sha": unenriched_head, "subject": "fix(ci): pin action sha", "parent_count": 1},
+                )
+                c55_merge_so = _seed_source_object_with_rev(
+                    cur,
+                    object_type="COMMIT",
+                    provider_object_id=unenriched_merge,
+                    metadata={
+                        "head_sha": unenriched_merge,
+                        "subject": "Merge pull request #55 from eddy81848/fix/ci",
+                        "parent_count": 2,
+                    },
+                )
+                pr55_meta = {
+                    "activity_kind": "PULL_REQUEST",
+                    "pr_number": 55,
+                    "head_sha": unenriched_head,
+                    "merge_commit_sha": unenriched_merge,
+                    "commit_count": 2,
+                    "summary_line": "PR #55 · 커밋 2개",
+                }
+                cur.execute(
+                    """
+                    INSERT INTO public.work_events (
+                        id, workspace_id, primary_anchor_source_object_id, anchor_mode,
+                        version, title, summary_metadata, status, created_by,
+                        occurred_start_at, occurred_end_at, created_at, updated_at
+                    )
+                    VALUES (%s::uuid, %s::uuid, %s::uuid, 'PR', 1, %s, %s::jsonb, 'CANDIDATE', 'RULE', %s, %s, %s, %s)
+                    """,
+                    (pr55_ev_id, ws_id, pr55_so, "fix(ci): harden workflow (#55)", json.dumps(pr55_meta), now, now, now, now),
+                )
+                for so_id, rel_type in (
+                    (pr55_so, "PRIMARY_ANCHOR"),
+                    (c55_merge_so, "PR_COMMIT"),
+                    (c55_head_so, "PR_COMMIT"),
+                ):
+                    cur.execute(
+                        """
+                        INSERT INTO public.event_memberships (
+                            id, workspace_id, event_id, source_object_id,
+                            relation_class, relation_type, origin, status, created_at
+                        )
+                        VALUES (%s::uuid, %s::uuid, %s::uuid, %s::uuid, 'MUST_LINK', %s, 'SOURCE', 'ACTIVE', %s)
+                        """,
+                        (str(uuid.uuid4()), ws_id, pr55_ev_id, so_id, rel_type, now),
+                    )
+
+    read_svc = PostgresWorkEventsReadService(api_connection_factory=pg18_cluster.api_connection)
+
+    # Verify PR #4 detail: 3 MUST_LINK items preserved, ordered [PR, work commit, merge commit]
+    d4 = read_svc.get_work_event_detail(access, event_id=pr4_ev_id)
+    assert d4.evidence_count == 3
+    assert d4.activity_summary is not None
+    assert d4.activity_summary.commit_count == 1
+    assert [m.provider_object_id for m in d4.evidence_memberships] == ["4", head_sha, merge_sha]
+    work_rel = d4.evidence_memberships[1]
+    merge_rel = d4.evidence_memberships[2]
+    assert work_rel.is_merge_commit is False
+    assert work_rel.title == pr4_commit_subj
+    assert merge_rel.is_merge_commit is True
+    assert merge_rel.title == "PR #4 머지 커밋"
+    assert merge_rel.subtitle is not None and "GitHub 자동 병합 커밋" in merge_rel.subtitle
+
+    # Verify PR #110 squash detail: sole squashed commit stays is_merge_commit=False, commit_count=2
+    d110 = read_svc.get_work_event_detail(access, event_id=pr110_ev_id)
+    assert d110.activity_summary is not None
+    assert d110.activity_summary.commit_count == 2
+    squash_rel = next(m for m in d110.evidence_memberships if m.object_type is SourceObjectType.COMMIT)
+    assert squash_rel.is_merge_commit is False
+
+    # Verify unenriched PR #55 heals stale commit_count=2 -> 1 & excludes merge subject in list AND detail
+    listed = read_svc.list_work_events(access, source_resource_id=res_id, limit=20)
+    by_id = {it.event_id: it for it in listed.items}
+    it55 = by_id[pr55_ev_id]
+    assert it55.activity_summary is not None
+    assert it55.activity_summary.commit_count == 1
+    assert it55.activity_summary.summary_line == "PR #55 · 커밋 1개"
+    assert it55.activity_summary.commit_subjects == ["fix(ci): pin action sha"]
+
+    d55 = read_svc.get_work_event_detail(access, event_id=pr55_ev_id)
+    assert d55.activity_summary is not None
+    assert d55.activity_summary.commit_count == 1
+    assert d55.activity_summary.summary_line == "PR #55 · 커밋 1개"
+    assert d55.activity_summary.commit_subjects == ["fix(ci): pin action sha"]

@@ -383,6 +383,8 @@ def _build_commit_metadata_dict(
     file_paths = _extract_file_paths_from_entries(files_raw)
     changed_files_count = len(file_paths) if isinstance(files_raw, list) else None
     top_paths, file_extensions = aggregate_changed_paths(file_paths) if file_paths else ([], [])
+    parents_raw = item.get("parents")
+    parent_count = len(parents_raw) if isinstance(parents_raw, list) and len(parents_raw) > 0 else None
 
     html_url = sanitize_github_html_url(item.get("html_url")) or (
         item.get("html_url") if isinstance(item.get("html_url"), str) else None
@@ -392,6 +394,7 @@ def _build_commit_metadata_dict(
         {
             "head_sha": sha,
             "subject": subject,
+            "parent_count": parent_count,
             "author_external_id": author_id,
             "author_login": author_login,
             "committer_external_id": committer_id,

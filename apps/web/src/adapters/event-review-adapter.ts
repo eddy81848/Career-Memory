@@ -118,6 +118,26 @@ export interface RevokeEventConstraintsResponse {
   already_revoked_constraint_ids: string[];
 }
 
+export interface RewindPipelineInput {
+  source_resource_id: string;
+  target_step: 1 | 2 | 3;
+  reason?: string;
+  idempotency_key?: string;
+}
+
+export interface RewindPipelineResponse {
+  source_resource_id: string;
+  target_step: 1 | 2 | 3;
+  rewind_timestamp: string;
+  reset_work_events_count: number;
+  superseded_composite_count: number;
+  superseded_segment_count: number;
+  revoked_constraints_count: number;
+  superseded_facts_count: number;
+  superseded_claims_count: number;
+  invalidated_exports_count: number;
+}
+
 export interface EventReviewAdapter {
   listWorkEvents(
     query?: ListWorkEventsQuery
@@ -171,6 +191,11 @@ export interface EventReviewAdapter {
   revokeEventConstraints?(
     input: RevokeEventConstraintsInput
   ): Promise<EventReviewResult<RevokeEventConstraintsResponse>>;
+
+  /** ER-012 non-destructive fresh-start rewind of downstream artifacts after target_step -> POST /v1/work-events/actions/rewind-pipeline */
+  rewindPipeline?(
+    input: RewindPipelineInput
+  ): Promise<EventReviewResult<RewindPipelineResponse>>;
 }
 
 export interface EventReviewHarnessControls {

@@ -793,8 +793,17 @@ export function ProfileSettingsModal({
                   onClick={onSignOut}
                   data-testid="settings-signout-btn"
                 >
-                  <LogOut className="ui-icon-xs" aria-hidden="true" />
-                  로그아웃
+                  {busySignOut ? (
+                    <>
+                      <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                      로그아웃 중...
+                    </>
+                  ) : (
+                    <>
+                      <LogOut className="ui-icon-xs" aria-hidden="true" />
+                      로그아웃
+                    </>
+                  )}
                 </Button>
               </div>
             </div>
@@ -942,8 +951,20 @@ export function ProfileSettingsModal({
                       }}
                       data-testid="llm-disconnect-btn"
                     >
-                      <Unlink className="ui-icon-xs" aria-hidden="true" />
-                      연결 해제
+                      {disconnecting ? (
+                        <>
+                          <Loader2
+                            className="ui-icon-xs ui-spin"
+                            aria-hidden="true"
+                          />
+                          해제 중...
+                        </>
+                      ) : (
+                        <>
+                          <Unlink className="ui-icon-xs" aria-hidden="true" />
+                          연결 해제
+                        </>
+                      )}
                     </Button>
                     <div className="cm-inline-actions">
                       <Button

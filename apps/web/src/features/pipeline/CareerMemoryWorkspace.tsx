@@ -8,6 +8,7 @@ import {
   FolderKanban,
   Info,
   KeyRound,
+  Loader2,
   Plus,
   Search,
   X,
@@ -57,6 +58,7 @@ import {
   type ExportFileFormat,
   type ExportPolicyMode,
   type ExportReceipt,
+  type PendingMutationState,
   type PipelineRuntimeMode,
   type ProposalItem,
   type RepositoryCandidate,
@@ -116,7 +118,9 @@ export function CareerMemoryWorkspace({
   );
 
   const [hydrated, setHydrated] = useState(false);
-  const [busyAction, setBusyAction] = useState(false);
+  const [pendingMutation, setPendingMutation] =
+    useState<PendingMutationState | null>(null);
+  const busyAction = pendingMutation !== null;
   const [settingsModal, setSettingsModal] = useState<{
     open: boolean;
     tab: SettingsTabId;
@@ -149,6 +153,9 @@ export function CareerMemoryWorkspace({
   });
 
   const [generatingMissing, setGeneratingMissing] = useState(false);
+  const [generatingMissingLabel, setGeneratingMissingLabel] = useState<string | null>(
+    null
+  );
   const [bulkRegenerateState, setBulkRegenerateState] = useState<{
     active: boolean;
     completed: number;
@@ -183,7 +190,10 @@ export function CareerMemoryWorkspace({
       const controller = new AbortController();
       hydrateAbortRef.current = controller;
 
-      setBusyAction(true);
+      setPendingMutation({
+        kind: "auth:signin",
+        label: "워크스페이스 세션을 확인하는 중...",
+      });
       try {
         const result = await adapter.hydrate({
           routePath: effectiveRoutePath,
@@ -245,7 +255,7 @@ export function CareerMemoryWorkspace({
       } finally {
         if (hydrateReqIdRef.current === reqId) {
           setHydrated(true);
-          setBusyAction(false);
+          setPendingMutation(null);
         }
       }
     },
@@ -317,7 +327,10 @@ export function CareerMemoryWorkspace({
   // =========================================================================
   const handleDemoSignIn = async () => {
     markMutated();
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "auth:signin",
+      label: "GitHub 계정 인증 중...",
+    });
     try {
       const res = await adapter.signInAndConnectGitHub();
       dispatch({
@@ -341,7 +354,7 @@ export function CareerMemoryWorkspace({
         },
       });
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -354,7 +367,10 @@ export function CareerMemoryWorkspace({
     factReqIdRef.current += 1;
     setEvidenceModal({ open: false, proposal: null, evidence: null, loading: false });
     setFactDrawer({ open: false, proposal: null, facts: [], loading: false, error: null });
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "auth:signout",
+      label: "안전하게 로그아웃하는 중...",
+    });
     try {
       await adapter.signOut(state.csrfToken);
       setSettingsModal({ open: false, tab: "profile" });
@@ -371,7 +387,7 @@ export function CareerMemoryWorkspace({
         },
       });
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -637,6 +653,9 @@ export function CareerMemoryWorkspace({
         return;
       }
 
+      if (targetProjectId) {
+        forceRegenerateProjectsRef.current.delete(targetProjectId);
+      }
       dispatch({
         type: "COMPLETE_ANALYSIS",
         projectId: targetProjectId,
@@ -718,6 +737,9 @@ export function CareerMemoryWorkspace({
         fromRemembered.length > 0 ? fromRemembered : fallbackConfirmed;
       if (targets.length > 0) {
         await executeClaimGeneration(activeProject.lockedRepository, targets, {
+          forceRegenerate: forceRegenerateProjectsRef.current.has(
+            activeProject.id
+          ),
           projectId: activeProject.id,
         });
         return;
@@ -736,54 +758,96 @@ export function CareerMemoryWorkspace({
     const shouldAutoAnalyze = Boolean(state.pendingRollback?.autoStartReanalysis);
     const locked = activeProject?.lockedRepository ?? null;
     const projectId = activeProject?.id;
-    if ((targetStep === 1 || targetStep === 2) && projectId) {
-      forceRegenerateProjectsRef.current.add(projectId);
-    }
+    if (!targetStep || targetStep === 4) return;
 
-    // Persist rollback step & PostgreSQL-clock watermarks to HttpOnly BFF cookie BEFORE mutating UI
-    // so reloading immediately after rollback stays on the rewound step instead of jumping back!
+    const rollbackProgressLabel =
+      targetStep === 1
+        ? "Step 1부터 다시 분석할 수 있도록 기존 Step 2~4 작업 내용을 초기화하는 중..."
+        : targetStep === 2
+          ? "Step 2부터 다시 정리할 수 있도록 기존 사실·AI 제안·내보내기를 초기화하는 중..."
+          : "Step 3부터 다시 검토할 수 있도록 기존 최종 결과물·내보내기를 초기화하는 중...";
+
     let syncErr: string | undefined;
-    if (locked && targetStep && adapter.syncPipelineState) {
-      setBusyAction(true);
+    let explicitWatermarkIso: string | null = null;
+    if (locked) {
+      setPendingMutation({
+        kind: "rollback:confirm",
+        label: rollbackProgressLabel,
+      });
       try {
-        const syncRes = await adapter.syncPipelineState({
-          repoId: locked.repoId,
-          step: targetStep,
-          forceRegenerate: targetStep <= 2,
-          watermarkAction:
-            targetStep <= 2 ? "snapshot_all" : "snapshot_exports",
-          activeRepoId: locked.repoId,
-        });
-        if (!syncRes.ok) {
-          syncErr = syncRes.error;
+        if (adapter.rewindPipeline) {
+          const rewindRes = await adapter.rewindPipeline({
+            repoId: locked.repoId,
+            targetStep,
+            reason: `User rewound pipeline to Step ${targetStep}`,
+          });
+          if (!rewindRes.ok) {
+            dispatch({ type: "CANCEL_ROLLBACK" });
+            dispatch({
+              type: "SET_BANNER",
+              notice: {
+                tone: "danger",
+                message:
+                  rewindRes.error ??
+                  `Step ${targetStep}로 되돌리는 중 서버 초기화에 실패했습니다. 다시 시도해 주세요.`,
+              },
+            });
+            return;
+          }
+          explicitWatermarkIso = rewindRes.rewindTimestamp ?? null;
+        }
+
+        if ((targetStep === 1 || targetStep === 2) && projectId) {
+          forceRegenerateProjectsRef.current.add(projectId);
+        }
+
+        if (adapter.syncPipelineState) {
+          const syncRes = await adapter.syncPipelineState({
+            repoId: locked.repoId,
+            step: targetStep,
+            forceRegenerate: targetStep <= 2,
+            watermarkAction:
+              targetStep <= 2 ? "snapshot_all" : "snapshot_exports",
+            explicitWatermarkIso,
+            activeRepoId: locked.repoId,
+          });
+          if (!syncRes.ok) {
+            syncErr = syncRes.error;
+          }
+        }
+
+        dispatch({ type: "CONFIRM_ROLLBACK" });
+        if (syncErr) {
+          dispatch({
+            type: "SET_BANNER",
+            notice: {
+              tone: "warning",
+              message: `현재 화면은 Step ${targetStep}로 되돌렸으나 새로고침 복원 상태 저장에 실패했습니다 (${syncErr}).`,
+            },
+          });
+        }
+
+        // When rewinding to Step 2 in Hosted/Live mode, refresh WorkEvents from server so Step 3 exclusions/edits are in sync.
+        if (targetStep === 2 && mode !== "demo" && adapter.refreshWorkEventsSafe) {
+          setPendingMutation({
+            kind: "rollback:confirm",
+            label: "작업 단위 목록을 최신 서버 상태로 불러오는 중...",
+          });
+          const refRes = await adapter.refreshWorkEventsSafe(locked.repoId);
+          if (refRes.ok && refRes.workEvents) {
+            dispatch({
+              type: "SET_WORK_EVENTS",
+              projectId,
+              workEvents: refRes.workEvents,
+              clearSelection: true,
+            });
+          }
         }
       } finally {
-        setBusyAction(false);
+        setPendingMutation(null);
       }
-    }
-
-    dispatch({ type: "CONFIRM_ROLLBACK" });
-    if (syncErr) {
-      dispatch({
-        type: "SET_BANNER",
-        notice: {
-          tone: "warning",
-          message: `현재 화면은 Step ${targetStep}로 되돌렸으나 새로고침 복원 상태 저장에 실패했습니다 (${syncErr}).`,
-        },
-      });
-    }
-
-    // When rewinding to Step 2 in Hosted/Live mode, refresh WorkEvents from server so Step 3 exclusions/edits are in sync.
-    if (targetStep === 2 && locked && mode !== "demo" && adapter.refreshWorkEventsSafe) {
-      const refRes = await adapter.refreshWorkEventsSafe(locked.repoId);
-      if (refRes.ok && refRes.workEvents) {
-        dispatch({
-          type: "SET_WORK_EVENTS",
-          projectId,
-          workEvents: refRes.workEvents,
-          clearSelection: true,
-        });
-      }
+    } else {
+      dispatch({ type: "CONFIRM_ROLLBACK" });
     }
 
     if (targetStep === 1 && shouldAutoAnalyze && locked) {
@@ -794,13 +858,42 @@ export function CareerMemoryWorkspace({
   // =========================================================================
   // Step 2: Work Event Curation (Notion Event Inbox: Keep/Edit/Split/Merge/Dissolve/Exclude)
   // =========================================================================
-  const handleConfirmWorkEvents = async (events: WorkEventSummaryItem[]) => {
+  const handleConfirmWorkEvents = async (
+    events: WorkEventSummaryItem[],
+    options?: { confirmAll?: boolean }
+  ) => {
     markMutated();
     if (events.length === 0) return;
     const targetProjectId = activeProject?.id;
-    setBusyAction(true);
+    const isSingle = events.length === 1 && !options?.confirmAll;
+    const kind = options?.confirmAll ? "events:confirm-all" : "events:confirm";
+    setPendingMutation({
+      kind,
+      targetId: isSingle ? events[0].event_id : undefined,
+      label: isSingle
+        ? "작업 단위를 확정하는 중..."
+        : `작업 단위 ${events.length}건 확정 처리 중...`,
+      completed: 0,
+      total: events.length,
+    });
     try {
-      const res = await adapter.confirmWorkEvents(events);
+      const res = await adapter.confirmWorkEvents(events, {
+        onProgress: (completed, total) => {
+          setPendingMutation((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  completed,
+                  total,
+                  label:
+                    total > 1
+                      ? `작업 단위 ${total}건 확정 처리 중 (${completed}/${total})...`
+                      : "작업 단위를 확정하는 중...",
+                }
+              : prev
+          );
+        },
+      });
       if (res.workEvents) {
         dispatch({
           type: "SET_WORK_EVENTS",
@@ -827,7 +920,7 @@ export function CareerMemoryWorkspace({
         });
       }
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -835,9 +928,34 @@ export function CareerMemoryWorkspace({
     markMutated();
     if (events.length === 0) return;
     const targetProjectId = activeProject?.id;
-    setBusyAction(true);
+    const isSingle = events.length === 1;
+    setPendingMutation({
+      kind: "events:exclude",
+      targetId: isSingle ? events[0].event_id : undefined,
+      label: isSingle
+        ? "작업 단위를 제외 처리하는 중..."
+        : `작업 단위 ${events.length}건 제외 처리 중 (0/${events.length})...`,
+      completed: 0,
+      total: events.length,
+    });
     try {
-      const res = await adapter.excludeWorkEvents(events);
+      const res = await adapter.excludeWorkEvents(events, {
+        onProgress: (completed, total) => {
+          setPendingMutation((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  completed,
+                  total,
+                  label:
+                    total > 1
+                      ? `작업 단위 제외 처리 중 (${completed}/${total})...`
+                      : "작업 단위를 제외 처리하는 중...",
+                }
+              : prev
+          );
+        },
+      });
       if (res.workEvents) {
         dispatch({
           type: "SET_WORK_EVENTS",
@@ -864,7 +982,7 @@ export function CareerMemoryWorkspace({
         });
       }
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -872,9 +990,34 @@ export function CareerMemoryWorkspace({
     markMutated();
     if (events.length === 0) return;
     const targetProjectId = activeProject?.id;
-    setBusyAction(true);
+    const isSingle = events.length === 1;
+    setPendingMutation({
+      kind: "events:restore",
+      targetId: isSingle ? events[0].event_id : undefined,
+      label: isSingle
+        ? "제외된 작업 단위를 복원하는 중..."
+        : `작업 단위 ${events.length}건 복원 처리 중 (0/${events.length})...`,
+      completed: 0,
+      total: events.length,
+    });
     try {
-      const res = await adapter.restoreWorkEvents(events);
+      const res = await adapter.restoreWorkEvents(events, {
+        onProgress: (completed, total) => {
+          setPendingMutation((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  completed,
+                  total,
+                  label:
+                    total > 1
+                      ? `작업 단위 복원 처리 중 (${completed}/${total})...`
+                      : "제외된 작업 단위를 복원하는 중...",
+                }
+              : prev
+          );
+        },
+      });
       if (res.workEvents) {
         dispatch({
           type: "SET_WORK_EVENTS",
@@ -901,7 +1044,7 @@ export function CareerMemoryWorkspace({
         });
       }
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -918,7 +1061,11 @@ export function CareerMemoryWorkspace({
   }> => {
     markMutated();
     const targetProjectId = activeProject?.id;
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "events:edit",
+      targetId: input.event.event_id,
+      label: "작업 단위 수정 내용을 저장하는 중...",
+    });
     try {
       const res = await adapter.editWorkEvent(input);
       if (res.workEvents) {
@@ -947,7 +1094,7 @@ export function CareerMemoryWorkspace({
       }
       return { ok: res.ok, detail: res.detail, error: res.error };
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -963,7 +1110,12 @@ export function CareerMemoryWorkspace({
   }> => {
     markMutated();
     const targetProjectId = activeProject?.id;
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "events:merge",
+      label: input.revokeCannotLinkConstraintIds?.length
+        ? `분리 제약을 해제하고 ${input.members.length}개 작업을 병합하는 중...`
+        : `${input.members.length}개 작업을 하나로 병합(USER_COMPOSITE)하는 중...`,
+    });
     try {
       const res = await adapter.mergeWorkEvents(input);
       if (res.ok && res.workEvents) {
@@ -1006,7 +1158,7 @@ export function CareerMemoryWorkspace({
         cannotLinkConflicts: res.cannotLinkConflicts,
       };
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -1015,7 +1167,11 @@ export function CareerMemoryWorkspace({
   ): Promise<{ ok: boolean; error?: string }> => {
     markMutated();
     const targetProjectId = activeProject?.id;
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "events:dissolve",
+      targetId: event.event_id,
+      label: "병합된 작업을 해제하고 원래 작업 단위로 복원하는 중...",
+    });
     try {
       const res = await adapter.dissolveWorkEvent({ event });
       if (res.ok && res.workEvents) {
@@ -1048,7 +1204,7 @@ export function CareerMemoryWorkspace({
       }
       return { ok: false, error: errMsg };
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -1059,7 +1215,11 @@ export function CareerMemoryWorkspace({
   }): Promise<{ ok: boolean; error?: string }> => {
     markMutated();
     const targetProjectId = activeProject?.id;
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "events:split",
+      targetId: input.event.event_id,
+      label: `작업 단위를 ${input.partitions.length}개 범위로 분할하는 중...`,
+    });
     try {
       const res = await adapter.splitWorkEvent(input);
       if (res.ok && res.workEvents) {
@@ -1095,14 +1255,17 @@ export function CareerMemoryWorkspace({
       }
       return { ok: false, error: errMsg };
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
   const handleRefreshWorkEvents = async () => {
     if (!activeProject?.lockedRepository) return;
     const targetProjectId = activeProject.id;
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "events:refresh",
+      label: "최신 작업 단위 목록을 서버에서 불러오는 중...",
+    });
     try {
       if (adapter.refreshWorkEventsSafe) {
         const res = await adapter.refreshWorkEventsSafe(
@@ -1142,7 +1305,7 @@ export function CareerMemoryWorkspace({
         });
       }
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -1154,7 +1317,6 @@ export function CareerMemoryWorkspace({
     const forceRegenerate = forceRegenerateProjectsRef.current.has(
       activeProject.id
     );
-    forceRegenerateProjectsRef.current.delete(activeProject.id);
     await executeClaimGeneration(
       activeProject.lockedRepository,
       confirmedEvents,
@@ -1217,6 +1379,9 @@ export function CareerMemoryWorkspace({
     analysisAbortRef.current = controller;
 
     setGeneratingMissing(true);
+    setGeneratingMissingLabel(
+      `미생성 항목 ${targetEvents.length}건 AI 문장 생성 중...`
+    );
     try {
       const res = await adapter.generateClaimsForEvents({
         repository: activeProject.lockedRepository,
@@ -1224,7 +1389,12 @@ export function CareerMemoryWorkspace({
         llm: state.llm,
         forceRegenerate: true,
         signal: controller.signal,
-        onProgress: () => {},
+        onProgress: (patch) => {
+          if (controller.signal.aborted) return;
+          if (patch.currentMessage) {
+            setGeneratingMissingLabel(patch.currentMessage);
+          }
+        },
       });
       if (controller.signal.aborted) return;
       if (res.proposals.length > 0) {
@@ -1261,6 +1431,7 @@ export function CareerMemoryWorkspace({
       });
     } finally {
       setGeneratingMissing(false);
+      setGeneratingMissingLabel(null);
     }
   };
 
@@ -1518,7 +1689,11 @@ export function CareerMemoryWorkspace({
       return;
     }
 
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "proposals:confirm",
+      targetId: proposalId,
+      label: "선택한 성과 문장을 컨펌하는 중...",
+    });
     try {
       const res = await adapter.confirmProposals([target]);
       const updated = res.updatedItems ?? [];
@@ -1540,7 +1715,7 @@ export function CareerMemoryWorkspace({
         });
       }
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -1584,10 +1759,27 @@ export function CareerMemoryWorkspace({
       return;
     }
 
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "proposals:confirm-all",
+      label: `원문 검증 ${eligible.length}건 일괄 컨펌 중 (0/${eligible.length})...`,
+      completed: 0,
+      total: eligible.length,
+    });
     try {
       const res = await adapter.confirmProposals(eligible, {
         acknowledgeUserConfirmed: false,
+        onProgress: (completed, total) => {
+          setPendingMutation((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  completed,
+                  total,
+                  label: `원문 검증 ${total}건 일괄 컨펌 중 (${completed}/${total})...`,
+                }
+              : prev
+          );
+        },
       });
       const updated = res.updatedItems ?? [];
       const failedCount = res.failedItems?.length ?? 0;
@@ -1627,7 +1819,7 @@ export function CareerMemoryWorkspace({
         bannerNotice: notice,
       });
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -1665,9 +1857,27 @@ export function CareerMemoryWorkspace({
       return;
     }
 
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "proposals:confirm",
+      label: `선택한 ${eligibleTargets.length}건 일괄 컨펌 중 (0/${eligibleTargets.length})...`,
+      completed: 0,
+      total: eligibleTargets.length,
+    });
     try {
-      const res = await adapter.confirmProposals(eligibleTargets);
+      const res = await adapter.confirmProposals(eligibleTargets, {
+        onProgress: (completed, total) => {
+          setPendingMutation((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  completed,
+                  total,
+                  label: `선택한 ${total}건 일괄 컨펌 중 (${completed}/${total})...`,
+                }
+              : prev
+          );
+        },
+      });
       const updated = res.updatedItems ?? [];
       const failedCount = res.failedItems?.length ?? 0;
       const hasError = !res.ok || failedCount > 0;
@@ -1707,7 +1917,7 @@ export function CareerMemoryWorkspace({
         bannerNotice: notice,
       });
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -1722,7 +1932,11 @@ export function CareerMemoryWorkspace({
       return;
     }
 
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "proposals:exclude",
+      targetId: proposalId,
+      label: "성과 문장을 제외 처리하는 중...",
+    });
     try {
       const res = await adapter.excludeProposals([target]);
       const updated = res.updatedItems ?? [];
@@ -1744,7 +1958,7 @@ export function CareerMemoryWorkspace({
         });
       }
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -1763,9 +1977,27 @@ export function CareerMemoryWorkspace({
       return;
     }
 
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "proposals:exclude",
+      label: `선택한 ${targets.length}건 제외 처리 중 (0/${targets.length})...`,
+      completed: 0,
+      total: targets.length,
+    });
     try {
-      const res = await adapter.excludeProposals(targets);
+      const res = await adapter.excludeProposals(targets, {
+        onProgress: (completed, total) => {
+          setPendingMutation((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  completed,
+                  total,
+                  label: `선택한 ${total}건 제외 처리 중 (${completed}/${total})...`,
+                }
+              : prev
+          );
+        },
+      });
       const updated = res.updatedItems ?? [];
       const failedCount = res.failedItems?.length ?? 0;
       const hasError = !res.ok || failedCount > 0;
@@ -1789,7 +2021,7 @@ export function CareerMemoryWorkspace({
             },
       });
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -1803,7 +2035,11 @@ export function CareerMemoryWorkspace({
       return;
     }
 
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "proposals:restore",
+      targetId: proposalId,
+      label: "제외된 항목을 검토 대기 상태로 복원하는 중...",
+    });
     try {
       const res = await adapter.restoreProposal(target);
       if (!res.ok) {
@@ -1836,7 +2072,7 @@ export function CareerMemoryWorkspace({
         },
       });
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -1857,7 +2093,13 @@ export function CareerMemoryWorkspace({
       return { ok: true };
     }
     const shouldReApprove = target.status === "confirmed";
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "proposals:edit",
+      targetId: proposalId,
+      label: shouldReApprove
+        ? "수정한 문장의 근거를 재검증하고 재승인하는 중..."
+        : "수정한 문장을 저장하고 원문 근거를 재검증하는 중...",
+    });
     try {
       const res = await adapter.editProposal(target, trimmed, {
         reApproveIfConfirmed: shouldReApprove,
@@ -1915,7 +2157,7 @@ export function CareerMemoryWorkspace({
       }
       return { ok: true };
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -1935,7 +2177,11 @@ export function CareerMemoryWorkspace({
       return;
     }
     const shouldReApprove = target.status === "confirmed";
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "proposals:undo",
+      targetId: proposalId,
+      label: "이전 성과 문장으로 되돌리고 근거를 재검증하는 중...",
+    });
     try {
       const res = await adapter.editProposal(target, lastSnapshot.text, {
         reApproveIfConfirmed: shouldReApprove,
@@ -1961,7 +2207,7 @@ export function CareerMemoryWorkspace({
         approvable: res.approvable,
       });
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -2282,38 +2528,46 @@ export function CareerMemoryWorkspace({
     if (!activeProject) return;
     const policy =
       requestedPolicy ?? computeExportPolicyForProposals(activeProject.proposals);
-    const res = await adapter.createExport({
-      project: activeProject,
-      format,
-      policy,
+    setPendingMutation({
+      kind: "export:create",
+      label: `${format} Zero-Quote 내보내기 파일을 생성하고 검증하는 중...`,
     });
-    if (!res.ok || !res.receipt) {
+    try {
+      const res = await adapter.createExport({
+        project: activeProject,
+        format,
+        policy,
+      });
+      if (!res.ok || !res.receipt) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "danger",
+            message: res.error ?? "내보내기 생성에 실패했습니다.",
+          },
+        });
+        return;
+      }
+      dispatch({ type: "ADD_EXPORT_RECEIPT", receipt: res.receipt });
+      const repoSlug = (activeProject.lockedRepository?.name ?? "career-memory")
+        .replace(/[^a-zA-Z0-9_-]/g, "-");
+      triggerFileDownload(
+        `${repoSlug}-career-memory.${format === "JSON" ? "json" : "md"}`,
+        res.receipt.renderedContent,
+        format === "JSON"
+          ? "application/json;charset=utf-8"
+          : "text/markdown;charset=utf-8"
+      );
       dispatch({
         type: "SET_BANNER",
         notice: {
-          tone: "danger",
-          message: res.error ?? "내보내기 생성에 실패했습니다.",
+          tone: "success",
+          message: `${format} Zero-Quote 내보내기가 완료되었습니다 (${res.receipt.claimCount}건 포함).`,
         },
       });
-      return;
+    } finally {
+      setPendingMutation(null);
     }
-    dispatch({ type: "ADD_EXPORT_RECEIPT", receipt: res.receipt });
-    const repoSlug = (activeProject.lockedRepository?.name ?? "career-memory")
-      .replace(/[^a-zA-Z0-9_-]/g, "-");
-    triggerFileDownload(
-      `${repoSlug}-career-memory.${format === "JSON" ? "json" : "md"}`,
-      res.receipt.renderedContent,
-      format === "JSON"
-        ? "application/json;charset=utf-8"
-        : "text/markdown;charset=utf-8"
-    );
-    dispatch({
-      type: "SET_BANNER",
-      notice: {
-        tone: "success",
-        message: `${format} Zero-Quote 내보내기가 완료되었습니다 (${res.receipt.claimCount}건 포함).`,
-      },
-    });
   };
 
   const handleDownloadExport = async (receipt: ExportReceipt) => {
@@ -2331,7 +2585,11 @@ export function CareerMemoryWorkspace({
       return;
     }
     if (!adapter.downloadExport) return;
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "export:download",
+      targetId: receipt.exportId,
+      label: `내보내기 파일(${receipt.format})을 다시 내려받는 중...`,
+    });
     try {
       const res = await adapter.downloadExport(receipt.exportId);
       if (!res.ok || !res.renderedContent) {
@@ -2359,7 +2617,7 @@ export function CareerMemoryWorkspace({
           : "text/markdown;charset=utf-8"
       );
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -2369,7 +2627,11 @@ export function CareerMemoryWorkspace({
       dispatch({ type: "REMOVE_EXPORT_RECEIPT", exportId });
       return;
     }
-    setBusyAction(true);
+    setPendingMutation({
+      kind: "export:delete",
+      targetId: exportId,
+      label: "내보내기 이력을 삭제하는 중...",
+    });
     try {
       const res = await adapter.deleteExport(exportId);
       if (!res.ok) {
@@ -2391,7 +2653,7 @@ export function CareerMemoryWorkspace({
         },
       });
     } finally {
-      setBusyAction(false);
+      setPendingMutation(null);
     }
   };
 
@@ -2585,33 +2847,109 @@ export function CareerMemoryWorkspace({
         ) : null}
 
         <main id="cm-main-canvas" className="cm-canvas-wrap">
-          {state.bannerNotice ? (
-            <div
-              className={`cm-banner cm-banner--${state.bannerNotice.tone}`}
-              role="status"
-              data-testid="workspace-banner"
-            >
-              <div className="cm-banner__left">
-                {state.bannerNotice.tone === "success" ? (
-                  <CheckCircle2 className="ui-icon-sm" aria-hidden="true" />
-                ) : state.bannerNotice.tone === "danger" ||
-                  state.bannerNotice.tone === "warning" ? (
-                  <AlertCircle className="ui-icon-sm" aria-hidden="true" />
-                ) : (
-                  <Info className="ui-icon-sm" aria-hidden="true" />
-                )}
-                <span>{state.bannerNotice.message}</span>
-              </div>
-              <button
-                type="button"
-                className="cm-banner__close"
-                aria-label="알림 닫기"
-                onClick={() => dispatch({ type: "SET_BANNER", notice: null })}
-              >
-                <X className="ui-icon-xs" aria-hidden="true" />
-              </button>
-            </div>
-          ) : null}
+          {(() => {
+            const activeProgress: PendingMutationState | null =
+              pendingMutation ??
+              (bulkRegenerateState?.active
+                ? {
+                    kind: "proposals:regenerate-bulk",
+                    label: `선택 항목 AI 재생성 중 (${bulkRegenerateState.completed}/${bulkRegenerateState.total})...`,
+                    completed: bulkRegenerateState.completed,
+                    total: bulkRegenerateState.total,
+                  }
+                : generatingMissing
+                  ? {
+                      kind: "proposals:generate-missing",
+                      label:
+                        generatingMissingLabel ??
+                        "미생성 항목 AI 문장을 생성하는 중...",
+                    }
+                  : null);
+
+            if (activeProgress) {
+              const hasBar =
+                typeof activeProgress.total === "number" &&
+                activeProgress.total > 1 &&
+                typeof activeProgress.completed === "number";
+              const pct = hasBar
+                ? Math.min(
+                    100,
+                    Math.max(
+                      4,
+                      Math.round(
+                        ((activeProgress.completed ?? 0) /
+                          (activeProgress.total ?? 1)) *
+                          100
+                      )
+                    )
+                  )
+                : null;
+              return (
+                <div
+                  className="cm-banner cm-banner--progress"
+                  role="status"
+                  aria-live="polite"
+                  data-testid="workspace-mutation-progress"
+                >
+                  <div className="cm-banner__left">
+                    <Loader2
+                      className="ui-icon-sm ui-spin"
+                      aria-hidden="true"
+                    />
+                    <span>{activeProgress.label}</span>
+                  </div>
+                  {hasBar && pct !== null ? (
+                    <div className="cm-banner__progress-meta mono">
+                      <span>
+                        {activeProgress.completed}/{activeProgress.total}
+                      </span>
+                      <div
+                        className="cm-banner__progress-track"
+                        aria-hidden="true"
+                      >
+                        <div
+                          className="cm-banner__progress-fill"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            }
+
+            if (state.bannerNotice) {
+              return (
+                <div
+                  className={`cm-banner cm-banner--${state.bannerNotice.tone}`}
+                  role="status"
+                  data-testid="workspace-banner"
+                >
+                  <div className="cm-banner__left">
+                    {state.bannerNotice.tone === "success" ? (
+                      <CheckCircle2 className="ui-icon-sm" aria-hidden="true" />
+                    ) : state.bannerNotice.tone === "danger" ||
+                      state.bannerNotice.tone === "warning" ? (
+                      <AlertCircle className="ui-icon-sm" aria-hidden="true" />
+                    ) : (
+                      <Info className="ui-icon-sm" aria-hidden="true" />
+                    )}
+                    <span>{state.bannerNotice.message}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="cm-banner__close"
+                    aria-label="알림 닫기"
+                    onClick={() => dispatch({ type: "SET_BANNER", notice: null })}
+                  >
+                    <X className="ui-icon-xs" aria-hidden="true" />
+                  </button>
+                </div>
+              );
+            }
+
+            return null;
+          })()}
 
           {state.view === "hub" ? (
             <ProjectHubView
@@ -2750,6 +3088,7 @@ export function CareerMemoryWorkspace({
               llm={state.llm}
               mode={mode}
               busy={busyAction}
+              pendingMutation={pendingMutation}
               onToggleSelect={(eventId) => {
                 markMutated();
                 dispatch({ type: "TOGGLE_WORK_EVENT_SELECTION", eventId });
@@ -2790,7 +3129,9 @@ export function CareerMemoryWorkspace({
               currentStep={activeProject.currentStep}
               analysis={activeProject.analysis}
               busy={busyAction}
+              pendingMutation={pendingMutation}
               generatingMissing={generatingMissing}
+              generatingMissingLabel={generatingMissingLabel}
               onToggleSelect={(proposalId) => {
                 markMutated();
                 dispatch({ type: "TOGGLE_PROPOSAL_SELECTION", proposalId });
@@ -2847,6 +3188,7 @@ export function CareerMemoryWorkspace({
               key={activeProject.id}
               project={activeProject}
               busy={busyAction}
+              pendingMutation={pendingMutation}
               onEditProposal={handleEditProposal}
               onUndoProposalEdit={handleUndoProposalEdit}
               onUpdateDocument={(payload) => {

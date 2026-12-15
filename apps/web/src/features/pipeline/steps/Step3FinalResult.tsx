@@ -11,6 +11,7 @@ import {
   FileCode,
   FileText,
   FolderKanban,
+  Loader2,
   Lock,
   Pencil,
   Plus,
@@ -39,6 +40,7 @@ import type {
   ExportPolicyMode,
   ExportReceipt,
   FinalViewFormat,
+  PendingMutationState,
   PipelineProject,
   ProposalItem,
   ProposalVerificationLevel,
@@ -62,6 +64,7 @@ function getVerificationBadgeTone(
 export interface Step3FinalResultProps {
   project: PipelineProject;
   busy: boolean;
+  pendingMutation?: PendingMutationState | null;
   onEditProposal: (
     proposalId: string,
     nextText: string
@@ -86,6 +89,7 @@ export interface Step3FinalResultProps {
 export function Step3FinalResult({
   project,
   busy,
+  pendingMutation = null,
   onEditProposal,
   onUndoProposalEdit,
   onUpdateDocument,
@@ -265,7 +269,11 @@ export function Step3FinalResult({
             onClick={() => handleDownloadExport("MARKDOWN")}
             data-testid="final-export-md-btn"
           >
-            <Download className="ui-icon-xs" aria-hidden="true" />
+            {exportingFormat === "MARKDOWN" ? (
+              <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+            ) : (
+              <Download className="ui-icon-xs" aria-hidden="true" />
+            )}
             {exportingFormat === "MARKDOWN" ? "내보내는 중..." : "Markdown (.md)"}
           </Button>
           <Button
@@ -278,7 +286,11 @@ export function Step3FinalResult({
             onClick={() => handleDownloadExport("JSON")}
             data-testid="final-export-json-btn"
           >
-            <FileCode className="ui-icon-xs" aria-hidden="true" />
+            {exportingFormat === "JSON" ? (
+              <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+            ) : (
+              <FileCode className="ui-icon-xs" aria-hidden="true" />
+            )}
             {exportingFormat === "JSON" ? "내보내는 중..." : "JSON (.json)"}
           </Button>
         </div>
@@ -502,8 +514,21 @@ export function Step3FinalResult({
                             onClick={() => void saveItemEdit(item.id)}
                             data-testid={`final-item-save-${item.id}`}
                           >
-                            <Check className="ui-icon-xs" aria-hidden="true" />
-                            문구 저장
+                            {pendingMutation?.kind === "proposals:edit" &&
+                            pendingMutation.targetId === item.id ? (
+                              <>
+                                <Loader2
+                                  className="ui-icon-xs ui-spin"
+                                  aria-hidden="true"
+                                />
+                                저장·재승인 중...
+                              </>
+                            ) : (
+                              <>
+                                <Check className="ui-icon-xs" aria-hidden="true" />
+                                문구 저장
+                              </>
+                            )}
                           </Button>
                         </div>
                       </div>
@@ -536,8 +561,21 @@ export function Step3FinalResult({
                               onClick={() => onUndoProposalEdit(item.id)}
                               data-testid={`final-item-undo-${item.id}`}
                             >
-                              <Undo2 className="ui-icon-xs" aria-hidden="true" />
-                              되돌리기
+                              {pendingMutation?.kind === "proposals:undo" &&
+                              pendingMutation.targetId === item.id ? (
+                                <>
+                                  <Loader2
+                                    className="ui-icon-xs ui-spin"
+                                    aria-hidden="true"
+                                  />
+                                  되돌리는 중...
+                                </>
+                              ) : (
+                                <>
+                                  <Undo2 className="ui-icon-xs" aria-hidden="true" />
+                                  되돌리기
+                                </>
+                              )}
                             </Button>
                           ) : null}
                         </div>
@@ -700,8 +738,21 @@ export function Step3FinalResult({
                               : "내보내기 파일 다시 다운로드"
                           }
                         >
-                          <Download className="ui-icon-xs" aria-hidden="true" />
-                          다시 받기
+                          {pendingMutation?.kind === "export:download" &&
+                          pendingMutation.targetId === r.exportId ? (
+                            <>
+                              <Loader2
+                                className="ui-icon-xs ui-spin"
+                                aria-hidden="true"
+                              />
+                              받는 중...
+                            </>
+                          ) : (
+                            <>
+                              <Download className="ui-icon-xs" aria-hidden="true" />
+                              다시 받기
+                            </>
+                          )}
                         </Button>
                       ) : null}
                       {onDeleteExport ? (
@@ -714,8 +765,21 @@ export function Step3FinalResult({
                           data-testid={`export-receipt-delete-${r.exportId}`}
                           title="내보내기 이력 삭제"
                         >
-                          <Trash2 className="ui-icon-xs" aria-hidden="true" />
-                          삭제
+                          {pendingMutation?.kind === "export:delete" &&
+                          pendingMutation.targetId === r.exportId ? (
+                            <>
+                              <Loader2
+                                className="ui-icon-xs ui-spin"
+                                aria-hidden="true"
+                              />
+                              삭제 중...
+                            </>
+                          ) : (
+                            <>
+                              <Trash2 className="ui-icon-xs" aria-hidden="true" />
+                              삭제
+                            </>
+                          )}
                         </Button>
                       ) : null}
                     </span>

@@ -339,7 +339,7 @@ export function Step1RepoSelect({
             className={`ui-icon-xs ${refreshing ? "ui-spin" : ""}`}
             aria-hidden="true"
           />
-          목록 새로고침
+          {refreshing ? "새로고침 중..." : "목록 새로고침"}
         </Button>
       </div>
 
@@ -435,7 +435,7 @@ export function Step1RepoSelect({
                   className={`ui-icon-xs ${refreshing ? "ui-spin" : ""}`}
                   aria-hidden="true"
                 />
-                목록 새로고침
+                {refreshing ? "새로고침 중..." : "목록 새로고침"}
               </Button>
             </div>
           </CardContent>

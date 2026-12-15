@@ -69,6 +69,8 @@ from career_memory_api.work_events.models import (
     ReopenWorkEventRequest,
     RevokeEventConstraintsRequest,
     RevokeEventConstraintsResponse,
+    RewindPipelineRequest,
+    RewindPipelineResponse,
     SplitPairwiseConstraintItem,
     SplitWorkEventRequest,
     SplitWorkEventResponse,
@@ -2663,6 +2665,580 @@ class PostgresWorkEventMutationService:
                 return RevokeEventConstraintsResponse(
                     revoked_constraint_ids=revoked_ids,
                     already_revoked_constraint_ids=already_revoked_ids,
+                )
+
+    # =========================================================================
+    # 7C. REWIND PIPELINE ROUND (ER-012 Non-Destructive Fresh-Start Rollback)
+    # =========================================================================
+    def rewind_pipeline(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        request: RewindPipelineRequest,
+        idempotency_key_header: str | None = None,
+    ) -> RewindPipelineResponse:
+        """Atomically supersede downstream artifacts after ``target_step`` for a repository.
+
+        Strictly obeys ER-012 append-only history (zero hard deletes on domain/audit tables):
+        - ``target_step == 1``: Dissolves active composites, supersedes split segments, revokes
+          non-POLICY ``CANNOT_LINK`` constraints, resets base WorkEvents to v1 ``CANDIDATE``
+          baseline (preserving full ``work_event_versions`` history), supersedes prior
+          ``facts`` & ``claims``, and invalidates prior ``exports``.
+        - ``target_step == 2``: Preserves Step 2 ``work_events`` for re-curation while
+          superseding prior ``facts`` & ``claims`` and invalidating prior ``exports``.
+        - ``target_step == 3``: Preserves Step 2 & Step 3 while invalidating prior ``exports``.
+        """
+        idem_key = resolve_idempotency_key(
+            header_key=idempotency_key_header, body_key=request.idempotency_key
+        )
+        res_uuid = _parse_uuid_or_none(request.source_resource_id)
+        if res_uuid is None:
+            raise WorkspaceResourceNotFoundError()
+        reason = (
+            request.reason or f"User rewound pipeline to Step {request.target_step}"
+        ).strip()[:500]
+
+        with self._api_connection_factory() as conn:
+            with workspace_scoped_transaction(conn, access) as cur:
+                # 1. Verify source_resource exists in this workspace & check live deletion fence
+                cur.execute(
+                    """
+                    SELECT
+                        sr.id::text,
+                        EXISTS (
+                            SELECT 1
+                            FROM public.deletion_jobs dj
+                            WHERE dj.workspace_id = sr.workspace_id
+                              AND dj.source_resource_id = sr.id
+                              AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+                        ) AS has_deletion_fence
+                    FROM public.source_resources sr
+                    WHERE sr.workspace_id = %s::uuid
+                      AND sr.id = %s::uuid
+                    FOR SHARE
+                    """,
+                    (access.workspace_id, res_uuid),
+                )
+                sr_row = cur.fetchone()
+                if sr_row is None:
+                    raise WorkspaceResourceNotFoundError()
+                if bool(sr_row[1]):
+                    raise WorkEventError(
+                        status_code=409,
+                        code="DELETION_PENDING",
+                        message="Deletion is pending or completed for this repository; pipeline rewind is blocked.",
+                    )
+
+                # 2. Collect ALL WorkEvents linked to this repository (direct, membership, or composite)
+                cur.execute(
+                    """
+                    SELECT DISTINCT we.id::text
+                    FROM public.work_events we
+                    WHERE we.workspace_id = %s::uuid
+                      AND (
+                          EXISTS (
+                              SELECT 1
+                              FROM public.source_objects so_pa
+                              WHERE so_pa.workspace_id = we.workspace_id
+                                AND so_pa.id = we.primary_anchor_source_object_id
+                                AND so_pa.source_resource_id = %s::uuid
+                          )
+                          OR EXISTS (
+                              SELECT 1
+                              FROM public.event_memberships em
+                              INNER JOIN public.source_objects so_em
+                                  ON so_em.workspace_id = em.workspace_id
+                                 AND so_em.id = em.source_object_id
+                              WHERE em.workspace_id = we.workspace_id
+                                AND em.event_id = we.id
+                                AND so_em.source_resource_id = %s::uuid
+                          )
+                          OR EXISTS (
+                              SELECT 1
+                              FROM public.event_composite_memberships ecm
+                              INNER JOIN public.work_events member_we
+                                  ON member_we.workspace_id = ecm.workspace_id
+                                 AND member_we.id = ecm.member_event_id
+                              INNER JOIN public.source_objects so_m
+                                  ON so_m.workspace_id = member_we.workspace_id
+                                 AND so_m.id = member_we.primary_anchor_source_object_id
+                              WHERE ecm.workspace_id = we.workspace_id
+                                AND ecm.composite_event_id = we.id
+                                AND so_m.source_resource_id = %s::uuid
+                          )
+                      )
+                    ORDER BY we.id::text ASC
+                    """,
+                    (access.workspace_id, res_uuid, res_uuid, res_uuid),
+                )
+                repo_event_ids = [str(r[0]) for r in cur.fetchall()]
+
+                now = self._now_fn()
+                reset_work_events_count = 0
+                superseded_composite_count = 0
+                superseded_segment_count = 0
+                revoked_constraints_count = 0
+                superseded_facts_count = 0
+                superseded_claims_count = 0
+                invalidated_exports_count = 0
+                touched_event_ids: list[str] = []
+
+                if repo_event_ids:
+                    locked = self._lock_events_ordered(
+                        cur, workspace_id=access.workspace_id, event_ids=repo_event_ids
+                    )
+
+                    # 3. Step 1 rollback -> reset Step 2 work_events cleanly to v1 CANDIDATE baseline
+                    if request.target_step == 1:
+                        cur.execute(
+                            """
+                            SELECT DISTINCT work_event_id::text
+                            FROM public.sync_run_event_promotions
+                            WHERE workspace_id = %s::uuid
+                              AND work_event_id = ANY(%s::uuid[])
+                            """,
+                            (access.workspace_id, repo_event_ids),
+                        )
+                        promoted_base_ids = {str(r[0]) for r in cur.fetchall()}
+
+                        # Load immutable v1 snapshots so edited titles/metadata restore cleanly
+                        cur.execute(
+                            """
+                            SELECT
+                                event_id::text,
+                                title,
+                                problem,
+                                action,
+                                outcome,
+                                summary_metadata,
+                                created_by
+                            FROM public.work_event_versions
+                            WHERE workspace_id = %s::uuid
+                              AND event_id = ANY(%s::uuid[])
+                              AND version = 1
+                            """,
+                            (access.workspace_id, repo_event_ids),
+                        )
+                        v1_by_event: dict[str, tuple[str, str | None, str | None, str | None, dict[str, Any], str]] = {
+                            str(r[0]): (
+                                str(r[1]),
+                                str(r[2]) if r[2] is not None else None,
+                                str(r[3]) if r[3] is not None else None,
+                                str(r[4]) if r[4] is not None else None,
+                                dict(r[5] or {}),
+                                str(r[6]),
+                            )
+                            for r in cur.fetchall()
+                        }
+
+                        # 3a. Dissolve/supersede active USER_COMPOSITE events first
+                        composite_ids_to_supersede = [
+                            eid
+                            for eid, ev in locked.items()
+                            if ev.anchor_mode is WorkEventAnchorMode.USER_COMPOSITE
+                            and ev.status is not WorkEventStatus.SUPERSEDED
+                        ]
+                        if composite_ids_to_supersede:
+                            for comp_id in composite_ids_to_supersede:
+                                comp_ev = locked[comp_id]
+                                self._ensure_version_snapshot_exists(
+                                    cur,
+                                    workspace_id=access.workspace_id,
+                                    event=comp_ev,
+                                    created_at=now,
+                                )
+                            cur.execute(
+                                """
+                                UPDATE public.event_composite_memberships
+                                SET status = 'REMOVED',
+                                    removed_at = %s
+                                WHERE workspace_id = %s::uuid
+                                  AND composite_event_id = ANY(%s::uuid[])
+                                  AND status = 'ACTIVE'
+                                """,
+                                (now, access.workspace_id, composite_ids_to_supersede),
+                            )
+                            for comp_id in composite_ids_to_supersede:
+                                comp_ev = locked[comp_id]
+                                next_ver = comp_ev.version + 1
+                                cur.execute(
+                                    """
+                                    UPDATE public.work_events
+                                    SET status = 'SUPERSEDED',
+                                        version = %s,
+                                        reviewed_at = %s,
+                                        updated_at = %s
+                                    WHERE workspace_id = %s::uuid
+                                      AND id = %s::uuid
+                                    """,
+                                    (next_ver, now, now, access.workspace_id, comp_id),
+                                )
+                                insert_event_version_snapshot_single_sql(
+                                    cur,
+                                    workspace_id=access.workspace_id,
+                                    event_id=comp_id,
+                                    version=next_ver,
+                                    anchor_mode=comp_ev.anchor_mode.value,
+                                    primary_anchor_source_object_id=comp_ev.primary_anchor_source_object_id,
+                                    anchor_scope=comp_ev.anchor_scope,
+                                    title=comp_ev.title,
+                                    problem=comp_ev.problem,
+                                    action=comp_ev.action,
+                                    outcome=comp_ev.outcome,
+                                    summary_metadata=comp_ev.summary_metadata,
+                                    status=WorkEventStatus.SUPERSEDED.value,
+                                    created_by=comp_ev.created_by.value,
+                                    created_by_review_action_id=None,
+                                    occurred_start_at=comp_ev.occurred_start_at,
+                                    occurred_end_at=comp_ev.occurred_end_at,
+                                    created_at=now,
+                                )
+                                superseded_composite_count += 1
+                                touched_event_ids.append(comp_id)
+
+                        # 3b. Supersede user-split segments (PR_SEGMENT or scoped DIRECT_COMMIT)
+                        segment_ids_to_supersede = [
+                            eid
+                            for eid, ev in locked.items()
+                            if ev.anchor_mode is not WorkEventAnchorMode.USER_COMPOSITE
+                            and (
+                                ev.anchor_mode is WorkEventAnchorMode.PR_SEGMENT
+                                or (
+                                    ev.anchor_scope is not None
+                                    and eid not in promoted_base_ids
+                                )
+                            )
+                            and ev.status is not WorkEventStatus.SUPERSEDED
+                        ]
+                        for seg_id in segment_ids_to_supersede:
+                            seg_ev = locked[seg_id]
+                            self._ensure_version_snapshot_exists(
+                                cur,
+                                workspace_id=access.workspace_id,
+                                event=seg_ev,
+                                created_at=now,
+                            )
+                            next_ver = seg_ev.version + 1
+                            cur.execute(
+                                """
+                                UPDATE public.work_events
+                                SET status = 'SUPERSEDED',
+                                    version = %s,
+                                    reviewed_at = %s,
+                                    updated_at = %s
+                                WHERE workspace_id = %s::uuid
+                                  AND id = %s::uuid
+                                """,
+                                (next_ver, now, now, access.workspace_id, seg_id),
+                            )
+                            insert_event_version_snapshot_single_sql(
+                                cur,
+                                workspace_id=access.workspace_id,
+                                event_id=seg_id,
+                                version=next_ver,
+                                anchor_mode=seg_ev.anchor_mode.value,
+                                primary_anchor_source_object_id=seg_ev.primary_anchor_source_object_id,
+                                anchor_scope=seg_ev.anchor_scope,
+                                title=seg_ev.title,
+                                problem=seg_ev.problem,
+                                action=seg_ev.action,
+                                outcome=seg_ev.outcome,
+                                summary_metadata=seg_ev.summary_metadata,
+                                status=WorkEventStatus.SUPERSEDED.value,
+                                created_by=seg_ev.created_by.value,
+                                created_by_review_action_id=None,
+                                occurred_start_at=seg_ev.occurred_start_at,
+                                occurred_end_at=seg_ev.occurred_end_at,
+                                created_at=now,
+                            )
+                            superseded_segment_count += 1
+                            touched_event_ids.append(seg_id)
+
+                        # 3c. Revoke active SPLIT/USER pairwise CANNOT_LINK constraints (never POLICY)
+                        cur.execute(
+                            """
+                            UPDATE public.event_constraints
+                            SET status = 'REVOKED',
+                                revoked_at = %s
+                            WHERE workspace_id = %s::uuid
+                              AND status = 'ACTIVE'
+                              AND origin IN ('SPLIT', 'USER')
+                              AND (
+                                  left_event_id = ANY(%s::uuid[])
+                                  OR right_event_id = ANY(%s::uuid[])
+                              )
+                            RETURNING id::text
+                            """,
+                            (now, access.workspace_id, repo_event_ids, repo_event_ids),
+                        )
+                        revoked_constraints_count = len(cur.fetchall())
+
+                        # 3d. Reset base events back to clean v1 CANDIDATE state (ER-012 versioned)
+                        segment_or_composite_ids = {
+                            eid
+                            for eid, ev in locked.items()
+                            if ev.anchor_mode in (
+                                WorkEventAnchorMode.USER_COMPOSITE,
+                                WorkEventAnchorMode.PR_SEGMENT,
+                            )
+                            or (
+                                ev.anchor_scope is not None
+                                and eid not in promoted_base_ids
+                            )
+                        }
+                        for eid, ev in locked.items():
+                            if eid in segment_or_composite_ids:
+                                continue
+                            v1 = v1_by_event.get(eid)
+                            base_title = v1[0] if v1 is not None else ev.title
+                            base_problem = v1[1] if v1 is not None else None
+                            base_action = v1[2] if v1 is not None else None
+                            base_outcome = v1[3] if v1 is not None else None
+                            base_meta = v1[4] if v1 is not None else ev.summary_metadata
+                            base_created_by = (
+                                v1[5] if v1 is not None else RecordOrigin.RULE.value
+                            )
+                            needs_reset = (
+                                ev.status is not WorkEventStatus.CANDIDATE
+                                or ev.title != base_title
+                                or ev.problem != base_problem
+                                or ev.action != base_action
+                                or ev.outcome != base_outcome
+                                or ev.created_by.value != base_created_by
+                            )
+                            if not needs_reset:
+                                continue
+                            self._ensure_version_snapshot_exists(
+                                cur,
+                                workspace_id=access.workspace_id,
+                                event=ev,
+                                created_at=now,
+                            )
+                            next_ver = ev.version + 1
+                            cur.execute(
+                                """
+                                UPDATE public.work_events
+                                SET status = 'CANDIDATE',
+                                    title = %s,
+                                    problem = %s,
+                                    action = %s,
+                                    outcome = %s,
+                                    summary_metadata = %s::jsonb,
+                                    created_by = %s,
+                                    reviewed_at = NULL,
+                                    version = %s,
+                                    updated_at = %s
+                                WHERE workspace_id = %s::uuid
+                                  AND id = %s::uuid
+                                """,
+                                (
+                                    base_title,
+                                    base_problem,
+                                    base_action,
+                                    base_outcome,
+                                    json.dumps(base_meta, sort_keys=True),
+                                    base_created_by,
+                                    next_ver,
+                                    now,
+                                    access.workspace_id,
+                                    eid,
+                                ),
+                            )
+                            insert_event_version_snapshot_single_sql(
+                                cur,
+                                workspace_id=access.workspace_id,
+                                event_id=eid,
+                                version=next_ver,
+                                anchor_mode=ev.anchor_mode.value,
+                                primary_anchor_source_object_id=ev.primary_anchor_source_object_id,
+                                anchor_scope=ev.anchor_scope,
+                                title=base_title,
+                                problem=base_problem,
+                                action=base_action,
+                                outcome=base_outcome,
+                                summary_metadata=base_meta,
+                                status=WorkEventStatus.CANDIDATE.value,
+                                created_by=base_created_by,
+                                created_by_review_action_id=None,
+                                occurred_start_at=ev.occurred_start_at,
+                                occurred_end_at=ev.occurred_end_at,
+                                created_at=now,
+                            )
+                            reset_work_events_count += 1
+                            touched_event_ids.append(eid)
+
+                        if touched_event_ids:
+                            self._sync_search_events_if_configured(
+                                cur,
+                                workspace_id=access.workspace_id,
+                                event_ids=touched_event_ids,
+                                now=now,
+                            )
+
+                    # 4. Step 1 or Step 2 rollback -> supersede all prior Step 3 facts & claims
+                    if request.target_step <= 2:
+                        cur.execute(
+                            """
+                            UPDATE public.facts
+                            SET status = 'SUPERSEDED',
+                                updated_at = %s
+                            WHERE workspace_id = %s::uuid
+                              AND event_id = ANY(%s::uuid[])
+                              AND status <> 'SUPERSEDED'
+                            RETURNING id::text
+                            """,
+                            (now, access.workspace_id, repo_event_ids),
+                        )
+                        superseded_fact_ids = [str(r[0]) for r in cur.fetchall()]
+                        superseded_facts_count = len(superseded_fact_ids)
+
+                        cur.execute(
+                            """
+                            UPDATE public.claims
+                            SET status = 'SUPERSEDED',
+                                updated_at = %s
+                            WHERE workspace_id = %s::uuid
+                              AND event_id = ANY(%s::uuid[])
+                              AND status <> 'SUPERSEDED'
+                            RETURNING id::text
+                            """,
+                            (now, access.workspace_id, repo_event_ids),
+                        )
+                        superseded_claim_ids = [str(r[0]) for r in cur.fetchall()]
+                        superseded_claims_count = len(superseded_claim_ids)
+
+                        if (superseded_fact_ids or superseded_claim_ids) and (
+                            self._search_indexer is not None
+                            and not getattr(self._search_indexer, "skip_index_update", False)
+                        ):
+                            cur.execute("SELECT to_regclass('public.search_entries') IS NOT NULL")
+                            has_search_entries = cur.fetchone()
+                            if has_search_entries and bool(has_search_entries[0]):
+                                if superseded_fact_ids:
+                                    cur.execute(
+                                        """
+                                        DELETE FROM public.search_entries
+                                        WHERE workspace_id = %s::uuid
+                                          AND entity_type = 'FACT'
+                                          AND entity_id = ANY(%s::uuid[])
+                                        """,
+                                        (access.workspace_id, superseded_fact_ids),
+                                    )
+                                if superseded_claim_ids:
+                                    cur.execute(
+                                        """
+                                        DELETE FROM public.search_entries
+                                        WHERE workspace_id = %s::uuid
+                                          AND entity_type = 'CLAIM'
+                                          AND entity_id = ANY(%s::uuid[])
+                                        """,
+                                        (access.workspace_id, superseded_claim_ids),
+                                    )
+
+                # 5. Step 1, 2, or 3 rollback -> invalidate prior Step 4 exports
+                cur.execute("SELECT to_regclass('public.exports') IS NOT NULL")
+                has_exports = cur.fetchone()
+                if has_exports and bool(has_exports[0]):
+                    if repo_event_ids:
+                        cur.execute(
+                            """
+                            UPDATE public.exports e
+                            SET status = 'INVALIDATED',
+                                invalidation_reason = COALESCE(invalidation_reason, 'PIPELINE_REWIND'),
+                                invalidated_at = COALESCE(invalidated_at, %s),
+                                artifact_payload = NULL,
+                                updated_at = %s
+                            WHERE e.workspace_id = %s::uuid
+                              AND e.status IN ('PENDING', 'READY')
+                              AND (
+                                  e.source_resource_id = %s::uuid
+                                  OR EXISTS (
+                                      SELECT 1
+                                      FROM public.export_claims ec
+                                      INNER JOIN public.claims c
+                                          ON c.workspace_id = ec.workspace_id
+                                         AND c.id = ec.claim_id
+                                      WHERE ec.workspace_id = e.workspace_id
+                                        AND ec.export_id = e.id
+                                        AND c.event_id = ANY(%s::uuid[])
+                                  )
+                              )
+                            RETURNING e.id::text
+                            """,
+                            (now, now, access.workspace_id, res_uuid, repo_event_ids),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            UPDATE public.exports e
+                            SET status = 'INVALIDATED',
+                                invalidation_reason = COALESCE(invalidation_reason, 'PIPELINE_REWIND'),
+                                invalidated_at = COALESCE(invalidated_at, %s),
+                                artifact_payload = NULL,
+                                updated_at = %s
+                            WHERE e.workspace_id = %s::uuid
+                              AND e.status IN ('PENDING', 'READY')
+                              AND e.source_resource_id = %s::uuid
+                            RETURNING e.id::text
+                            """,
+                            (now, now, access.workspace_id, res_uuid),
+                        )
+                    invalidated_exports_count = len(cur.fetchall())
+
+                audit_meta = {
+                    "target_step": request.target_step,
+                    "idempotency_key": idem_key,
+                    "reason": reason,
+                    "reset_work_events_count": reset_work_events_count,
+                    "superseded_composite_count": superseded_composite_count,
+                    "superseded_segment_count": superseded_segment_count,
+                    "revoked_constraints_count": revoked_constraints_count,
+                    "superseded_facts_count": superseded_facts_count,
+                    "superseded_claims_count": superseded_claims_count,
+                    "invalidated_exports_count": invalidated_exports_count,
+                }
+                assert_no_forbidden_raw_keys(audit_meta, field_name="audit_events.redacted_metadata")
+                cur.execute(
+                    """
+                    INSERT INTO public.audit_events (
+                        id,
+                        workspace_id,
+                        actor_type,
+                        actor_id,
+                        action,
+                        target_type,
+                        target_id,
+                        redacted_metadata,
+                        created_at
+                    )
+                    VALUES (
+                        %s::uuid, %s::uuid, %s, %s::uuid,
+                        'PIPELINE_REWIND', 'SOURCE_RESOURCE', %s::uuid,
+                        %s::jsonb, %s
+                    )
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        access.workspace_id,
+                        AuditActorType.USER.value,
+                        access.user.user_id,
+                        res_uuid,
+                        json.dumps(audit_meta, sort_keys=True),
+                        now,
+                    ),
+                )
+
+                return RewindPipelineResponse(
+                    source_resource_id=res_uuid,
+                    target_step=request.target_step,
+                    rewind_timestamp=now,
+                    reset_work_events_count=reset_work_events_count,
+                    superseded_composite_count=superseded_composite_count,
+                    superseded_segment_count=superseded_segment_count,
+                    revoked_constraints_count=revoked_constraints_count,
+                    superseded_facts_count=superseded_facts_count,
+                    superseded_claims_count=superseded_claims_count,
+                    invalidated_exports_count=invalidated_exports_count,
                 )
 
     # =========================================================================

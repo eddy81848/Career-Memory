@@ -867,6 +867,33 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     return null;
   }
 
+  public async rewindPipeline(input: {
+    repoId: string;
+    targetStep: 1 | 2 | 3;
+  }): Promise<{ ok: boolean; rewindTimestamp?: string }> {
+    const repoEvents = this.demoEventsByRepo.get(input.repoId) ?? [];
+    const repoEventIds = new Set(repoEvents.map((e) => e.event_id));
+    if (input.targetStep === 1) {
+      this.demoEventsByRepo.delete(input.repoId);
+      for (const evId of repoEventIds) {
+        this.demoCompositeMembers.delete(evId);
+        this.demoFactsByEvent.delete(evId);
+      }
+      for (let i = this.demoCannotLinkConstraints.length - 1; i >= 0; i -= 1) {
+        const c = this.demoCannotLinkConstraints[i];
+        if (repoEventIds.has(c.left_event_id) || repoEventIds.has(c.right_event_id)) {
+          this.demoCannotLinkConstraints.splice(i, 1);
+        }
+      }
+      this.persistDemoCompositeMembers();
+    } else if (input.targetStep === 2) {
+      for (const evId of repoEventIds) {
+        this.demoFactsByEvent.delete(evId);
+      }
+    }
+    return { ok: true, rewindTimestamp: new Date().toISOString() };
+  }
+
   public async refreshWorkEvents(repoId: string): Promise<WorkEventSummaryItem[]> {
     return [...(this.demoEventsByRepo.get(repoId) ?? [])];
   }
@@ -982,10 +1009,12 @@ export class DemoPipelineAdapter implements PipelineAdapter {
   }
 
   public async confirmWorkEvents(
-    events: WorkEventSummaryItem[]
+    events: WorkEventSummaryItem[],
+    options?: { onProgress?: (completed: number, total: number) => void }
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
     const repoId = events[0]?.source_resource_id;
     if (!repoId) return { ok: true, workEvents: [] };
+    options?.onProgress?.(0, events.length);
     const ids = new Set(events.map((e) => e.event_id));
     const list = (this.demoEventsByRepo.get(repoId) ?? []).map((e) =>
       ids.has(e.event_id) && (e.status === "CANDIDATE" || e.status === "STALE")
@@ -993,6 +1022,7 @@ export class DemoPipelineAdapter implements PipelineAdapter {
         : e
     );
     this.demoEventsByRepo.set(repoId, list);
+    options?.onProgress?.(events.length, events.length);
     return { ok: true, workEvents: [...list] };
   }
 
@@ -1025,7 +1055,8 @@ export class DemoPipelineAdapter implements PipelineAdapter {
   }
 
   public async excludeWorkEvents(
-    events: WorkEventSummaryItem[]
+    events: WorkEventSummaryItem[],
+    options?: { onProgress?: (completed: number, total: number) => void }
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
     const repoId = events[0]?.source_resource_id;
     if (!repoId) return { ok: true, workEvents: [] };
@@ -1044,6 +1075,7 @@ export class DemoPipelineAdapter implements PipelineAdapter {
             : "제외할 수 있는 작업 단위가 없습니다.",
       };
     }
+    options?.onProgress?.(0, targets.length);
     const ids = new Set(targets.map((e) => e.event_id));
     const list = (this.demoEventsByRepo.get(repoId) ?? []).map((e) =>
       ids.has(e.event_id)
@@ -1051,6 +1083,7 @@ export class DemoPipelineAdapter implements PipelineAdapter {
         : e
     );
     this.demoEventsByRepo.set(repoId, list);
+    options?.onProgress?.(targets.length, targets.length);
     if (compositeAttempt.length > 0) {
       return {
         ok: false,
@@ -1062,10 +1095,12 @@ export class DemoPipelineAdapter implements PipelineAdapter {
   }
 
   public async restoreWorkEvents(
-    events: WorkEventSummaryItem[]
+    events: WorkEventSummaryItem[],
+    options?: { onProgress?: (completed: number, total: number) => void }
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
     const repoId = events[0]?.source_resource_id;
     if (!repoId) return { ok: true, workEvents: [] };
+    options?.onProgress?.(0, events.length);
     const ids = new Set(events.map((e) => e.event_id));
     const list = (this.demoEventsByRepo.get(repoId) ?? []).map((e) =>
       ids.has(e.event_id) && e.status === "REJECTED"
@@ -1078,6 +1113,7 @@ export class DemoPipelineAdapter implements PipelineAdapter {
         : e
     );
     this.demoEventsByRepo.set(repoId, list);
+    options?.onProgress?.(events.length, events.length);
     return { ok: true, workEvents: [...list] };
   }
 

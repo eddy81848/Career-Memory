@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ClaimSummaryItem } from "@/domain/claim-review-models";
 import {
   HostedPipelineAdapter,
+  compareIsoTimestamps,
   selectPreferredClaimsByEvent,
 } from "./hosted-pipeline-adapter";
 
@@ -706,5 +707,249 @@ describe("HostedPipelineAdapter rollback + hard-reload persistence via /auth/pip
           u.includes(`/bff/v1/claims/${blockedClaimId}/actions/revalidate`)
       )
     ).toBe(true);
+  });
+
+  it("compares ISO timestamps accurately across timezone offsets and microsecond precision", () => {
+    expect(
+      compareIsoTimestamps(
+        "2026-12-15T10:22:45+09:00",
+        "2026-12-15T01:22:46+00:00"
+      )
+    ).toBeLessThan(0);
+    expect(
+      compareIsoTimestamps(
+        "2026-12-15T01:22:45.999999+00:00",
+        "2026-12-15T01:22:45Z"
+      )
+    ).toBeGreaterThan(0);
+    expect(
+      compareIsoTimestamps(
+        "2026-12-15T01:22:45.123456+00:00",
+        "2026-12-15T01:22:45.123789+00:00"
+      )
+    ).toBeLessThan(0);
+  });
+
+  it("rewindPipeline + syncPipelineState sets authoritative watermark even when booted on Step 2 and emits batch exclude onProgress", async () => {
+    const rewindTs = "2026-12-15T05:00:00.123456+00:00";
+    const savedPatches: Array<Record<string, unknown>> = [];
+    let rewindCalled = false;
+    const makeJson = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.includes("/auth/session")) {
+        return makeJson({
+          authenticated: true,
+          csrf_token: "csrf-rewind",
+          session: {
+            mode: "hosted",
+            workspace_id: "ws-1",
+            workspace_name: "WS",
+            user_id: "usr-1",
+            user_display_name: "Dev",
+            user_email: "dev@example.com",
+            github_login: "dev",
+            connected_account_id: "acc-1",
+            default_source_resource_id: REPO_ID,
+            default_confirmed_event_id: EVENT_1,
+            sample_repositories: [],
+            resources: [
+              {
+                source_resource_id: REPO_ID,
+                source_account_id: "acc-1",
+                provider_resource_id: "1001",
+                repository_full_name: "dev/repo",
+                canonical_url: "https://github.com/dev/repo",
+                visibility: "PUBLIC",
+                status: "ACTIVE",
+                default_branch: "main",
+                primary_language: "TypeScript",
+                description: "Test repo",
+                last_pushed_at: "2026-12-14T09:00:00Z",
+                latest_sync_run_id: "sync-1",
+                latest_sync_run_status: "SUCCEEDED",
+                latest_import_ready: true,
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("/auth/ai-config")) {
+        return makeJson({ configured: false, presets: [] });
+      }
+      if (url.includes("/auth/pipeline-state") && method === "GET") {
+        return makeJson({
+          active_repo_id: REPO_ID,
+          repos: {
+            [REPO_ID]: {
+              step: 2,
+              force_regenerate: false,
+              claims_after: null,
+              exports_after: null,
+              updated_at: "2026-12-15T01:00:00Z",
+            },
+          },
+          updated_at: "2026-12-15T01:00:00Z",
+        });
+      }
+      if (url.includes("/auth/pipeline-state") && method === "PUT") {
+        const parsedPatch = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        savedPatches.push(parsedPatch);
+        return makeJson({
+          ok: true,
+          active_repo_id: REPO_ID,
+          repos: {
+            [REPO_ID]: {
+              step: parsedPatch.step,
+              force_regenerate: parsedPatch.force_regenerate,
+              claims_after: parsedPatch.claims_after,
+              exports_after: parsedPatch.exports_after,
+              updated_at: rewindTs,
+            },
+          },
+          updated_at: rewindTs,
+        });
+      }
+      if (url.includes("/bff/v1/work-events/actions/rewind-pipeline") && method === "POST") {
+        rewindCalled = true;
+        return makeJson({
+          source_resource_id: REPO_ID,
+          target_step: 2,
+          rewind_timestamp: rewindTs,
+          reset_work_events_count: 0,
+          superseded_composite_count: 0,
+          superseded_segment_count: 0,
+          revoked_constraints_count: 0,
+          superseded_facts_count: 3,
+          superseded_claims_count: 2,
+          invalidated_exports_count: 1,
+        });
+      }
+      if (url.includes(`/bff/v1/work-events/${EVENT_1}/actions/reject`)) {
+        return makeJson({
+          event_id: EVENT_1,
+          workspace_id: "ws-1",
+          source_resource_id: REPO_ID,
+          anchor_mode: "PR",
+          status: "REJECTED",
+          version: 2,
+          etag: '"v2"',
+          is_active_top_level: false,
+          title: "Event 1",
+          created_by: "RULE",
+          review_flags: [],
+          allowed_actions: ["REOPEN"],
+          evidence_count: 1,
+          context_count: 0,
+          policy_state: { status: "ACTIVE" },
+          updated_at: rewindTs,
+        });
+      }
+      if (url.includes(`/bff/v1/work-events/${EVENT_2}/actions/reject`)) {
+        return makeJson({
+          event_id: EVENT_2,
+          workspace_id: "ws-1",
+          source_resource_id: REPO_ID,
+          anchor_mode: "PR",
+          status: "REJECTED",
+          version: 2,
+          etag: '"v2"',
+          is_active_top_level: false,
+          title: "Event 2",
+          created_by: "RULE",
+          review_flags: [],
+          allowed_actions: ["REOPEN"],
+          evidence_count: 1,
+          context_count: 0,
+          policy_state: { status: "ACTIVE" },
+          updated_at: rewindTs,
+        });
+      }
+      if (url.includes("/bff/v1/work-events")) {
+        if (url.includes("status=REJECTED")) {
+          return makeJson({ items: [], page: { next_cursor: null, has_more: false } });
+        }
+        return makeJson({
+          items: [
+            {
+              event_id: EVENT_1,
+              workspace_id: "ws-1",
+              source_resource_id: REPO_ID,
+              anchor_mode: "PR",
+              status: "CONFIRMED",
+              version: 1,
+              etag: '"v1"',
+              is_active_top_level: true,
+              title: "Event 1",
+              created_by: "RULE",
+              review_flags: [],
+              allowed_actions: ["EDIT", "REJECT"],
+              evidence_count: 1,
+              context_count: 0,
+              policy_state: { status: "ACTIVE" },
+              updated_at: "2026-12-15T00:10:00Z",
+            },
+            {
+              event_id: EVENT_2,
+              workspace_id: "ws-1",
+              source_resource_id: REPO_ID,
+              anchor_mode: "PR",
+              status: "CONFIRMED",
+              version: 1,
+              etag: '"v1"',
+              is_active_top_level: true,
+              title: "Event 2",
+              created_by: "RULE",
+              review_flags: [],
+              allowed_actions: ["EDIT", "REJECT"],
+              evidence_count: 1,
+              context_count: 0,
+              policy_state: { status: "ACTIVE" },
+              updated_at: "2026-12-15T00:11:00Z",
+            },
+          ],
+          page: { next_cursor: null, has_more: false },
+        });
+      }
+      return makeJson({ ok: true });
+    }) as typeof fetch;
+
+    const adapter = new HostedPipelineAdapter({ mode: "hosted", fetchImpl });
+    const hydrated = await adapter.hydrate();
+    expect(hydrated.projects[0].currentStep).toBe(2);
+
+    const rewindRes = await adapter.rewindPipeline({ repoId: REPO_ID, targetStep: 2 });
+    expect(rewindCalled).toBe(true);
+    expect(rewindRes.ok).toBe(true);
+    expect(rewindRes.rewindTimestamp).toBe(rewindTs);
+
+    const syncRes = await adapter.syncPipelineState({
+      repoId: REPO_ID,
+      step: 2,
+      forceRegenerate: true,
+      watermarkAction: "snapshot_all",
+      explicitWatermarkIso: rewindRes.rewindTimestamp,
+      activeRepoId: REPO_ID,
+    });
+    expect(syncRes.ok).toBe(true);
+    const lastSavedPatch = savedPatches[savedPatches.length - 1];
+    expect(lastSavedPatch?.claims_after).toBe(rewindTs);
+    expect(lastSavedPatch?.exports_after).toBe(rewindTs);
+
+    const progressLog: Array<[number, number]> = [];
+    const exRes = await adapter.excludeWorkEvents(hydrated.projects[0].workEvents, {
+      onProgress: (done, total) => progressLog.push([done, total]),
+    });
+    expect(exRes.ok).toBe(true);
+    expect(progressLog[0]).toEqual([0, 2]);
+    expect(progressLog[progressLog.length - 1]).toEqual([2, 2]);
+    expect(progressLog.length).toBeGreaterThanOrEqual(3);
   });
 });

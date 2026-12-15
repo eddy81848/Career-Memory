@@ -87,7 +87,11 @@ export function FactReviewDrawer({
   const [editingFactId, setEditingFactId] = useState<string | null>(null);
   const [editPredicate, setEditPredicate] = useState("");
   const [editObjectText, setEditObjectText] = useState("");
-  const [busyFactId, setBusyFactId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<{
+    factId: string;
+    kind: "edit" | "reject" | "approve" | "reopen";
+  } | null>(null);
+  const [extracting, setExtracting] = useState(false);
   const [supportsByFact, setSupportsByFact] = useState<
     Record<string, FactSupportsResponse>
   >({});
@@ -105,7 +109,8 @@ export function FactReviewDrawer({
     setEditingFactId(null);
     setEditPredicate("");
     setEditObjectText("");
-    setBusyFactId(null);
+    setBusyAction(null);
+    setExtracting(false);
     setSupportsByFact({});
     setSupportErrorByFact({});
     setLoadingSupportIds({});
@@ -119,7 +124,7 @@ export function FactReviewDrawer({
 
   const handleSaveEdit = async (f: FactSummaryItem) => {
     if (!editPredicate.trim() || !editObjectText.trim()) return;
-    setBusyFactId(f.fact_id);
+    setBusyAction({ factId: f.fact_id, kind: "edit" });
     try {
       const res = await onEditFact({
         fact: f,
@@ -135,7 +140,7 @@ export function FactReviewDrawer({
         setEditingFactId(null);
       }
     } finally {
-      setBusyFactId(null);
+      setBusyAction(null);
     }
   };
 
@@ -216,12 +221,28 @@ export function FactReviewDrawer({
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={loading}
-                onClick={() => void onExtractFacts(proposal.eventId)}
+                disabled={loading || extracting || busyAction !== null}
+                onClick={async () => {
+                  setExtracting(true);
+                  try {
+                    await onExtractFacts(proposal.eventId);
+                  } finally {
+                    setExtracting(false);
+                  }
+                }}
                 data-testid="fact-drawer-reextract-btn"
               >
-                <RefreshCw className="ui-icon-xs" aria-hidden="true" />
-                사실 추출
+                {extracting ? (
+                  <>
+                    <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                    사실 추출 중...
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="ui-icon-xs" aria-hidden="true" />
+                    사실 추출
+                  </>
+                )}
               </Button>
             ) : null}
           </div>
@@ -251,7 +272,11 @@ export function FactReviewDrawer({
           {loading ? (
             <div className="cm-inline-actions" style={{ padding: "1rem 0" }}>
               <Loader2 className="ui-icon-sm cm-spin" aria-hidden="true" />
-              <span>추출된 사실 목록을 불러오고 있습니다...</span>
+              <span>
+                {extracting
+                  ? "작업 단위 원문에서 핵심 사실(Fact)을 추출하는 중..."
+                  : "추출된 사실 목록을 불러오고 있습니다..."}
+              </span>
             </div>
           ) : facts.length === 0 ? (
             <div className="cm-callout cm-callout--neutral">
@@ -269,7 +294,8 @@ export function FactReviewDrawer({
                 const meta =
                   FACT_STATUS_META[fact.status] ?? FACT_STATUS_META.CANDIDATE;
                 const isEditing = !readOnly && editingFactId === fact.fact_id;
-                const isBusy = busyFactId === fact.fact_id;
+                const isBusy = busyAction?.factId === fact.fact_id;
+                const busyKind = isBusy ? busyAction?.kind : null;
                 const supports = supportsByFact[fact.fact_id];
                 const supportErr = supportErrorByFact[fact.fact_id];
                 const canMutateFact =
@@ -354,7 +380,17 @@ export function FactReviewDrawer({
                             onClick={() => void handleSaveEdit(fact)}
                             data-testid={`fact-save-edit-${fact.fact_id}`}
                           >
-                            저장 (새 버전 생성)
+                            {busyKind === "edit" ? (
+                              <>
+                                <Loader2
+                                  className="ui-icon-xs ui-spin"
+                                  aria-hidden="true"
+                                />
+                                저장 중...
+                              </>
+                            ) : (
+                              "저장 (새 버전 생성)"
+                            )}
                           </Button>
                         </div>
                       </div>
@@ -417,7 +453,14 @@ export function FactReviewDrawer({
                         disabled={Boolean(loadingSupportIds[fact.fact_id])}
                         onClick={() => void handleInspectSupports(fact.fact_id)}
                       >
-                        <FileSearch className="ui-icon-xs" aria-hidden="true" />
+                        {loadingSupportIds[fact.fact_id] ? (
+                          <Loader2
+                            className="ui-icon-xs ui-spin"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <FileSearch className="ui-icon-xs" aria-hidden="true" />
+                        )}
                         {loadingSupportIds[fact.fact_id]
                           ? "불러오는 중..."
                           : supports
@@ -433,17 +476,32 @@ export function FactReviewDrawer({
                             size="sm"
                             disabled={isBusy}
                             onClick={async () => {
-                              setBusyFactId(fact.fact_id);
+                              setBusyAction({
+                                factId: fact.fact_id,
+                                kind: "reopen",
+                              });
                               try {
                                 await onReopenFact(fact);
                               } finally {
-                                setBusyFactId(null);
+                                setBusyAction(null);
                               }
                             }}
                             data-testid={`fact-reopen-btn-${fact.fact_id}`}
                           >
-                            <RotateCcw className="ui-icon-xs" aria-hidden="true" />
-                            거절 복원
+                            {busyKind === "reopen" ? (
+                              <>
+                                <Loader2
+                                  className="ui-icon-xs ui-spin"
+                                  aria-hidden="true"
+                                />
+                                복원 중...
+                              </>
+                            ) : (
+                              <>
+                                <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+                                거절 복원
+                              </>
+                            )}
                           </Button>
                         ) : null}
                         {canMutateFact ? (
@@ -465,20 +523,35 @@ export function FactReviewDrawer({
                               size="sm"
                               disabled={isBusy}
                               onClick={async () => {
-                                setBusyFactId(fact.fact_id);
+                                setBusyAction({
+                                  factId: fact.fact_id,
+                                  kind: "reject",
+                                });
                                 try {
                                   await onRejectFact(
                                     fact,
                                     "USER_REJECTED_IN_FACT_REVIEW"
                                   );
                                 } finally {
-                                  setBusyFactId(null);
+                                  setBusyAction(null);
                                 }
                               }}
                               data-testid={`fact-reject-btn-${fact.fact_id}`}
                             >
-                              <XCircle className="ui-icon-xs" aria-hidden="true" />
-                              거절
+                              {busyKind === "reject" ? (
+                                <>
+                                  <Loader2
+                                    className="ui-icon-xs ui-spin"
+                                    aria-hidden="true"
+                                  />
+                                  거절 중...
+                                </>
+                              ) : (
+                                <>
+                                  <XCircle className="ui-icon-xs" aria-hidden="true" />
+                                  거절
+                                </>
+                              )}
                             </Button>
                             {canApproveFact ? (
                               <Button
@@ -487,17 +560,32 @@ export function FactReviewDrawer({
                                 size="sm"
                                 disabled={isBusy}
                                 onClick={async () => {
-                                  setBusyFactId(fact.fact_id);
+                                  setBusyAction({
+                                    factId: fact.fact_id,
+                                    kind: "approve",
+                                  });
                                   try {
                                     await onApproveFact(fact);
                                   } finally {
-                                    setBusyFactId(null);
+                                    setBusyAction(null);
                                   }
                                 }}
                                 data-testid={`fact-approve-btn-${fact.fact_id}`}
                               >
-                                <Check className="ui-icon-xs" aria-hidden="true" />
-                                확인
+                                {busyKind === "approve" ? (
+                                  <>
+                                    <Loader2
+                                      className="ui-icon-xs ui-spin"
+                                      aria-hidden="true"
+                                    />
+                                    확인 중...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Check className="ui-icon-xs" aria-hidden="true" />
+                                    확인
+                                  </>
+                                )}
                               </Button>
                             ) : null}
                           </>

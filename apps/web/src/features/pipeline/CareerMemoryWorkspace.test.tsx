@@ -716,4 +716,70 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     expect(summary).toHaveTextContent("gemini-3.1-flash-lite");
     expect(summary).toHaveTextContent("Key AQ.A...9912");
   }, 15_000);
+
+  it("displays live mutation progress indicator (replacing stale prior banner) during bulk exclude and starts fresh after Step 1 rollback", async () => {
+    const user = userEvent.setup();
+    const adapter = new DemoPipelineAdapter({
+      stepDelayMs: 5,
+      storage: memoryStorage,
+    });
+
+    // Delay excludeWorkEvents with a deferred promise so we can assert live in-progress UI
+    let resolveExclude!: (res: Awaited<ReturnType<DemoPipelineAdapter["excludeWorkEvents"]>>) => void;
+    const origExclude = adapter.excludeWorkEvents.bind(adapter);
+    const excludeSpy = vi
+      .spyOn(adapter, "excludeWorkEvents")
+      .mockImplementation((events, options) => {
+        options?.onProgress?.(1, events.length);
+        return new Promise((resolve) => {
+          resolveExclude = (val) => resolve(val);
+        });
+      });
+
+    render(<CareerMemoryWorkspace modeOverride="demo" adapter={adapter} />);
+    await user.click(await screen.findByTestId("demo-github-signin-btn"));
+    await screen.findByTestId("step-1-repo-select");
+    await user.click(screen.getByTestId("confirm-lock-repo-btn"));
+    await screen.findByTestId("step-2-event-curation");
+
+    // 1. Confirm first event -> leaves a green success banner
+    await user.click(screen.getByTestId("event-confirm-btn-evt_repo_cm_core_1"));
+    const greenBanner = await screen.findByTestId("workspace-banner");
+    expect(greenBanner).toHaveTextContent("확정했습니다");
+
+    // 2. Select 2 events and click 일괄 제외 -> stale green banner MUST be replaced by live progress banner + floating bar progress!
+    await user.click(screen.getByTestId("event-checkbox-evt_repo_cm_core_1"));
+    await user.click(screen.getByTestId("event-checkbox-evt_repo_cm_core_2"));
+    await user.click(screen.getByTestId("event-bulk-exclude-btn"));
+
+    const progressBanner = await screen.findByTestId("workspace-mutation-progress");
+    expect(progressBanner).toHaveTextContent("작업 단위 제외 처리 중 (1/2)");
+    expect(screen.queryByTestId("workspace-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("event-bulk-exclude-btn")).toHaveTextContent(
+      "제외 중 (1/2)..."
+    );
+
+    // Resolve deferred exclude
+    const actualExcluded = await origExclude(
+      (await adapter.refreshWorkEvents("repo_cm_core")).slice(0, 2)
+    );
+    resolveExclude(actualExcluded);
+    excludeSpy.mockRestore();
+
+    await screen.findByTestId("workspace-banner");
+    expect(screen.getByTestId("event-filter-excluded")).toHaveTextContent("제외됨 2");
+
+    // 3. Rewind to Step 1 and re-analyze -> ALL prior Step 2 curations (confirms/excludes) MUST be wiped fresh!
+    await user.click(
+      screen.getByTestId("stepper-step-1").querySelector("button")!
+    );
+    await screen.findByTestId("step-1-rerun-trigger-btn");
+    await user.click(screen.getByTestId("step-1-rerun-trigger-btn"));
+    await screen.findByTestId("rollback-confirm-modal");
+    await user.click(screen.getByTestId("rollback-confirm-btn"));
+
+    await screen.findByTestId("step-2-event-curation");
+    expect(screen.getByTestId("event-filter-excluded")).toHaveTextContent("제외됨 0");
+    expect(screen.getByTestId("event-filter-confirmed")).toHaveTextContent("확정됨 0");
+  }, 15_000);
 });

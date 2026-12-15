@@ -507,11 +507,16 @@ export function MemoryOpsView({
                 data-testid="memory-search-submit-btn"
               >
                 {searching ? (
-                  <Loader2 className="ui-icon-xs cm-spin" aria-hidden="true" />
+                  <>
+                    <Loader2 className="ui-icon-xs cm-spin" aria-hidden="true" />
+                    검색 중...
+                  </>
                 ) : (
-                  <Search className="ui-icon-xs" aria-hidden="true" />
+                  <>
+                    <Search className="ui-icon-xs" aria-hidden="true" />
+                    검색
+                  </>
                 )}
-                검색
               </Button>
             </div>
 
@@ -568,7 +573,14 @@ export function MemoryOpsView({
                   disabled={searching}
                   onClick={() => void runSearch(nextCursor)}
                 >
-                  더 불러오기
+                  {searching ? (
+                    <>
+                      <Loader2 className="ui-icon-xs cm-spin" aria-hidden="true" />
+                      불러오는 중...
+                    </>
+                  ) : (
+                    "더 불러오기"
+                  )}
                 </Button>
               </div>
             ) : null}
@@ -645,9 +657,13 @@ export function MemoryOpsView({
                   data-testid="deletion-preview-btn"
                 >
                   {previewLoading ? (
-                    <Loader2 className="ui-icon-xs cm-spin" aria-hidden="true" />
-                  ) : null}
-                  영향 범위 미리보기
+                    <>
+                      <Loader2 className="ui-icon-xs cm-spin" aria-hidden="true" />
+                      영향 범위 계산 중...
+                    </>
+                  ) : (
+                    "영향 범위 미리보기"
+                  )}
                 </Button>
               </div>
 
@@ -717,7 +733,17 @@ export function MemoryOpsView({
                       onClick={() => void handleConfirmDeletion()}
                       data-testid="deletion-confirm-btn"
                     >
-                      {deleting ? "삭제 요청 중..." : "영구 삭제 실행"}
+                      {deleting ? (
+                        <>
+                          <Loader2
+                            className="ui-icon-xs cm-spin"
+                            aria-hidden="true"
+                          />
+                          삭제 요청 중...
+                        </>
+                      ) : (
+                        "영구 삭제 실행"
+                      )}
                     </Button>
                   </div>
                 </div>
@@ -754,7 +780,7 @@ export function MemoryOpsView({
                         className={`ui-icon-xs ${pollingJob ? "cm-spin" : ""}`}
                         aria-hidden="true"
                       />
-                      상태 새로고침
+                      {pollingJob ? "확인 중..." : "상태 새로고침"}
                     </Button>
                   </div>
                   <div className="cm-atom-list" style={{ marginTop: "0.5rem" }}>

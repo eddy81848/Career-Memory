@@ -803,4 +803,90 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     expect(screen.getByTestId("event-filter-excluded")).toHaveTextContent("제외됨 0");
     expect(screen.getByTestId("event-filter-confirmed")).toHaveTextContent("확정됨 0");
   }, 15_000);
+
+  it("supports Step 2 3-way split -> unsplit restore, direct Project Hub trash delete + Step 1 public repo discovery/re-add, and account withdrawal", async () => {
+    const user = userEvent.setup();
+    const adapter = new DemoPipelineAdapter({
+      stepDelayMs: 5,
+      storage: memoryStorage,
+    });
+
+    render(<CareerMemoryWorkspace modeOverride="demo" adapter={adapter} />);
+
+    await user.click(await screen.findByTestId("demo-github-signin-btn"));
+    await screen.findByTestId("step-1-repo-select");
+
+    // 1. Step 1: Discover own public GitHub repos and add a new public repo directly
+    await user.click(screen.getByTestId("step1-discover-repos-btn"));
+    await screen.findByTestId("step1-discover-results");
+    await user.click(
+      screen.getByTestId("step1-discover-add-dohyun-dev/distributed-kv-raft")
+    );
+    expect(await screen.findByTestId("workspace-banner")).toHaveTextContent(
+      "dohyun-dev/distributed-kv-raft"
+    );
+
+    // Lock the newly added public repo and proceed to Step 2
+    await user.click(screen.getByTestId("confirm-lock-repo-btn"));
+    await screen.findByTestId("step-2-event-curation");
+
+    // 2. Step 2: Open Split modal, add a 3rd part (+ 파트 추가), split into 3 segments, then Unsplit (분할 취소)!
+    const splitButtons = screen.getAllByRole("button", { name: "분할" });
+    await user.click(splitButtons[0]);
+    await screen.findByTestId("event-split-modal");
+
+    await user.click(await screen.findByTestId("split-add-part-btn"));
+    const titleCInput = await screen.findByTestId("split-title-c-input");
+    await user.clear(titleCInput);
+    await user.type(titleCInput, "파트 3 — 테스트 및 검증");
+    await user.click(screen.getByTestId("confirm-split-btn"));
+
+    const splitBanner = await screen.findByTestId("workspace-banner");
+    expect(splitBanner).toHaveTextContent("3개");
+
+    // Every split segment card offers "분할 취소" -> click it to restore parent PR!
+    const unsplitBtns = screen.getAllByRole("button", { name: "분할 취소" });
+    expect(unsplitBtns.length).toBeGreaterThanOrEqual(3);
+    await user.click(unsplitBtns[0]);
+    await screen.findByTestId("event-unsplit-modal");
+    await user.click(screen.getByTestId("confirm-unsplit-btn"));
+
+    expect(await screen.findByTestId("workspace-banner")).toHaveTextContent(
+      "분할을 취소하고 원본 작업 단위로 복원했습니다"
+    );
+    expect(screen.queryByRole("button", { name: "분할 취소" })).not.toBeInTheDocument();
+
+    // 3. Project Hub: Direct Trash button (no "삭제 관리" button on cards) deletes the project cleanly
+    await user.click(screen.getByTestId("topbar-projects-btn"));
+    await screen.findByTestId("project-hub-view");
+    expect(screen.queryByText("삭제 관리")).not.toBeInTheDocument();
+
+    const trashBtn = screen.getByRole("button", {
+      name: /dohyun-dev\/distributed-kv-raft 프로젝트 삭제/,
+    });
+    await user.click(trashBtn);
+    await screen.findByTestId("hub-delete-confirm-modal");
+    await user.click(screen.getByTestId("hub-confirm-delete-btn"));
+
+    expect(await screen.findByTestId("workspace-banner")).toHaveTextContent(
+      "프로젝트가 삭제되었습니다"
+    );
+
+    // 4. Profile Settings -> Account Withdrawal (회원 탈퇴) returns to AuthGate with clean-slate notice
+    await user.click(screen.getByTestId("topbar-profile-trigger"));
+    await screen.findByTestId("profile-settings-modal");
+    await user.click(screen.getByTestId("settings-withdraw-btn"));
+    await screen.findByTestId("settings-withdraw-modal");
+
+    const confirmWithdrawBtn = screen.getByTestId("settings-withdraw-confirm-btn");
+    expect(confirmWithdrawBtn).toBeDisabled();
+    await user.click(screen.getByTestId("settings-withdraw-ack-checkbox"));
+    expect(confirmWithdrawBtn).toBeEnabled();
+    await user.click(confirmWithdrawBtn);
+
+    await screen.findByTestId("auth-gate-view");
+    expect(screen.getByTestId("auth-gate-notice")).toHaveTextContent(
+      "회원 탈퇴가 완료되었습니다"
+    );
+  }, 20_000);
 });

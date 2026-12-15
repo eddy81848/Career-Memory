@@ -710,6 +710,256 @@ export async function handleAuthLogout(
 }
 
 /**
+ * `POST /auth/withdraw` — CSRF-protected account withdrawal:
+ * 1. Calls Backend `POST /v1/me/withdraw` to wipe all workspace data & soft-delete membership.
+ * 2. Revokes Supabase Auth sessions globally (`scope=global`).
+ * 3. Clears all BFF cookies (`cm_session`, `cm_ai_cfg`, `cm_pipe`) so next login starts fresh.
+ */
+export async function handleAuthWithdraw(
+  request: Request,
+  deps?: BffDependencies
+): Promise<Response> {
+  let resolved: ReturnType<typeof resolveDeps>;
+  try {
+    resolved = resolveDeps(deps);
+  } catch (err) {
+    return handleConfigError(err);
+  }
+  const { config, fetchImpl, nowSeconds, refreshCoordinator } = resolved;
+
+  if (!verifyOriginAndFetchSite(request, config)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Cross-origin or missing Origin header rejected.",
+      false
+    );
+  }
+
+  const { session } = readSessionFromRequest(request, config);
+  if (!session) {
+    return errorResponse(
+      401,
+      "UNAUTHENTICATED",
+      "Active authenticated session is required for account withdrawal.",
+      false
+    );
+  }
+
+  const providedCsrf = request.headers.get("x-csrf-token");
+  if (!verifySessionCsrfToken(config.cookieSecret, session, providedCsrf)) {
+    return errorResponse(
+      403,
+      "CSRF_VALIDATION_FAILED",
+      "Invalid or missing CSRF token.",
+      false
+    );
+  }
+
+  const now = nowSeconds();
+  const refreshOutcome = await refreshCoordinator.ensureFreshSession({
+    session,
+    config,
+    fetchImpl,
+    nowSeconds: now,
+  });
+
+  if (refreshOutcome.status === "expired") {
+    refreshCoordinator.clearSession(session.session_id);
+    return errorResponse(
+      401,
+      "SESSION_EXPIRED",
+      "Your session has expired. Please sign in again.",
+      false,
+      [buildClearSessionCookieHeader(config)]
+    );
+  }
+
+  if (refreshOutcome.status === "unavailable") {
+    return errorResponse(
+      503,
+      "AUTH_VERIFICATION_UNAVAILABLE",
+      "Authentication refresh service is temporarily unavailable.",
+      true
+    );
+  }
+
+  const activeSession = refreshOutcome.session;
+  const rotatedCookies = refreshOutcome.rotated
+    ? [buildSetSessionCookieHeader(activeSession, config)]
+    : [];
+
+  let workspaceId = (request.headers.get("x-workspace-id") || "").trim();
+  let reason = "User requested account withdrawal";
+  try {
+    const bodyText = await request.text();
+    const parsed = parseOptionalJsonObject(bodyText);
+    if (
+      !workspaceId &&
+      typeof parsed?.workspace_id === "string" &&
+      parsed.workspace_id.trim()
+    ) {
+      workspaceId = parsed.workspace_id.trim();
+    }
+    if (typeof parsed?.reason === "string" && parsed.reason.trim()) {
+      reason = parsed.reason.trim().slice(0, 240);
+    }
+  } catch {
+    // Keep defaults
+  }
+
+  const requestId =
+    request.headers.get("x-request-id")?.trim() || crypto.randomUUID();
+
+  // If workspace_id was omitted by caller, resolve it via Backend GET /v1/session?enrich_github=none
+  if (!workspaceId) {
+    const sessionHeaders: Record<string, string> = {
+      Authorization: `Bearer ${activeSession.access_token}`,
+      Accept: "application/json",
+      "X-Request-ID": requestId,
+    };
+    if (config.originHmacSecret) {
+      sessionHeaders[ORIGIN_AUTH_HEADER] = signOriginAuthHeader({
+        secret: config.originHmacSecret,
+        method: "GET",
+        pathname: "/v1/session",
+        timestampSeconds: now,
+      });
+    }
+    try {
+      const sessionResp = await fetchImpl(
+        `${config.apiOrigin}/v1/session?enrich_github=none`,
+        {
+          method: "GET",
+          cache: "no-store",
+          headers: sessionHeaders,
+        }
+      );
+      if (sessionResp.ok) {
+        const sessionObj = parseOptionalJsonObject(await sessionResp.text());
+        if (typeof sessionObj?.workspace_id === "string") {
+          workspaceId = sessionObj.workspace_id.trim();
+        }
+      }
+    } catch {
+      return errorResponse(
+        503,
+        "BACKEND_UNAVAILABLE",
+        "Account withdrawal backend is temporarily unavailable.",
+        true,
+        rotatedCookies,
+        requestId
+      );
+    }
+  }
+
+  if (!workspaceId) {
+    return errorResponse(
+      400,
+      "WORKSPACE_SCOPE_REQUIRED",
+      "Could not determine active workspace for account withdrawal.",
+      false,
+      rotatedCookies,
+      requestId
+    );
+  }
+
+  const withdrawHeaders: Record<string, string> = {
+    Authorization: `Bearer ${activeSession.access_token}`,
+    Accept: "application/json",
+    "Content-Type": "application/json",
+    "X-Workspace-ID": workspaceId,
+    "X-Request-ID": requestId,
+  };
+  if (config.originHmacSecret) {
+    withdrawHeaders[ORIGIN_AUTH_HEADER] = signOriginAuthHeader({
+      secret: config.originHmacSecret,
+      method: "POST",
+      pathname: "/v1/me/withdraw",
+      timestampSeconds: now,
+    });
+  }
+
+  let backendResp: Response;
+  try {
+    backendResp = await fetchImpl(`${config.apiOrigin}/v1/me/withdraw`, {
+      method: "POST",
+      cache: "no-store",
+      headers: withdrawHeaders,
+      body: JSON.stringify({ reason }),
+    });
+  } catch {
+    return errorResponse(
+      503,
+      "BACKEND_UNAVAILABLE",
+      "Account withdrawal backend is temporarily unavailable.",
+      true,
+      rotatedCookies,
+      requestId
+    );
+  }
+
+  const rawBody = await backendResp.text();
+  const parsedBody = parseOptionalJsonObject(rawBody);
+  const backendErrorCode = extractErrorCode(parsedBody);
+
+  if (!backendResp.ok) {
+    const backendErrorObj =
+      parsedBody?.error && typeof parsedBody.error === "object"
+        ? (parsedBody.error as Record<string, unknown>)
+        : null;
+    const msg =
+      typeof backendErrorObj?.message === "string" &&
+      backendErrorObj.message.trim()
+        ? backendErrorObj.message.trim()
+        : `Account withdrawal failed (HTTP ${backendResp.status}).`;
+    return errorResponse(
+      backendResp.status,
+      backendErrorCode || "ACCOUNT_WITHDRAW_FAILED",
+      msg,
+      backendResp.status >= 500,
+      rotatedCookies,
+      requestId
+    );
+  }
+
+  // Revoke all Supabase sessions globally on best-effort basis
+  try {
+    await fetchImpl(
+      `${config.supabaseUrl}/auth/v1/logout?scope=global`,
+      {
+        method: "POST",
+        cache: "no-store",
+        headers: {
+          Authorization: `Bearer ${activeSession.access_token}`,
+          apikey: config.supabaseAnonKey,
+          Accept: "application/json",
+        },
+      }
+    );
+  } catch {
+    // Always clear local cookies once DB withdrawal succeeded
+  }
+
+  refreshCoordinator.clearSession(activeSession.session_id);
+  return jsonPrivateResponse(
+    {
+      withdrawn: true,
+      authenticated: false,
+      purged_workspace_ids: Array.isArray(parsedBody?.purged_workspace_ids)
+        ? parsedBody.purged_workspace_ids
+        : [workspaceId],
+    },
+    200,
+    [
+      buildClearSessionCookieHeader(config),
+      buildClearAiConfigCookieHeader(config),
+      buildClearPipelineStateCookieHeader(config),
+    ]
+  );
+}
+
+/**
  * `GET /auth/session` — Returns non-secret session metadata + session-bound CSRF token
  * by calling Backend `GET /v1/session` server-to-server (OD010-2 / OD010-4 / OD010-5).
  */

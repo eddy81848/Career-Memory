@@ -343,7 +343,10 @@ export interface PipelineWorkspaceState {
 export type PendingMutationKind =
   | "auth:signin"
   | "auth:signout"
+  | "auth:withdraw"
   | "rollback:confirm"
+  | "project:delete"
+  | "repos:add"
   | "events:confirm"
   | "events:confirm-all"
   | "events:exclude"
@@ -352,6 +355,7 @@ export type PendingMutationKind =
   | "events:merge"
   | "events:dissolve"
   | "events:split"
+  | "events:unsplit"
   | "events:refresh"
   | "proposals:confirm"
   | "proposals:confirm-all"

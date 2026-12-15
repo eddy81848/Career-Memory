@@ -373,6 +373,7 @@ export type PipelineAction =
     }
   | {
       type: "SIGN_OUT";
+      bannerNotice?: WorkspaceBannerNotice | null;
     }
   | {
       type: "SET_LLM_CONFIG";
@@ -381,6 +382,11 @@ export type PipelineAction =
   | {
       type: "SET_REPOSITORIES";
       repositories: RepositoryCandidate[];
+    }
+  | {
+      type: "REMOVE_REPOSITORY_AND_PROJECTS";
+      repoId: string;
+      bannerNotice?: WorkspaceBannerNotice | null;
     }
   | {
       type: "CREATE_NEW_PROJECT";
@@ -644,6 +650,61 @@ function updateProjectById(
   };
 }
 
+function projectPriorityScore(project: PipelineProject): [number, number, number, string] {
+  return [
+    project.currentStep,
+    project.workEvents.length,
+    project.proposals.length,
+    project.updatedAt || "",
+  ];
+}
+
+function isHigherPriorityProject(a: PipelineProject, b: PipelineProject): boolean {
+  const [aStep, aEv, aProp, aUpd] = projectPriorityScore(a);
+  const [bStep, bEv, bProp, bUpd] = projectPriorityScore(b);
+  if (aStep !== bStep) return aStep > bStep;
+  if (aEv !== bEv) return aEv > bEv;
+  if (aProp !== bProp) return aProp > bProp;
+  return aUpd > bUpd;
+}
+
+function dedupeLockedProjects(
+  projects: PipelineProject[],
+  activeProjectId: string | null
+): { projects: PipelineProject[]; activeProjectId: string | null } {
+  const bestByRepo = new Map<string, PipelineProject>();
+  for (const project of projects) {
+    const repoId = project.lockedRepository?.repoId;
+    if (!repoId) continue;
+    const prev = bestByRepo.get(repoId);
+    if (!prev || isHigherPriorityProject(project, prev)) {
+      bestByRepo.set(repoId, project);
+    }
+  }
+
+  let nextActiveId = activeProjectId;
+  const emittedRepos = new Set<string>();
+  const deduped: PipelineProject[] = [];
+
+  for (const project of projects) {
+    const repoId = project.lockedRepository?.repoId;
+    if (!repoId) {
+      deduped.push(project);
+      continue;
+    }
+    const winner = bestByRepo.get(repoId)!;
+    if (project.id === activeProjectId && winner.id !== project.id) {
+      nextActiveId = winner.id;
+    }
+    if (!emittedRepos.has(repoId)) {
+      emittedRepos.add(repoId);
+      deduped.push(winner);
+    }
+  }
+
+  return { projects: deduped, activeProjectId: nextActiveId };
+}
+
 export function pipelineReducer(
   state: PipelineWorkspaceState,
   action: PipelineAction
@@ -664,12 +725,16 @@ export function pipelineReducer(
         routePath,
       } = action.payload;
 
-      let resolvedActiveId = activeProjectId;
-      let resolvedProjects = projects.map((p) => ({
-        ...p,
-        // Auto-Resume opens directly at the project's actual progress step unless a deep-link route targets a completed step
-        viewingStep: p.currentStep,
-      }));
+      const dedupedResult = dedupeLockedProjects(
+        projects.map((p) => ({
+          ...p,
+          // Auto-Resume opens directly at the project's actual progress step unless a deep-link route targets a completed step
+          viewingStep: p.currentStep,
+        })),
+        activeProjectId
+      );
+      let resolvedActiveId = dedupedResult.activeProjectId;
+      let resolvedProjects = dedupedResult.projects;
 
       if (resolvedProjects.length === 0) {
         const created = createNewPipelineProject({
@@ -784,10 +849,13 @@ export function pipelineReducer(
         authStatus: "unauthenticated",
         projects: [resetProject],
         activeProjectId: resetProject.id,
-        bannerNotice: {
-          tone: "info",
-          message: "로그아웃되었습니다.",
-        },
+        bannerNotice:
+          action.bannerNotice !== undefined
+            ? action.bannerNotice
+            : {
+                tone: "info",
+                message: "로그아웃되었습니다.",
+              },
       };
     }
 
@@ -802,6 +870,43 @@ export function pipelineReducer(
         ...state,
         repositories: action.repositories,
       };
+
+    case "REMOVE_REPOSITORY_AND_PROJECTS": {
+      const nextRepos = state.repositories.filter(
+        (r) => r.repoId !== action.repoId
+      );
+      const remainingProjects = state.projects.filter(
+        (p) => p.lockedRepository?.repoId !== action.repoId
+      );
+      if (remainingProjects.length === 0) {
+        const fresh = createNewPipelineProject({ initialStep: 1 });
+        return {
+          ...state,
+          repositories: nextRepos,
+          projects: [fresh],
+          activeProjectId: fresh.id,
+          pendingRollback: null,
+          ...(action.bannerNotice !== undefined
+            ? { bannerNotice: action.bannerNotice }
+            : {}),
+        };
+      }
+      const activeStillExists = remainingProjects.some(
+        (p) => p.id === state.activeProjectId
+      );
+      return {
+        ...state,
+        repositories: nextRepos,
+        projects: remainingProjects,
+        activeProjectId: activeStillExists
+          ? state.activeProjectId
+          : remainingProjects[0].id,
+        pendingRollback: null,
+        ...(action.bannerNotice !== undefined
+          ? { bannerNotice: action.bannerNotice }
+          : {}),
+      };
+    }
 
     case "CREATE_NEW_PROJECT": {
       const created =
@@ -888,6 +993,37 @@ export function pipelineReducer(
             message: `이 프로젝트는 이미 ${active.lockedRepository.fullName} 레포지토리에 고정되어 있습니다. 다른 레포지토리를 분석하려면 새 프로젝트를 생성해 주세요.`,
           },
         };
+      }
+
+      if (active.lockedRepository === null) {
+        const existingForRepo = state.projects.find(
+          (p) =>
+            p.id !== active.id &&
+            p.lockedRepository?.repoId === action.repository.repoId
+        );
+        if (existingForRepo) {
+          const remaining = state.projects
+            .filter((p) => p.id !== active.id)
+            .map((p) =>
+              p.id === existingForRepo.id
+                ? { ...p, viewingStep: p.currentStep }
+                : p
+            );
+          return {
+            ...state,
+            projects: remaining,
+            activeProjectId: existingForRepo.id,
+            view: "pipeline",
+            pendingRollback: null,
+            bannerNotice:
+              existingForRepo.currentStep >= 2
+                ? {
+                    tone: "info",
+                    message: `${existingForRepo.lockedRepository?.fullName ?? action.repository.fullName} 프로젝트가 이미 존재해 기존 프로젝트(Step ${existingForRepo.currentStep})로 이동했습니다.`,
+                  }
+                : null,
+          };
+        }
       }
 
       const now = action.nowIso ?? new Date().toISOString();

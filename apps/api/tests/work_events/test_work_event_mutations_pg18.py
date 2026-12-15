@@ -1479,3 +1479,186 @@ def test_before_commit_hook_crash_rolls_back_all_tables_and_idempotency_retry_co
             assert cur.fetchone()[0] == 1
             cur.execute("SELECT COUNT(*) FROM public.outbox_events WHERE workspace_id = %s::uuid AND event_type = 'WORK_EVENT_COMPOSITE_MERGED'", (ws_id,))
             assert cur.fetchone()[0] == 1
+
+
+# =============================================================================
+# 6. UNSPLIT (RESTORE PARENT) + N-WAY RE-SPLIT (PG18)
+# =============================================================================
+def test_unsplit_restores_parent_revokes_split_cannot_link_and_allows_3way_resplit_pg18(
+    pg18_cluster: EphemeralBackfillPg18Cluster,
+) -> None:
+    seed = seed_workspace_repo_and_sync_run(pg18_cluster, repo_name="acme-syn-lab/unsplit-repo")
+    access = _access_for(seed)
+    ws_id, res_id = seed["workspace_id"], seed["source_resource_id"]
+
+    pr_so, _ = _insert_source_object(
+        pg18_cluster,
+        workspace_id=ws_id,
+        source_resource_id=res_id,
+        object_type=SourceObjectType.PR,
+        provider_object_id="PR#701",
+    )
+    c1, _ = _insert_source_object(
+        pg18_cluster,
+        workspace_id=ws_id,
+        source_resource_id=res_id,
+        object_type=SourceObjectType.COMMIT,
+        provider_object_id="c7010001",
+    )
+    c2, _ = _insert_source_object(
+        pg18_cluster,
+        workspace_id=ws_id,
+        source_resource_id=res_id,
+        object_type=SourceObjectType.COMMIT,
+        provider_object_id="c7010002",
+    )
+    c3, _ = _insert_source_object(
+        pg18_cluster,
+        workspace_id=ws_id,
+        source_resource_id=res_id,
+        object_type=SourceObjectType.COMMIT,
+        provider_object_id="c7010003",
+    )
+    other_pr, _ = _insert_source_object(
+        pg18_cluster,
+        workspace_id=ws_id,
+        source_resource_id=res_id,
+        object_type=SourceObjectType.PR,
+        provider_object_id="PR#702",
+    )
+
+    ev_parent = _insert_work_event_with_v1(
+        pg18_cluster,
+        access,
+        anchor_mode=WorkEventAnchorMode.PR,
+        title="PR #701: Multi-module refactor",
+        primary_anchor_source_object_id=pr_so,
+        extra_must_link_ids=[
+            (c1, "PR_COMMIT"),
+            (c2, "PR_COMMIT"),
+            (c3, "PR_COMMIT"),
+        ],
+    )
+    ev_other = _insert_work_event_with_v1(
+        pg18_cluster,
+        access,
+        anchor_mode=WorkEventAnchorMode.PR,
+        title="PR #702: Companion PR",
+        primary_anchor_source_object_id=other_pr,
+    )
+
+    with _make_client(pg18_cluster, [access]) as client:
+        # 1. Split parent PR into 2 segments
+        r_split = client.post(
+            f"/v1/work-events/{ev_parent}/actions/split",
+            headers={"Idempotency-Key": "unsplit-split-2way", "If-Match": '"v1"'},
+            json={
+                "expected_version": 1,
+                "partitions": [
+                    {"title": "Part 1", "source_object_ids": [pr_so, c1]},
+                    {"title": "Part 2", "source_object_ids": [c2, c3]},
+                ],
+            },
+        )
+        assert r_split.status_code == 200, r_split.text
+        segs = r_split.json()["created_segments"]
+        assert len(segs) == 2
+        seg1_id, seg2_id = segs[0]["event_id"], segs[1]["event_id"]
+
+        # Verify split_parent_event_id is returned on summary list & detail
+        r_list = client.get("/v1/work-events", params={"source_resource_id": res_id})
+        assert r_list.status_code == 200, r_list.text
+        by_id = {it["event_id"]: it for it in r_list.json()["items"]}
+        assert by_id[seg1_id]["split_parent_event_id"] == ev_parent
+        assert by_id[seg2_id]["split_parent_event_id"] == ev_parent
+        assert ev_parent not in by_id
+
+        # 2. Merge seg1 with ev_other -> unsplit of seg2 MUST fail with 409 SEGMENT_IN_ACTIVE_COMPOSITE
+        r_merge = client.post(
+            "/v1/work-events/actions/merge",
+            headers={"Idempotency-Key": "unsplit-merge-blocker"},
+            json={
+                "members": [
+                    {"event_id": seg1_id, "expected_version": 1},
+                    {"event_id": ev_other, "expected_version": 1},
+                ],
+                "title": "Merged With Split Segment",
+            },
+        )
+        assert r_merge.status_code == 200, r_merge.text
+        comp_id = r_merge.json()["composite_event"]["event_id"]
+
+        r_unsplit_blocked = client.post(
+            f"/v1/work-events/{seg2_id}/actions/unsplit",
+            headers={"Idempotency-Key": "unsplit-blocked-1", "If-Match": '"v1"'},
+            json={"expected_version": 1},
+        )
+        assert r_unsplit_blocked.status_code == 409
+        assert r_unsplit_blocked.json()["error"]["code"] == "SEGMENT_IN_ACTIVE_COMPOSITE"
+
+        # 3. Dissolve the composite first, then attach a Fact+Claim to seg2 to verify STALE cascade
+        r_dissolve = client.post(
+            f"/v1/work-events/{comp_id}/actions/dissolve",
+            headers={"Idempotency-Key": "unsplit-dissolve-1", "If-Match": '"v1"'},
+            json={"expected_version": 1},
+        )
+        assert r_dissolve.status_code == 200, r_dissolve.text
+
+        seg2_fact, seg2_claim = _insert_fact_and_claim(pg18_cluster, workspace_id=ws_id, event_id=seg2_id)
+
+        # 4. Unsplit seg2 -> restores ev_parent, supersedes both seg1 & seg2, revokes SPLIT constraints
+        r_unsplit = client.post(
+            f"/v1/work-events/{seg2_id}/actions/unsplit",
+            headers={"Idempotency-Key": "unsplit-ok-1", "If-Match": '"v1"'},
+            json={"expected_version": 1, "reason": "Re-splitting into 3 parts"},
+        )
+        assert r_unsplit.status_code == 200, r_unsplit.text
+        u_body = r_unsplit.json()
+        assert u_body["restored_parent"]["event_id"] == ev_parent
+        assert u_body["restored_parent"]["status"] == "CANDIDATE"
+        assert u_body["restored_parent"]["is_active_top_level"] is True
+        assert set(u_body["superseded_segment_ids"]) == {seg1_id, seg2_id}
+        assert len(u_body["revoked_constraint_ids"]) == 1
+        assert u_body["stale_downstream_impact"]["stale_fact_count"] >= 1
+        assert u_body["stale_downstream_impact"]["stale_claim_count"] >= 1
+
+        # Verify downstream fact/claim marked STALE
+        with pg18_cluster.admin_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT status FROM public.facts WHERE id = %s::uuid", (seg2_fact,))
+                assert cur.fetchone()[0] == "STALE"
+                cur.execute("SELECT status FROM public.claims WHERE id = %s::uuid", (seg2_claim,))
+                assert cur.fetchone()[0] == "STALE"
+
+        # Idempotent replay returns exact cached result
+        r_unsplit_replay = client.post(
+            f"/v1/work-events/{seg2_id}/actions/unsplit",
+            headers={"Idempotency-Key": "unsplit-ok-1", "If-Match": '"v1"'},
+            json={"expected_version": 1, "reason": "Re-splitting into 3 parts"},
+        )
+        assert r_unsplit_replay.status_code == 200
+        assert r_unsplit_replay.json()["restored_parent"]["event_id"] == ev_parent
+
+        # 5. Re-split the restored parent PR into 3 parts!
+        parent_ver = u_body["restored_parent"]["version"]
+        r_resplit_3way = client.post(
+            f"/v1/work-events/{ev_parent}/actions/split",
+            headers={
+                "Idempotency-Key": "unsplit-resplit-3way",
+                "If-Match": f'"v{parent_ver}"',
+            },
+            json={
+                "expected_version": parent_ver,
+                "partitions": [
+                    {"title": "Part A", "source_object_ids": [pr_so, c1]},
+                    {"title": "Part B", "source_object_ids": [c2]},
+                    {"title": "Part C", "source_object_ids": [c3]},
+                ],
+            },
+        )
+        assert r_resplit_3way.status_code == 200, r_resplit_3way.text
+        segs_3 = r_resplit_3way.json()["created_segments"]
+        assert len(segs_3) == 3
+        assert all(s["split_parent_event_id"] == ev_parent for s in segs_3)
+        # 3 segments => C(3, 2) = 3 pairwise CANNOT_LINK constraints
+        assert len(r_resplit_3way.json()["pairwise_constraints_created"]) == 3

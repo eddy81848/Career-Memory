@@ -1444,6 +1444,12 @@ class PostgresWorkEventsReadService:
             direct_commit_badge=direct_commit_badge,
             composite_summary=composite_summary,
             activity_summary=effective_activity_summary,
+            split_parent_event_id=(
+                str(summary_metadata["parent_event_id"]).strip()
+                if isinstance(summary_metadata.get("parent_event_id"), str)
+                and str(summary_metadata["parent_event_id"]).strip()
+                else None
+            ),
             policy_state=policy_state,
             primary_anchor_source_object_id=primary_anchor_id,
             anchor_scope=anchor_scope,
@@ -1977,6 +1983,12 @@ class PostgresWorkEventsReadService:
                     direct_commit_badge=direct_commit_badge,
                     composite_summary=composite_summary,
                     activity_summary=effective_activity_summary,
+                    split_parent_event_id=(
+                        str(summary_metadata["parent_event_id"]).strip()
+                        if isinstance(summary_metadata.get("parent_event_id"), str)
+                        and str(summary_metadata["parent_event_id"]).strip()
+                        else None
+                    ),
                     policy_state=policy_state,
                 )
             )
@@ -2107,6 +2119,12 @@ class PostgresWorkEventsReadService:
             direct_commit_badge=direct_commit_badge,
             composite_summary=composite_summary,
             activity_summary=extract_activity_summary(summary_metadata),
+            split_parent_event_id=(
+                str(summary_metadata["parent_event_id"]).strip()
+                if isinstance(summary_metadata.get("parent_event_id"), str)
+                and str(summary_metadata["parent_event_id"]).strip()
+                else None
+            ),
             policy_state=policy_state,
         )
 

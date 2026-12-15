@@ -20,6 +20,7 @@ import {
   handleAuthLogin,
   handleAuthLogout,
   handleAuthSession,
+  handleAuthWithdraw,
   handleBffProxy,
   type BffDependencies,
 } from "@/server/bff/handlers";
@@ -1149,6 +1150,140 @@ describe("OD-010 / OD-013 Next.js BFF Security & Proxy Handlers", () => {
       );
       expect(capturedAuth).toBe("Bearer valid-dev-session-token");
       expect(capturedOriginAuth).toMatch(/^t=\d+,sig=[0-9a-f]{64}$/);
+    });
+  });
+
+  describe("handleAuthWithdraw (POST /auth/withdraw)", () => {
+    it("enforces Origin + CSRF, calls backend POST /v1/me/withdraw + Supabase global logout, and clears all BFF cookies", async () => {
+      const now = 1_765_000_000;
+      const session: SessionEnvelope = {
+        access_token: "withdraw-access-token",
+        refresh_token: "withdraw-refresh-token",
+        expires_at: now + 3600,
+        user_sub: SAMPLE_BACKEND_SESSION.user_id,
+        session_id: "sess-withdraw-001",
+        issued_at: now,
+      };
+      const { cookieHeader, csrfToken } = buildSignedSessionCookie(session);
+
+      const calls: Array<{ url: string; method: string; originAuth: string | null; wsId: string | null }> = [];
+      const deps = buildDeps({
+        nowSeconds: () => now,
+        fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          const hdrs = new Headers(init?.headers);
+          calls.push({
+            url,
+            method: (init?.method || "GET").toUpperCase(),
+            originAuth: hdrs.get(ORIGIN_AUTH_HEADER),
+            wsId: hdrs.get("x-workspace-id"),
+          });
+          if (url.endsWith("/v1/me/withdraw")) {
+            return jsonResponse(
+              {
+                withdrawn: true,
+                user_id: SAMPLE_BACKEND_SESSION.user_id,
+                purged_workspace_ids: [SAMPLE_BACKEND_SESSION.workspace_id],
+              },
+              200
+            );
+          }
+          if (url.includes("/auth/v1/logout?scope=global")) {
+            return new Response(null, { status: 204 });
+          }
+          return jsonResponse({}, 404);
+        }) as typeof fetch,
+      });
+
+      // 1. Missing CSRF -> 403
+      const badCsrfRes = await handleAuthWithdraw(
+        new Request("https://app.career-memory.example/auth/withdraw", {
+          method: "POST",
+          headers: {
+            Origin: "https://app.career-memory.example",
+            "Sec-Fetch-Site": "same-origin",
+            Cookie: cookieHeader,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ workspace_id: SAMPLE_BACKEND_SESSION.workspace_id }),
+        }),
+        deps
+      );
+      expect(badCsrfRes.status).toBe(403);
+      expect(calls).toHaveLength(0);
+
+      // 2. Valid CSRF -> withdraws in backend, revokes Supabase global session, clears all 3 cookies
+      const okRes = await handleAuthWithdraw(
+        new Request("https://app.career-memory.example/auth/withdraw", {
+          method: "POST",
+          headers: {
+            Origin: "https://app.career-memory.example",
+            "Sec-Fetch-Site": "same-origin",
+            Cookie: cookieHeader,
+            "X-CSRF-Token": csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            workspace_id: SAMPLE_BACKEND_SESSION.workspace_id,
+            reason: "Start fresh",
+          }),
+        }),
+        deps
+      );
+      expect(okRes.status).toBe(200);
+      const okBody = (await okRes.json()) as { withdrawn: boolean; authenticated: boolean };
+      expect(okBody.withdrawn).toBe(true);
+      expect(okBody.authenticated).toBe(false);
+
+      expect(calls).toHaveLength(2);
+      expect(calls[0].url).toBe("https://api.internal.example/v1/me/withdraw");
+      expect(calls[0].method).toBe("POST");
+      expect(calls[0].wsId).toBe(SAMPLE_BACKEND_SESSION.workspace_id);
+      expect(calls[0].originAuth).toMatch(/^t=\d+,sig=[0-9a-f]{64}$/);
+      expect(calls[1].url).toBe("https://supabase.test.example/auth/v1/logout?scope=global");
+
+      const setCookies = okRes.headers.getSetCookie();
+      expect(setCookies.some((c) => c.startsWith(`${TEST_CONFIG.sessionCookieName}=`) && c.includes("Max-Age=0"))).toBe(true);
+      expect(setCookies.some((c) => c.startsWith(`${TEST_CONFIG.aiConfigCookieName}=`) && c.includes("Max-Age=0"))).toBe(true);
+      expect(setCookies.some((c) => c.startsWith(`${TEST_CONFIG.pipelineStateCookieName}=`) && c.includes("Max-Age=0"))).toBe(true);
+    });
+
+    it("preserves session cookie if backend POST /v1/me/withdraw returns 500", async () => {
+      const now = 1_765_000_000;
+      const session: SessionEnvelope = {
+        access_token: "withdraw-fail-token",
+        refresh_token: "withdraw-fail-refresh",
+        expires_at: now + 3600,
+        user_sub: SAMPLE_BACKEND_SESSION.user_id,
+        session_id: "sess-withdraw-002",
+        issued_at: now,
+      };
+      const { cookieHeader, csrfToken } = buildSignedSessionCookie(session);
+      const deps = buildDeps({
+        nowSeconds: () => now,
+        fetchImpl: (async () =>
+          jsonResponse(
+            { error: { code: "DB_ERROR", message: "Temporary database error" } },
+            500
+          )) as typeof fetch,
+      });
+
+      const failRes = await handleAuthWithdraw(
+        new Request("https://app.career-memory.example/auth/withdraw", {
+          method: "POST",
+          headers: {
+            Origin: "https://app.career-memory.example",
+            "Sec-Fetch-Site": "same-origin",
+            Cookie: cookieHeader,
+            "X-CSRF-Token": csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ workspace_id: SAMPLE_BACKEND_SESSION.workspace_id }),
+        }),
+        deps
+      );
+      expect(failRes.status).toBe(500);
+      expect(failRes.headers.getSetCookie()).toHaveLength(0);
     });
   });
 });

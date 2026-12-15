@@ -1,13 +1,14 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowRight,
   FolderGit2,
+  Loader2,
   Lock,
   Plus,
-  Search,
   Trash2,
 } from "lucide-react";
 import {
@@ -24,6 +25,7 @@ import {
   Progress,
 } from "@/components/ui";
 import { computeProjectProgressPercent } from "../engine";
+import type { PreviewDeleteProjectResult } from "../adapters/pipeline-adapter";
 import {
   PIPELINE_STEPS,
   type PipelineProject,
@@ -36,7 +38,12 @@ export interface ProjectHubViewProps {
   activeProjectId: string | null;
   onResumeProject: (projectId: string) => void;
   onCreateNewProject: () => void;
-  onDeleteProject: (projectId: string) => void;
+  onDeleteProject: (
+    project: PipelineProject
+  ) => Promise<{ ok: boolean; error?: string }> | void;
+  onPreviewDeleteProject?: (
+    repoId: string
+  ) => Promise<PreviewDeleteProjectResult>;
   onOpenMemoryOps?: () => void;
 }
 
@@ -47,10 +54,70 @@ export function ProjectHubView({
   onResumeProject,
   onCreateNewProject,
   onDeleteProject,
-  onOpenMemoryOps,
+  onPreviewDeleteProject,
 }: ProjectHubViewProps) {
   const [pendingDeleteProject, setPendingDeleteProject] =
     useState<PipelineProject | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [impactLoading, setImpactLoading] = useState(false);
+  const [impactCounts, setImpactCounts] =
+    useState<PreviewDeleteProjectResult["impact"] | null>(null);
+
+  const pendingServerRepoId =
+    mode !== "demo" ? pendingDeleteProject?.lockedRepository?.repoId ?? null : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    setDeleteError(null);
+    setImpactCounts(null);
+
+    if (!pendingServerRepoId || !onPreviewDeleteProject) {
+      setImpactLoading(false);
+      return;
+    }
+
+    setImpactLoading(true);
+    void onPreviewDeleteProject(pendingServerRepoId)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.ok && res.impact) {
+          setImpactCounts(res.impact);
+        }
+      })
+      .catch(() => {
+        // Non-blocking preview; delete still works
+      })
+      .finally(() => {
+        if (!cancelled) setImpactLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingServerRepoId, onPreviewDeleteProject]);
+
+  const handleConfirmDelete = async () => {
+    if (!pendingDeleteProject || deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      const res = await onDeleteProject(pendingDeleteProject);
+      if (res && !res.ok) {
+        setDeleteError(res.error ?? "프로젝트 삭제에 실패했습니다.");
+        return;
+      }
+      setPendingDeleteProject(null);
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error
+          ? err.message
+          : "프로젝트 삭제 중 오류가 발생했습니다."
+      );
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   return (
     <section className="cm-hub" data-testid="project-hub-view">
@@ -60,8 +127,9 @@ export function ProjectHubView({
           <h1 className="cm-step-title">내 프로젝트 대시보드</h1>
           <p className="cm-step-desc">
             진행하던 프로젝트를 선택하면 마지막으로 작업하던 파이프라인 단계로
-            바로 이어서 시작합니다. 다른 레포지토리를 분석하려면 새 프로젝트를
-            생성해 주세요.
+            바로 이어서 시작합니다. 필요 없는 프로젝트는 휴지통 버튼으로 바로
+            삭제하고, Step 1에서 언제든 공개 저장소를 다시 찾아 추가할 수
+            있습니다.
           </p>
         </div>
         <Button
@@ -113,8 +181,6 @@ export function ProjectHubView({
             const isFailed =
               project.analysis.phase === "failed" ||
               project.analysis.phase === "rate_limited";
-            const isServerBacked =
-              mode !== "demo" && project.lockedRepository !== null;
 
             return (
               <Card
@@ -154,31 +220,22 @@ export function ProjectHubView({
                         <Badge tone="neutral">레포 미선택</Badge>
                       )}
                     </div>
-                    {isServerBacked ? (
-                      onOpenMemoryOps ? (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          aria-label={`${project.title} 저장소 영구 삭제 관리 열기`}
-                          onClick={onOpenMemoryOps}
-                          title="서버에 저장된 프로젝트는 검색·삭제 관리(OD-003)에서 영구 삭제할 수 있습니다."
-                        >
-                          <Search className="ui-icon-xs" aria-hidden="true" />
-                          삭제 관리
-                        </Button>
-                      ) : null
-                    ) : projects.length > 1 ? (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        aria-label={`${project.title} 프로젝트 삭제`}
-                        onClick={() => setPendingDeleteProject(project)}
-                      >
-                        <Trash2 className="ui-icon-xs" aria-hidden="true" />
-                      </Button>
-                    ) : null}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      disabled={isRunning}
+                      aria-label={`${project.lockedRepository?.fullName ?? project.title} 프로젝트 삭제`}
+                      title={
+                        isRunning
+                          ? "진행 중인 작업이 끝난 뒤 삭제할 수 있습니다."
+                          : "프로젝트 삭제"
+                      }
+                      data-testid={`hub-delete-project-btn-${project.id}`}
+                      onClick={() => setPendingDeleteProject(project)}
+                    >
+                      <Trash2 className="ui-icon-xs" aria-hidden="true" />
+                    </Button>
                   </div>
 
                   <h2 className="cm-hub-card__title mono">
@@ -233,10 +290,16 @@ export function ProjectHubView({
       <Dialog
         open={pendingDeleteProject !== null}
         onOpenChange={(open) => {
-          if (!open) setPendingDeleteProject(null);
+          if (!open && !deleting) {
+            setPendingDeleteProject(null);
+            setDeleteError(null);
+          }
         }}
       >
-        <DialogContent className="ui-dialog__content--sm">
+        <DialogContent
+          className="ui-dialog__content--sm"
+          data-testid="hub-delete-confirm-modal"
+        >
           <DialogHeader>
             <DialogTitle className="cm-rollback-title">
               <AlertTriangle
@@ -246,33 +309,83 @@ export function ProjectHubView({
               프로젝트를 삭제하시겠습니까?
             </DialogTitle>
             <DialogDescription>
-              <strong>
-                {pendingDeleteProject?.lockedRepository?.fullName ??
-                  pendingDeleteProject?.title}
-              </strong>{" "}
-              프로젝트의 로컬 작업 상태가 목록에서 제거됩니다.
+              {pendingServerRepoId ? (
+                <>
+                  <strong className="mono">
+                    {pendingDeleteProject?.lockedRepository?.fullName ??
+                      pendingDeleteProject?.title}
+                  </strong>{" "}
+                  프로젝트와 서버에 저장된 작업 단위·사실·성과 문장 기록이 즉시
+                  삭제됩니다. 삭제 후에도 Step 1에서 같은 공개 저장소를 다시
+                  찾아 언제든 새로 시작할 수 있습니다.
+                </>
+              ) : (
+                <>
+                  <strong>
+                    {pendingDeleteProject?.lockedRepository?.fullName ??
+                      pendingDeleteProject?.title}
+                  </strong>{" "}
+                  프로젝트가 목록에서 즉시 삭제됩니다.
+                </>
+              )}
             </DialogDescription>
           </DialogHeader>
+
+          {pendingServerRepoId ? (
+            <div className="cm-inline-note" style={{ marginTop: 4 }}>
+              {impactLoading ? (
+                <span>삭제될 서버 기록 수를 확인하는 중...</span>
+              ) : impactCounts ? (
+                <span className="mono">
+                  삭제 대상: 작업 단위 {impactCounts.workEvents}건 · 사실{" "}
+                  {impactCounts.facts}건 · 성과 문장 {impactCounts.claims}건 ·
+                  내보내기 {impactCounts.exports}건
+                </span>
+              ) : (
+                <span>
+                  저장소 연결 해제 및 관련 파생 데이터 영구 삭제가 즉시
+                  진행됩니다.
+                </span>
+              )}
+            </div>
+          ) : null}
+
+          {deleteError ? (
+            <div className="cm-banner cm-banner--danger" role="alert">
+              <div className="cm-banner__left">
+                <AlertCircle className="ui-icon-xs" aria-hidden="true" />
+                <span>{deleteError}</span>
+              </div>
+            </div>
+          ) : null}
+
           <DialogFooter>
             <Button
               type="button"
               variant="outline"
-              onClick={() => setPendingDeleteProject(null)}
+              disabled={deleting}
+              onClick={() => {
+                setPendingDeleteProject(null);
+                setDeleteError(null);
+              }}
             >
               취소
             </Button>
             <Button
               type="button"
               variant="danger"
+              disabled={deleting}
               data-testid="hub-confirm-delete-btn"
-              onClick={() => {
-                if (pendingDeleteProject) {
-                  onDeleteProject(pendingDeleteProject.id);
-                }
-                setPendingDeleteProject(null);
-              }}
+              onClick={() => void handleConfirmDelete()}
             >
-              프로젝트 삭제
+              {deleting ? (
+                <>
+                  <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                  삭제 중...
+                </>
+              ) : (
+                "프로젝트 삭제"
+              )}
             </Button>
           </DialogFooter>
         </DialogContent>

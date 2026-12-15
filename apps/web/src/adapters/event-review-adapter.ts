@@ -6,6 +6,7 @@ import type {
   MergeWorkEventsResponse,
   SplitPartitionInput,
   SplitWorkEventResponse,
+  UnsplitWorkEventResponse,
   WorkEventDetailResponse,
   WorkEventListResponse,
   WorkEventStatus,
@@ -77,6 +78,13 @@ export interface SplitWorkEventInput {
   reason?: string;
   idempotency_key?: string;
   partitions: SplitPartitionInput[];
+}
+
+export interface UnsplitWorkEventInput {
+  event_id: string;
+  expected_version: number;
+  reason?: string;
+  idempotency_key?: string;
 }
 
 export interface MergeWorkEventsInput {
@@ -176,6 +184,11 @@ export interface EventReviewAdapter {
   splitWorkEvent(
     input: SplitWorkEventInput
   ): Promise<EventReviewResult<SplitWorkEventResponse>>;
+
+  /** Unsplit (분할 취소 · 원본 작업 복원) -> POST /v1/work-events/{id}/actions/unsplit */
+  unsplitWorkEvent?(
+    input: UnsplitWorkEventInput
+  ): Promise<EventReviewResult<UnsplitWorkEventResponse>>;
 
   /** Merge (USER_COMPOSITE 수동 병합) -> POST /v1/work-events/actions/merge */
   mergeWorkEvents(

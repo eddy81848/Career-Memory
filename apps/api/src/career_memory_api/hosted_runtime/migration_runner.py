@@ -477,9 +477,40 @@ def enroll_pilot_user(
                     """,
                     (clean_issuer, clean_subject),
                 )
+                user_has_withdrawn_history = False
                 row = cur.fetchone()
                 if row is not None:
                     user_id = str(row[0])
+                    # Never silently reactivate a user who explicitly withdrew their account.
+                    cur.execute(
+                        "SELECT to_regclass('auth_ctx.account_withdrawals') IS NOT NULL"
+                    )
+                    if bool((cur.fetchone() or (False,))[0]):
+                        cur.execute(
+                            """
+                            SELECT last_workspace_id::text, COALESCE(last_workspace_name, %s), rejoined_at
+                            FROM auth_ctx.account_withdrawals
+                            WHERE user_id = %s::uuid
+                            LIMIT 1
+                            """,
+                            (clean_ws_name, user_id),
+                        )
+                        w_row = cur.fetchone()
+                        if w_row is not None:
+                            user_has_withdrawn_history = True
+                            if w_row[2] is None:
+                                return PilotEnrollmentResult(
+                                    user_id=user_id,
+                                    workspace_id=str(w_row[0] or ""),
+                                    workspace_name=str(w_row[1] or clean_ws_name),
+                                    auth_issuer=clean_issuer,
+                                    auth_subject=clean_subject,
+                                    role="OWNER",
+                                    user_created=False,
+                                    workspace_created=False,
+                                    source_account_id=None,
+                                    source_resource_ids=(),
+                                )
                 else:
                     user_id = str(uuid.uuid4())
                     cur.execute(
@@ -499,15 +530,31 @@ def enroll_pilot_user(
 
                 cur.execute(
                     """
-                    SELECT id::text, name
-                    FROM public.workspaces
-                    WHERE owner_user_id = %s::uuid
-                    ORDER BY created_at ASC
+                    SELECT w.id::text, w.name
+                    FROM public.workspaces w
+                    JOIN public.workspace_memberships m
+                      ON m.workspace_id = w.id
+                     AND m.user_id = %s::uuid
+                     AND m.revoked_at IS NULL
+                    WHERE w.owner_user_id = %s::uuid
+                    ORDER BY w.created_at DESC
                     LIMIT 1
                     """,
-                    (user_id,),
+                    (user_id, user_id),
                 )
                 ws_row = cur.fetchone()
+                if ws_row is None:
+                    cur.execute(
+                        """
+                        SELECT id::text, name
+                        FROM public.workspaces
+                        WHERE owner_user_id = %s::uuid
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        """,
+                        (user_id,),
+                    )
+                    ws_row = cur.fetchone()
                 if ws_row is not None:
                     ws_id = str(ws_row[0])
                     resolved_ws_name = str(ws_row[1])
@@ -642,7 +689,9 @@ def enroll_pilot_user(
                             (source_account_id, ws_id, gh_ext_id),
                         )
 
-                    for raw_res_id, raw_full_name in public_repositories:
+                    for raw_res_id, raw_full_name in (
+                        () if user_has_withdrawn_history else public_repositories
+                    ):
                         clean_res_id = str(raw_res_id).strip()
                         clean_full_name = str(raw_full_name).strip().strip("/")
                         if not clean_res_id or "/" not in clean_full_name:
@@ -656,10 +705,14 @@ def enroll_pilot_user(
                             FROM public.source_resources
                             WHERE workspace_id = %s::uuid
                               AND source_account_id = %s::uuid
-                              AND provider_resource_id = %s
+                              AND (
+                                  provider_resource_id = %s
+                                  OR provider_resource_id LIKE %s
+                              )
+                            ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END ASC
                             LIMIT 1
                             """,
-                            (ws_id, source_account_id, clean_res_id),
+                            (ws_id, source_account_id, clean_res_id, f"{clean_res_id}:deleted:%"),
                         )
                         sr_row = cur.fetchone()
                         if sr_row is not None:

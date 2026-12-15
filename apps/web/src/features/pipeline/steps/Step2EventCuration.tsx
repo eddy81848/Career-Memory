@@ -18,6 +18,7 @@ import {
   Layers,
   Loader2,
   Pencil,
+  Plus,
   RefreshCw,
   RotateCcw,
   Scissors,
@@ -25,6 +26,7 @@ import {
   Sparkles,
   Split,
   Unlink,
+  X,
 } from "lucide-react";
 import {
   Badge,
@@ -95,6 +97,9 @@ export interface Step2EventCurationProps {
     partitions: SplitPartitionInput[];
     reason?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  onUnsplitEvent?: (
+    event: WorkEventSummaryItem
+  ) => Promise<{ ok: boolean; error?: string } | void>;
   onLoadEventDetail: (
     eventId: string
   ) => Promise<{ ok: boolean; detail?: WorkEventDetailResponse; error?: string }>;
@@ -217,6 +222,7 @@ export function Step2EventCuration({
   onMergeEvents,
   onDissolveEvent,
   onSplitEvent,
+  onUnsplitEvent,
   onLoadEventDetail,
   onOpenEventEvidence,
   onRefreshEvents,
@@ -266,13 +272,21 @@ export function Step2EventCuration({
   const [splitDetail, setSplitDetail] =
     useState<WorkEventDetailResponse | null>(null);
   const [splitLoading, setSplitLoading] = useState(false);
-  const [splitTitleA, setSplitTitleA] = useState("");
-  const [splitTitleB, setSplitTitleB] = useState("");
-  const [splitAssignB, setSplitAssignB] = useState<Record<string, boolean>>({});
-  const [splitPathsA, setSplitPathsA] = useState("");
-  const [splitPathsB, setSplitPathsB] = useState("");
+  const [splitParts, setSplitParts] = useState<
+    Array<{ title: string; paths: string }>
+  >([
+    { title: "", paths: "" },
+    { title: "", paths: "" },
+  ]);
+  const [splitAssignPart, setSplitAssignPart] = useState<Record<string, number>>({});
   const [splitSubmitting, setSplitSubmitting] = useState(false);
   const [splitError, setSplitError] = useState<string | null>(null);
+
+  // Unsplit confirmation dialog (restore original parent WorkEvent from split segments)
+  const [unsplitTarget, setUnsplitTarget] =
+    useState<WorkEventSummaryItem | null>(null);
+  const [unsplitSubmitting, setUnsplitSubmitting] = useState(false);
+  const [unsplitError, setUnsplitError] = useState<string | null>(null);
 
   // Dissolve confirmation dialog (non-optimistic server-authoritative close)
   const [dissolveTarget, setDissolveTarget] =
@@ -667,33 +681,44 @@ export function Step2EventCuration({
     }
   };
 
+  const SPLIT_PART_LETTERS = ["A", "B", "C", "D", "E", "F"] as const;
+
   const openSplitModal = async (ev: WorkEventSummaryItem) => {
     const reqId = ++splitReqIdRef.current;
     setSplitTargetId(ev.event_id);
     setSplitDetail(null);
     setSplitError(null);
-    setSplitTitleA(`${ev.title} — 파트 1`);
-    setSplitTitleB(`${ev.title} — 파트 2`);
-    setSplitAssignB({});
     const suggestedPaths = ev.activity_summary?.top_paths ?? [];
-    setSplitPathsA(suggestedPaths[0] ?? "");
-    setSplitPathsB(suggestedPaths.slice(1).join(", "));
-    const cached = detailCache[ev.event_id];
-    if (cached && cached.version === ev.version) {
-      setSplitDetail(cached);
+    setSplitParts([
+      {
+        title: `${ev.title} — 파트 1`,
+        paths: suggestedPaths[0] ?? "",
+      },
+      {
+        title: `${ev.title} — 파트 2`,
+        paths: suggestedPaths.slice(1).join(", "),
+      },
+    ]);
+    setSplitAssignPart({});
+    const assignInitial = (detail: WorkEventDetailResponse) => {
       const uniqueItems = Array.from(
         new Map(
-          cached.evidence_memberships.map((m) => [m.source_object_id, m])
+          detail.evidence_memberships.map((m) => [m.source_object_id, m])
         ).values()
       );
       if (uniqueItems.length >= 2) {
         const half = Math.ceil(uniqueItems.length / 2);
-        const nextAssign: Record<string, boolean> = {};
+        const nextAssign: Record<string, number> = {};
         uniqueItems.forEach((m, idx) => {
-          nextAssign[m.source_object_id] = idx >= half;
+          nextAssign[m.source_object_id] = idx >= half ? 1 : 0;
         });
-        setSplitAssignB(nextAssign);
+        setSplitAssignPart(nextAssign);
       }
+    };
+    const cached = detailCache[ev.event_id];
+    if (cached && cached.version === ev.version) {
+      setSplitDetail(cached);
+      assignInitial(cached);
       setSplitLoading(false);
       return;
     }
@@ -707,19 +732,7 @@ export function Step2EventCuration({
       }
       setSplitDetail(res.detail);
       setDetailCache((prev) => ({ ...prev, [ev.event_id]: res.detail! }));
-      const uniqueItems = Array.from(
-        new Map(
-          res.detail.evidence_memberships.map((m) => [m.source_object_id, m])
-        ).values()
-      );
-      if (uniqueItems.length >= 2) {
-        const half = Math.ceil(uniqueItems.length / 2);
-        const nextAssign: Record<string, boolean> = {};
-        uniqueItems.forEach((m, idx) => {
-          nextAssign[m.source_object_id] = idx >= half;
-        });
-        setSplitAssignB(nextAssign);
-      }
+      assignInitial(res.detail);
     } finally {
       if (splitReqIdRef.current === reqId) {
         setSplitLoading(false);
@@ -727,11 +740,69 @@ export function Step2EventCuration({
     }
   };
 
+  const handleAddSplitPart = () => {
+    if (!splitTarget || splitParts.length >= SPLIT_PART_LETTERS.length) return;
+    const nextIdx = splitParts.length;
+    setSplitParts((prev) => [
+      ...prev,
+      { title: `${splitTarget.title} — 파트 ${nextIdx + 1}`, paths: "" },
+    ]);
+    // Auto-move 1 evidence item from the fullest part (>=2 items) into the new part for smooth 1-click UX
+    setSplitAssignPart((prev) => {
+      const idsByPart = new Map<number, string[]>();
+      for (const [sid, pIdx] of Object.entries(prev)) {
+        const list = idsByPart.get(pIdx) ?? [];
+        list.push(sid);
+        idsByPart.set(pIdx, list);
+      }
+      let donorPart = -1;
+      let donorCount = 1;
+      for (const [pIdx, list] of idsByPart.entries()) {
+        if (list.length > donorCount) {
+          donorCount = list.length;
+          donorPart = pIdx;
+        }
+      }
+      if (donorPart < 0) return prev;
+      const donorList = idsByPart.get(donorPart)!;
+      const moveSid = donorList[donorList.length - 1];
+      return { ...prev, [moveSid]: nextIdx };
+    });
+    setSplitError(null);
+  };
+
+  const handleRemoveSplitPart = (removeIdx: number) => {
+    if (splitParts.length <= 2 || removeIdx < 2) return;
+    setSplitParts((prev) => prev.filter((_, idx) => idx !== removeIdx));
+    setSplitAssignPart((prev) => {
+      const next: Record<string, number> = {};
+      for (const [sid, pIdx] of Object.entries(prev)) {
+        if (pIdx === removeIdx) {
+          next[sid] = 0;
+        } else if (pIdx > removeIdx) {
+          next[sid] = pIdx - 1;
+        } else {
+          next[sid] = pIdx;
+        }
+      }
+      return next;
+    });
+    setSplitError(null);
+  };
+
   const confirmSplit = async () => {
     if (!splitTarget || !splitDetail) return;
-    if (!splitTitleA.trim() || !splitTitleB.trim()) {
-      setSplitError("분할될 두 작업의 제목을 모두 입력해 주세요.");
+    if (splitParts.length < 2) {
+      setSplitError("최소 2개 이상의 분할 파트가 필요합니다.");
       return;
+    }
+    for (let i = 0; i < splitParts.length; i += 1) {
+      if (!splitParts[i].title.trim()) {
+        setSplitError(
+          `분할 작업 ${SPLIT_PART_LETTERS[i] ?? i + 1}의 제목을 입력해 주세요.`
+        );
+        return;
+      }
     }
 
     const uniqueMembers = Array.from(
@@ -740,70 +811,62 @@ export function Step2EventCuration({
       ).values()
     );
     const uniqueSourceIds = uniqueMembers.map((m) => m.source_object_id);
-
-    let partitionA: SplitPartitionInput;
-    let partitionB: SplitPartitionInput;
+    const partitions: SplitPartitionInput[] = [];
 
     if (uniqueSourceIds.length >= 2) {
-      // Multi-evidence split: use ONLY the user-checked disjoint source_object_ids (never hidden top_paths!)
-      const groupA = uniqueSourceIds.filter((id) => !splitAssignB[id]);
-      const groupB = uniqueSourceIds.filter((id) => Boolean(splitAssignB[id]));
-      if (groupA.length === 0 || groupB.length === 0) {
-        setSplitError(
-          "분할 파트 A와 파트 B 모두 최소 1개 이상의 근거 항목이 포함되어야 합니다."
+      for (let pIdx = 0; pIdx < splitParts.length; pIdx += 1) {
+        const partMembers = uniqueMembers.filter(
+          (m) => (splitAssignPart[m.source_object_id] ?? 0) === pIdx
         );
-        return;
+        const groupIds = partMembers.map((m) => m.source_object_id);
+        if (groupIds.length === 0) {
+          setSplitError(
+            `파트 ${SPLIT_PART_LETTERS[pIdx] ?? pIdx + 1}에 최소 1개 이상의 근거 항목을 배정해 주세요.`
+          );
+          return;
+        }
+        const cus = partMembers
+          .filter((m) => Boolean(m.content_unit_id))
+          .map((m) => m.content_unit_id!);
+        partitions.push({
+          title: splitParts[pIdx].title.trim(),
+          source_object_ids: groupIds,
+          ...(cus.length > 0 ? { anchor_scope: { content_unit_ids: cus } } : {}),
+        });
       }
-      const cuA = uniqueMembers
-        .filter((m) => !splitAssignB[m.source_object_id] && m.content_unit_id)
-        .map((m) => m.content_unit_id!);
-      const cuB = uniqueMembers
-        .filter((m) => Boolean(splitAssignB[m.source_object_id]) && m.content_unit_id)
-        .map((m) => m.content_unit_id!);
-
-      partitionA = {
-        title: splitTitleA.trim(),
-        source_object_ids: groupA,
-        ...(cuA.length > 0 ? { anchor_scope: { content_unit_ids: cuA } } : {}),
-      };
-      partitionB = {
-        title: splitTitleB.trim(),
-        source_object_ids: groupB,
-        ...(cuB.length > 0 ? { anchor_scope: { content_unit_ids: cuB } } : {}),
-      };
     } else {
-      const pathsA = parseCommaOrLinePaths(splitPathsA);
-      const pathsB = parseCommaOrLinePaths(splitPathsB);
-      if (pathsA.length === 0 || pathsB.length === 0) {
-        setSplitError(
-          "개별 커밋/근거가 1건인 작업은 파트 A와 파트 B에 겹치지 않는 파일 경로(예: apps/web, apps/api)를 각각 입력해 분할해 주세요."
-        );
-        return;
+      const seenPathToPart = new Map<string, number>();
+      for (let pIdx = 0; pIdx < splitParts.length; pIdx += 1) {
+        const paths = parseCommaOrLinePaths(splitParts[pIdx].paths);
+        if (paths.length === 0) {
+          setSplitError(
+            `개별 커밋/근거가 1건인 작업은 파트 ${SPLIT_PART_LETTERS[pIdx] ?? pIdx + 1}에 겹치지 않는 파일 경로(예: apps/web, apps/api)를 입력해 분할해 주세요.`
+          );
+          return;
+        }
+        for (const p of paths) {
+          const existingPart = seenPathToPart.get(p);
+          if (existingPart !== undefined) {
+            setSplitError(
+              `파트 ${SPLIT_PART_LETTERS[existingPart] ?? existingPart + 1}과 파트 ${SPLIT_PART_LETTERS[pIdx] ?? pIdx + 1}의 파일 경로가 겹칩니다: ${p}`
+            );
+            return;
+          }
+          seenPathToPart.set(p, pIdx);
+        }
+        partitions.push({
+          title: splitParts[pIdx].title.trim(),
+          source_object_ids: uniqueSourceIds,
+          anchor_scope: { file_paths: paths },
+        });
       }
-      const overlapPaths = pathsA.filter((p) => pathsB.includes(p));
-      if (overlapPaths.length > 0) {
-        setSplitError(
-          `파트 A와 파트 B의 파일 경로가 겹칩니다: ${overlapPaths.join(", ")}`
-        );
-        return;
-      }
-      partitionA = {
-        title: splitTitleA.trim(),
-        source_object_ids: uniqueSourceIds,
-        anchor_scope: { file_paths: pathsA },
-      };
-      partitionB = {
-        title: splitTitleB.trim(),
-        source_object_ids: uniqueSourceIds,
-        anchor_scope: { file_paths: pathsB },
-      };
     }
 
     setSplitSubmitting(true);
     setSplitError(null);
     const res = await onSplitEvent({
       event: splitTarget,
-      partitions: [partitionA, partitionB],
+      partitions,
     });
     setSplitSubmitting(false);
     if (res.ok) {
@@ -1719,6 +1782,26 @@ export function Step2EventCuration({
                         {canMutateCard &&
                         !isExcluded &&
                         !isEditing &&
+                        !isComposite &&
+                        (isSegment || Boolean(ev.split_parent_event_id)) &&
+                        onUnsplitEvent ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => setUnsplitTarget(ev)}
+                            data-testid={`event-unsplit-btn-${ev.event_id}`}
+                            title="분할된 파트들을 되돌려 원본 작업으로 복원한 뒤 다시 분할할 수 있습니다."
+                          >
+                            <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+                            분할 취소
+                          </Button>
+                        ) : null}
+
+                        {canMutateCard &&
+                        !isExcluded &&
+                        !isEditing &&
                         isComposite &&
                         ev.allowed_actions.includes("DISSOLVE") ? (
                           <Button
@@ -2146,7 +2229,8 @@ export function Step2EventCuration({
             </DialogTitle>
             <DialogDescription>
               하나의 PR/커밋에 독립적인 목적이 섞여 있을 때, 포함된 근거(MUST_LINK)를
-              2개의 명확한 범위로 분리합니다. 원본은 SUPERSEDED 이력으로 보존됩니다.
+              2개 이상의 명확한 범위로 분리합니다. 원본은 SUPERSEDED 이력으로 보존되며,
+              필요 시 언제든 &apos;분할 취소&apos;로 되돌려 다시 분할할 수 있습니다.
             </DialogDescription>
           </DialogHeader>
 
@@ -2167,112 +2251,200 @@ export function Step2EventCuration({
                 <Loader2 className="ui-icon-sm cm-spin" aria-hidden="true" />
                 <span>분할 가능한 근거 목록을 불러오는 중...</span>
               </div>
-            ) : splitDetail ? (
-              <>
-                <label className="cm-field-label">
-                  분할 작업 A 제목
-                  <input
-                    type="text"
-                    className="cm-input"
-                    value={splitTitleA}
-                    onChange={(e) => setSplitTitleA(e.target.value)}
-                    data-testid="split-title-a-input"
-                  />
-                </label>
-                <label className="cm-field-label">
-                  분할 작업 B 제목
-                  <input
-                    type="text"
-                    className="cm-input"
-                    value={splitTitleB}
-                    onChange={(e) => setSplitTitleB(e.target.value)}
-                    data-testid="split-title-b-input"
-                  />
-                </label>
+            ) : splitDetail ? (() => {
+              const uniqueMembers = Array.from(
+                new Map(
+                  splitDetail.evidence_memberships.map((m) => [
+                    m.source_object_id,
+                    m,
+                  ])
+                ).values()
+              );
+              const isMultiEvidence = uniqueMembers.length >= 2;
+              const maxAllowedParts = isMultiEvidence
+                ? Math.min(SPLIT_PART_LETTERS.length, uniqueMembers.length)
+                : SPLIT_PART_LETTERS.length;
 
-                {Array.from(
-                  new Map(
-                    splitDetail.evidence_memberships.map((m) => [
-                      m.source_object_id,
-                      m,
-                    ])
-                  ).values()
-                ).length >= 2 ? (
-                  <div className="cm-event-detail-section">
-                    <h4>
-                      근거 항목 배정 (체크하면 파트 B, 미체크는 파트 A에 배정)
-                    </h4>
-                    <ul className="cm-event-detail-list">
-                      {Array.from(
-                        new Map(
-                          splitDetail.evidence_memberships.map((m) => [
-                            m.source_object_id,
-                            m,
-                          ])
-                        ).values()
-                      ).map((em) => (
-                        <li key={em.source_object_id}>
-                          <label className="cm-select-all-label">
-                            <input
-                              type="checkbox"
-                              checked={Boolean(splitAssignB[em.source_object_id])}
-                              onChange={(e) =>
-                                setSplitAssignB((prev) => ({
-                                  ...prev,
-                                  [em.source_object_id]: e.target.checked,
-                                }))
-                              }
-                            />
-                            <Badge
-                              tone={
-                                splitAssignB[em.source_object_id]
-                                  ? "info"
-                                  : "neutral"
-                              }
+              return (
+                <>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: "0.5rem",
+                    }}
+                  >
+                    <span className="cm-muted" style={{ fontSize: "0.84rem" }}>
+                      분할 파트 ({splitParts.length}개)
+                    </span>
+                    {splitParts.length < maxAllowedParts ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={splitSubmitting}
+                        onClick={handleAddSplitPart}
+                        data-testid="split-add-part-btn"
+                      >
+                        <Plus className="ui-icon-xs" aria-hidden="true" />
+                        파트 추가
+                      </Button>
+                    ) : null}
+                  </div>
+
+                  {splitParts.map((part, pIdx) => {
+                    const letter = SPLIT_PART_LETTERS[pIdx] ?? String(pIdx + 1);
+                    const letterLower = letter.toLowerCase();
+                    return (
+                      <div
+                        key={`split-part-${pIdx}`}
+                        style={{
+                          display: "grid",
+                          gap: "0.35rem",
+                          padding: "0.65rem 0.75rem",
+                          borderRadius: "var(--radius-md, 8px)",
+                          border: "1px solid var(--cm-border)",
+                          background: "var(--cm-surface-subtle, rgba(15, 23, 42, 0.02))",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: "0.5rem",
+                          }}
+                        >
+                          <span style={{ fontSize: "0.82rem", fontWeight: 600 }}>
+                            분할 작업 {letter} 제목
+                          </span>
+                          {pIdx >= 2 ? (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={splitSubmitting}
+                              onClick={() => handleRemoveSplitPart(pIdx)}
+                              aria-label={`파트 ${letter} 제거`}
+                              data-testid={`split-remove-part-${letterLower}-btn`}
                             >
-                              {splitAssignB[em.source_object_id] ? "파트 B" : "파트 A"}
-                            </Badge>
-                            <span className="mono">
-                              {formatEvidenceItemLabel(em)}
-                            </span>
+                              <X className="ui-icon-xs" aria-hidden="true" />
+                            </Button>
+                          ) : null}
+                        </div>
+                        <input
+                          type="text"
+                          className="cm-input"
+                          value={part.title}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setSplitParts((prev) =>
+                              prev.map((item, idx) =>
+                                idx === pIdx ? { ...item, title: val } : item
+                              )
+                            );
+                          }}
+                          aria-label={`분할 작업 ${letter} 제목`}
+                          data-testid={`split-title-${letterLower}-input`}
+                        />
+                        {!isMultiEvidence ? (
+                          <label className="cm-field-label" style={{ marginTop: "0.2rem" }}>
+                            파트 {letter} 파일 경로 (쉼표로 구분)
+                            <input
+                              type="text"
+                              className="cm-input mono"
+                              value={part.paths}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setSplitParts((prev) =>
+                                  prev.map((item, idx) =>
+                                    idx === pIdx ? { ...item, paths: val } : item
+                                  )
+                                );
+                              }}
+                              placeholder={pIdx === 0 ? "예: apps/web" : "예: apps/api"}
+                              data-testid={`split-paths-${letterLower}-input`}
+                            />
                           </label>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : (
-                  <div className="cm-event-detail-section">
-                    <h4>파일 경로 범위로 분할 (쉼표로 구분, 파트 간 중복 불가)</h4>
-                    <p className="cm-muted">
-                      단일 PR/커밋 근거로 구성된 작업은 파트 A와 파트 B의 대상 파일
-                      경로를 나누어 분할할 수 있습니다.
+                        ) : null}
+                      </div>
+                    );
+                  })}
+
+                  {isMultiEvidence ? (
+                    <div className="cm-event-detail-section">
+                      <h4>
+                        근거 항목 배정 (각 항목이 속할 파트를 선택해 주세요)
+                      </h4>
+                      <ul className="cm-event-detail-list">
+                        {uniqueMembers.map((em) => {
+                          const assignedIdx =
+                            splitAssignPart[em.source_object_id] ?? 0;
+                          return (
+                            <li
+                              key={em.source_object_id}
+                              style={{
+                                display: "flex",
+                                flexWrap: "wrap",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: "0.5rem",
+                              }}
+                            >
+                              <span
+                                className="mono"
+                                style={{ flex: "1 1 220px", fontSize: "0.84rem" }}
+                              >
+                                {formatEvidenceItemLabel(em)}
+                              </span>
+                              <div
+                                className="cm-inline-actions"
+                                role="group"
+                                aria-label={`${formatEvidenceItemLabel(em)} 파트 배정`}
+                              >
+                                {splitParts.map((_, pIdx) => {
+                                  const letter =
+                                    SPLIT_PART_LETTERS[pIdx] ?? String(pIdx + 1);
+                                  const active = assignedIdx === pIdx;
+                                  return (
+                                    <button
+                                      key={pIdx}
+                                      type="button"
+                                      className={`cm-filter-pill ${
+                                        active ? "cm-filter-pill--active" : ""
+                                      }`}
+                                      style={{
+                                        padding: "0.2rem 0.55rem",
+                                        fontSize: "0.76rem",
+                                      }}
+                                      aria-pressed={active}
+                                      onClick={() =>
+                                        setSplitAssignPart((prev) => ({
+                                          ...prev,
+                                          [em.source_object_id]: pIdx,
+                                        }))
+                                      }
+                                    >
+                                      파트 {letter}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  ) : (
+                    <p className="cm-muted" style={{ fontSize: "0.82rem" }}>
+                      단일 PR/커밋 근거로 구성된 작업은 각 파트의 대상 파일 경로가
+                      겹치지 않게 입력해 분할할 수 있습니다.
                     </p>
-                    <label className="cm-field-label">
-                      파트 A 파일 경로
-                      <input
-                        type="text"
-                        className="cm-input mono"
-                        value={splitPathsA}
-                        onChange={(e) => setSplitPathsA(e.target.value)}
-                        placeholder="예: apps/web"
-                        data-testid="split-paths-a-input"
-                      />
-                    </label>
-                    <label className="cm-field-label">
-                      파트 B 파일 경로
-                      <input
-                        type="text"
-                        className="cm-input mono"
-                        value={splitPathsB}
-                        onChange={(e) => setSplitPathsB(e.target.value)}
-                        placeholder="예: apps/api"
-                        data-testid="split-paths-b-input"
-                      />
-                    </label>
-                  </div>
-                )}
-              </>
-            ) : null}
+                  )}
+                </>
+              );
+            })() : null}
           </div>
 
           <DialogFooter>
@@ -2294,7 +2466,92 @@ export function Step2EventCuration({
                   분할 처리 중...
                 </>
               ) : (
-                "2개 작업으로 분할"
+                `${splitParts.length}개 작업으로 분할`
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Unsplit Confirmation Dialog (Restore Original Split Parent) */}
+      <Dialog
+        open={unsplitTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && unsplitSubmitting) return;
+          if (!open) {
+            setUnsplitTarget(null);
+            setUnsplitError(null);
+          }
+        }}
+      >
+        <DialogContent data-testid="event-unsplit-modal">
+          <DialogHeader>
+            <DialogTitle>
+              <RotateCcw className="ui-icon-sm" aria-hidden="true" />
+              분할을 취소하고 원본 작업으로 복원하시겠습니까?
+            </DialogTitle>
+            <DialogDescription>
+              이 PR/커밋에서 나뉜 모든 분할 파트가 SUPERSEDED 이력으로 정리되고,
+              원래 작업 단위가 다시 활성화됩니다. 복원 후 그대로 확정하거나
+              원하는 기준으로 새로 분할할 수 있습니다.
+            </DialogDescription>
+          </DialogHeader>
+          {unsplitError ? (
+            <div
+              className="cm-callout cm-callout--danger"
+              role="alert"
+              data-testid="unsplit-modal-error"
+            >
+              <AlertTriangle className="ui-icon-sm" aria-hidden="true" />
+              <span>{unsplitError}</span>
+            </div>
+          ) : null}
+          <DialogFooter>
+            <DialogClose asChild>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={unsplitSubmitting}
+              >
+                취소
+              </Button>
+            </DialogClose>
+            <Button
+              type="button"
+              variant="primary"
+              disabled={busy || unsplitSubmitting}
+              onClick={async () => {
+                if (!unsplitTarget || !onUnsplitEvent) return;
+                const target = unsplitTarget;
+                setUnsplitSubmitting(true);
+                setUnsplitError(null);
+                try {
+                  const res = await onUnsplitEvent(target);
+                  if (res && !res.ok) {
+                    setUnsplitError(res.error ?? "분할 취소에 실패했습니다.");
+                    return;
+                  }
+                  setUnsplitTarget(null);
+                  setUnsplitError(null);
+                } catch (err) {
+                  setUnsplitError(
+                    err instanceof Error
+                      ? err.message
+                      : "분할 취소에 실패했습니다."
+                  );
+                } finally {
+                  setUnsplitSubmitting(false);
+                }
+              }}
+              data-testid="confirm-unsplit-btn"
+            >
+              {unsplitSubmitting ? (
+                <>
+                  <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                  원본 작업 복원 중...
+                </>
+              ) : (
+                "분할 취소 · 원본 복원"
               )}
             </Button>
           </DialogFooter>

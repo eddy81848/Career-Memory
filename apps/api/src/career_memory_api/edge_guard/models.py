@@ -118,6 +118,11 @@ _ESSENTIAL_USER_RIGHTS_PATTERNS: tuple[tuple[frozenset[str], re.Pattern[str], st
         re.compile(r"^/v1/quota-status$"),
         "GET /v1/quota-status",
     ),
+    (
+        frozenset({"POST"}),
+        re.compile(r"^/v1/me/withdraw$"),
+        "POST /v1/me/withdraw",
+    ),
 )
 
 # Named high-cost / mutable growth routes explicitly blocked during PAUSED_COST_GUARD.

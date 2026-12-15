@@ -82,10 +82,10 @@
   },
   "issue_number": 29,
   "measured_rto_metrics": {
-    "backup_duration_ms": 86,
-    "restore_duration_ms": 227,
+    "backup_duration_ms": 88,
+    "restore_duration_ms": 240,
     "rto_budget_ms": 30000,
-    "total_rto_ms": 313,
+    "total_rto_ms": 328,
     "within_rto_budget": true
   },
   "openapi_import_v1_blob_sha": "07594d75425744d6149250a9f7ff95ac24659f80",
@@ -100,7 +100,8 @@
     "0060_m3_event_versions_and_constraints.sql",
     "0070_m4_fact_versions_and_exports.sql",
     "0080_m5_search_deletion_and_budgets.sql",
-    "0090_rls_initplan_and_query_indexes.sql"
+    "0090_rls_initplan_and_query_indexes.sql",
+    "0100_account_withdrawal.sql"
   ],
   "schema_version": "t505-restore-evidence-v1",
   "supabase_free_hosting_constraints": {

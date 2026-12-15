@@ -704,6 +704,42 @@ export class LiveImportServiceAdapter implements ImportServiceAdapter {
     };
   }
 
+  public async abandonImportRun(
+    runId: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const res = await this.fetchImpl(
+        `/v1/sync-runs/${encodeURIComponent(runId)}/abandon`,
+        {
+          method: "POST",
+          cache: "no-store",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            ...buildLiveAuthHeaders(this.bootstrap),
+          },
+          body: "{}",
+        }
+      );
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: `이전 실패 실행 해제에 실패했습니다 (HTTP ${res.status}).`,
+        };
+      }
+      this.syncClient.clearPendingKeys();
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "이전 실패 실행 해제 요청 중 오류가 발생했습니다.",
+      };
+    }
+  }
+
   public async resetActiveRun(): Promise<
     AdapterResult<ConnectionSyncPayload>
   > {

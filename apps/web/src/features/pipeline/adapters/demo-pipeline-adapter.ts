@@ -20,6 +20,7 @@ import type {
   MergeWorkEventsResponse,
   SplitPartitionInput,
   SplitWorkEventResponse,
+  UnsplitWorkEventResponse,
   WorkEventDetailResponse,
   WorkEventSummaryItem,
 } from "@/domain/event-review-models";
@@ -50,15 +51,21 @@ import type {
   RepositoryCandidate,
 } from "../types";
 import type {
+  AddPublicRepoResult,
   AnalysisExecutionOptions,
   AnalysisExecutionResult,
   ClaimGenerationExecutionOptions,
+  DeleteProjectRepositoryResult,
   DisconnectLlmResult,
+  DiscoverableGitHubRepo,
+  DiscoverPublicReposResult,
   ImportExecutionOptions,
   ImportExecutionResult,
   PipelineAdapter,
+  PreviewDeleteProjectResult,
   RuntimeHydrationResult,
   Step1AuthResult,
+  WithdrawAccountResult,
 } from "./pipeline-adapter";
 
 /**
@@ -508,7 +515,7 @@ export class DemoPipelineAdapter implements PipelineAdapter {
         account: DEMO_ACCOUNT,
         github: DEMO_GITHUB_CONNECTED,
         llm,
-        repositories: DEMO_REPOSITORIES,
+        repositories: [...this.demoRepositories],
         projects:
           saved.projects.length > 0
             ? saved.projects
@@ -562,7 +569,7 @@ export class DemoPipelineAdapter implements PipelineAdapter {
         ...DEMO_GITHUB_CONNECTED,
         connectedAt: new Date().toISOString(),
       },
-      repositories: DEMO_REPOSITORIES,
+      repositories: [...this.demoRepositories],
       csrfToken: "demo-csrf-token",
     };
   }
@@ -573,7 +580,17 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     storage?.removeItem("cm_demo_composite_members_v1");
     this.demoEventsByRepo.clear();
     this.demoCompositeMembers.clear();
+    this.demoSplitParents.clear();
     this.demoFactsByEvent.clear();
+    this.demoCannotLinkConstraints.length = 0;
+    this.demoRepositories = [...DEMO_REPOSITORIES];
+  }
+
+  public async withdrawAccount(): Promise<WithdrawAccountResult> {
+    await this.signOut();
+    this.demoSavedLlmProvider = null;
+    this.demoSavedLlmKeyHint = null;
+    return { ok: true };
   }
 
   private demoSavedLlmProvider: AiProviderId | null = null;
@@ -723,11 +740,151 @@ export class DemoPipelineAdapter implements PipelineAdapter {
   }
 
   public async refreshRepositories(): Promise<RepositoryCandidate[]> {
-    return DEMO_REPOSITORIES;
+    return [...this.demoRepositories];
   }
 
+  public async discoverPublicGitHubRepos(options?: {
+    owner?: string;
+    query?: string;
+  }): Promise<DiscoverPublicReposResult> {
+    const targetOwner = (options?.owner?.trim() || "dohyun-dev").replace(/^@/, "");
+    const q = (options?.query ?? "").trim().toLowerCase();
+    const addedByName = new Map(
+      this.demoRepositories.map((r) => [r.fullName.toLowerCase(), r.repoId])
+    );
+    const catalog: DiscoverableGitHubRepo[] = [
+      ...DEMO_REPOSITORIES.filter((r) => r.visibility === "public").map((r) => ({
+        providerResourceId: r.repoId,
+        fullName: r.fullName,
+        description: r.description,
+        primaryLanguage: r.primaryLanguage,
+        defaultBranch: r.defaultBranch,
+        htmlUrl: r.canonicalUrl,
+        pushedAt: r.lastPushedAt,
+        alreadyAdded: addedByName.has(r.fullName.toLowerCase()),
+        sourceResourceId: addedByName.get(r.fullName.toLowerCase()) ?? null,
+      })),
+      {
+        providerResourceId: "gh_demo_extra_1",
+        fullName: `${targetOwner}/distributed-kv-raft`,
+        description: "Raft 합의 알고리즘 기반 분산 Key-Value 스토어 및 장애 복구 벤치마크",
+        primaryLanguage: "Go",
+        defaultBranch: "main",
+        htmlUrl: `https://github.com/${targetOwner}/distributed-kv-raft`,
+        pushedAt: "2026-12-08T10:00:00Z",
+        alreadyAdded: addedByName.has(
+          `${targetOwner}/distributed-kv-raft`.toLowerCase()
+        ),
+        sourceResourceId:
+          addedByName.get(`${targetOwner}/distributed-kv-raft`.toLowerCase()) ??
+          null,
+      },
+    ];
+    const filtered = q
+      ? catalog.filter(
+          (item) =>
+            item.fullName.toLowerCase().includes(q) ||
+            item.description.toLowerCase().includes(q) ||
+            item.primaryLanguage.toLowerCase().includes(q)
+        )
+      : catalog;
+    return {
+      ok: true,
+      githubLogin: "dohyun-dev",
+      targetOwner,
+      items: filtered,
+    };
+  }
+
+  public async addPublicGitHubRepo(
+    repositoryFullName: string
+  ): Promise<AddPublicRepoResult> {
+    const cleaned = repositoryFullName
+      .trim()
+      .replace(/^https?:\/\/github\.com\//i, "")
+      .replace(/\.git$/i, "")
+      .replace(/^\/+|\/+$/g, "");
+    const parts = cleaned.split("/");
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      return {
+        ok: false,
+        error: "owner/repo 형식으로 공개 저장소 이름을 입력해 주세요.",
+      };
+    }
+    const [owner, name] = parts;
+    const existing = this.demoRepositories.find(
+      (r) => r.fullName.toLowerCase() === cleaned.toLowerCase()
+    );
+    if (existing) {
+      return {
+        ok: true,
+        repository: existing,
+        repositories: [...this.demoRepositories],
+        readdedAfterPurge: false,
+      };
+    }
+    const preset = DEMO_REPOSITORIES.find(
+      (r) => r.fullName.toLowerCase() === cleaned.toLowerCase()
+    );
+    const created: RepositoryCandidate = preset
+      ? {
+          ...preset,
+          repoId: `${preset.repoId}_readded_${Date.now().toString(36)}`,
+        }
+      : {
+          repoId: `repo_custom_${Date.now().toString(36)}`,
+          fullName: `${owner}/${name}`,
+          owner,
+          name,
+          visibility: "public",
+          defaultBranch: "main",
+          primaryLanguage: "TypeScript",
+          description: `${owner}/${name} 공개 GitHub 저장소`,
+          lastPushedAt: new Date().toISOString(),
+          estimatedCommits: 24,
+          estimatedPullRequests: 6,
+          countSource: "GITHUB_ESTIMATE",
+          canonicalUrl: `https://github.com/${owner}/${name}`,
+        };
+    this.demoRepositories = [created, ...this.demoRepositories];
+    return {
+      ok: true,
+      repository: created,
+      repositories: [...this.demoRepositories],
+      readdedAfterPurge: Boolean(preset),
+    };
+  }
+
+  public async previewDeleteProjectRepository(
+    repoId: string
+  ): Promise<PreviewDeleteProjectResult> {
+    const events = this.demoEventsByRepo.get(repoId) ?? [];
+    return {
+      ok: true,
+      impact: {
+        workEvents: events.length,
+        facts: events.length * 2,
+        claims: events.length,
+        exports: 0,
+        sourceObjects: events.length * 3,
+      },
+    };
+  }
+
+  public async deleteProjectRepository(
+    repoId: string
+  ): Promise<DeleteProjectRepositoryResult> {
+    this.demoEventsByRepo.delete(repoId);
+    this.demoRepositories = this.demoRepositories.filter(
+      (r) => r.repoId !== repoId
+    );
+    return { ok: true, jobId: `demo-del-${repoId}` };
+  }
+
+  private demoRepositories: RepositoryCandidate[] = [...DEMO_REPOSITORIES];
   private readonly demoEventsByRepo = new Map<string, WorkEventSummaryItem[]>();
   private readonly demoCompositeMembers = new Map<string, WorkEventSummaryItem[]>();
+  private readonly demoSplitParents = new Map<string, WorkEventSummaryItem>();
   private readonly demoFactsByEvent = new Map<string, FactSummaryItem[]>();
   private readonly demoCannotLinkConstraints: Array<{
     constraint_id: string;
@@ -952,6 +1109,25 @@ export class DemoPipelineAdapter implements PipelineAdapter {
                 content_unit_id: `cu_${ev.event_id}_2`,
                 occurred_at: ev.occurred_end_at,
               },
+              ...(ev.anchor_mode === "DIRECT_COMMIT"
+                ? []
+                : [
+                    {
+                      membership_id: `em_${ev.event_id}_3`,
+                      source_object_id: `so_${ev.event_id}_3`,
+                      object_type: "COMMIT" as const,
+                      provider_object_id: `prov_${ev.event_id}_3`,
+                      relation_class: "MUST_LINK" as const,
+                      relation_type: "PR_COMMIT",
+                      origin: "SOURCE" as const,
+                      title: "문서화 및 CI 회귀 검증 추가",
+                      subtitle: "파일 2개 변경(+38/−4) · docs, tests",
+                      html_url: ev.activity_summary?.html_url ?? null,
+                      file_paths: ["tests/regression.test.ts"],
+                      content_unit_id: `cu_${ev.event_id}_3`,
+                      occurred_at: ev.occurred_end_at,
+                    },
+                  ]),
             ],
       context_relations:
         ev.context_count > 0
@@ -1156,8 +1332,10 @@ export class DemoPipelineAdapter implements PipelineAdapter {
       evidence_count: Math.max(1, part.source_object_ids.length),
       review_flags: [],
       allowed_actions: ["CONFIRM", "EDIT", "REJECT", "MERGE"],
+      split_parent_event_id: input.event.event_id,
       updated_at: now,
     }));
+    this.demoSplitParents.set(input.event.event_id, { ...input.event });
     const current = this.demoEventsByRepo.get(repoId) ?? [];
     const next = current.flatMap((e) =>
       e.event_id === input.event.event_id ? created : [e]
@@ -1179,6 +1357,102 @@ export class DemoPipelineAdapter implements PipelineAdapter {
         });
       }
     }
+    return { ok: true, workEvents: [...next] };
+  }
+
+  public async unsplitWorkEvent(input: {
+    event: WorkEventSummaryItem;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    result?: UnsplitWorkEventResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }> {
+    const parentId = input.event.split_parent_event_id;
+    if (!parentId) {
+      return {
+        ok: false,
+        error: "원본 작업 단위를 찾을 수 없어 분할을 취소할 수 없습니다.",
+      };
+    }
+    const repoId = input.event.source_resource_id;
+    const current = this.demoEventsByRepo.get(repoId) ?? [];
+    const siblingIds = new Set(
+      current
+        .filter((e) => e.split_parent_event_id === parentId)
+        .map((e) => e.event_id)
+    );
+    siblingIds.add(input.event.event_id);
+
+    for (const [compId, members] of this.demoCompositeMembers.entries()) {
+      const compIsActive = current.some(
+        (e) => e.event_id === compId && e.anchor_mode === "USER_COMPOSITE"
+      );
+      if (
+        compIsActive &&
+        members.some((m) => m.split_parent_event_id === parentId)
+      ) {
+        return {
+          ok: false,
+          error:
+            "분할된 파트 중 하나 이상이 현재 병합된 작업에 포함되어 있습니다. 먼저 '병합 해제'를 실행해 주세요.",
+        };
+      }
+    }
+
+    const now = new Date().toISOString();
+    const savedParent = this.demoSplitParents.get(parentId);
+    const restoredParent: WorkEventSummaryItem = savedParent
+      ? {
+          ...savedParent,
+          status: "CANDIDATE",
+          version: savedParent.version + 2,
+          etag: `"v${savedParent.version + 2}"`,
+          updated_at: now,
+          split_parent_event_id: null,
+        }
+      : {
+          ...input.event,
+          event_id: parentId,
+          anchor_mode:
+            input.event.anchor_mode === "DIRECT_COMMIT" ? "DIRECT_COMMIT" : "PR",
+          status: "CANDIDATE",
+          version: input.event.version + 1,
+          etag: `"v${input.event.version + 1}"`,
+          title: input.event.title.replace(/\s*[—-]\s*파트\s*\d+$/, ""),
+          allowed_actions: ["CONFIRM", "EDIT", "REJECT", "SPLIT", "MERGE"],
+          split_parent_event_id: null,
+          updated_at: now,
+        };
+
+    for (const c of this.demoCannotLinkConstraints) {
+      if (
+        c.status === "ACTIVE" &&
+        c.origin === "SPLIT" &&
+        siblingIds.has(c.left_event_id) &&
+        siblingIds.has(c.right_event_id)
+      ) {
+        c.status = "REVOKED";
+      }
+    }
+
+    const next: WorkEventSummaryItem[] = [];
+    let inserted = false;
+    for (const ev of current) {
+      if (siblingIds.has(ev.event_id)) {
+        if (!inserted) {
+          next.push(restoredParent);
+          inserted = true;
+        }
+      } else {
+        next.push(ev);
+      }
+    }
+    if (!inserted) {
+      next.unshift(restoredParent);
+    }
+    this.demoEventsByRepo.set(repoId, next);
     return { ok: true, workEvents: [...next] };
   }
 

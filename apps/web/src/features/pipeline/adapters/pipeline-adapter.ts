@@ -13,6 +13,7 @@ import type {
   MergeWorkEventsResponse,
   SplitPartitionInput,
   SplitWorkEventResponse,
+  UnsplitWorkEventResponse,
   WorkEventDetailResponse,
   WorkEventSummaryItem,
 } from "@/domain/event-review-models";
@@ -158,6 +159,57 @@ export interface RefreshRepositoriesResult {
   error?: string;
 }
 
+export interface DiscoverableGitHubRepo {
+  providerResourceId: string;
+  fullName: string;
+  description: string;
+  primaryLanguage: string;
+  defaultBranch: string;
+  htmlUrl: string;
+  pushedAt: string | null;
+  alreadyAdded: boolean;
+  sourceResourceId: string | null;
+}
+
+export interface DiscoverPublicReposResult {
+  ok: boolean;
+  githubLogin?: string;
+  targetOwner?: string;
+  items?: DiscoverableGitHubRepo[];
+  error?: string;
+}
+
+export interface AddPublicRepoResult {
+  ok: boolean;
+  repository?: RepositoryCandidate;
+  repositories?: RepositoryCandidate[];
+  readdedAfterPurge?: boolean;
+  error?: string;
+}
+
+export interface PreviewDeleteProjectResult {
+  ok: boolean;
+  impact?: {
+    workEvents: number;
+    facts: number;
+    claims: number;
+    exports: number;
+    sourceObjects: number;
+  };
+  error?: string;
+}
+
+export interface DeleteProjectRepositoryResult {
+  ok: boolean;
+  jobId?: string;
+  error?: string;
+}
+
+export interface WithdrawAccountResult {
+  ok: boolean;
+  error?: string;
+}
+
 export type BatchProgressCallback = (completed: number, total: number) => void;
 
 export interface RewindPipelineResult {
@@ -185,6 +237,8 @@ export interface PipelineAdapter {
 
   signOut(csrfToken: string | null): Promise<void>;
 
+  withdrawAccount?(csrfToken: string | null): Promise<WithdrawAccountResult>;
+
   saveLlmConfig(input: {
     provider: AiProviderId;
     model: string;
@@ -204,6 +258,17 @@ export interface PipelineAdapter {
 
   refreshRepositories(): Promise<RepositoryCandidate[]>;
   refreshRepositoriesSafe?(): Promise<RefreshRepositoriesResult>;
+  discoverPublicGitHubRepos?(options?: {
+    owner?: string;
+    query?: string;
+  }): Promise<DiscoverPublicReposResult>;
+  addPublicGitHubRepo?(repositoryFullName: string): Promise<AddPublicRepoResult>;
+  previewDeleteProjectRepository?(
+    repoId: string
+  ): Promise<PreviewDeleteProjectResult>;
+  deleteProjectRepository?(
+    repoId: string
+  ): Promise<DeleteProjectRepositoryResult>;
 
   /** Step 1: One-time snapshot import + WorkEvent discovery (no premature LLM calls). */
   runRepositoryImport(
@@ -247,6 +312,15 @@ export interface PipelineAdapter {
   }): Promise<{
     ok: boolean;
     result?: SplitWorkEventResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }>;
+  unsplitWorkEvent?(input: {
+    event: WorkEventSummaryItem;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    result?: UnsplitWorkEventResponse;
     workEvents?: WorkEventSummaryItem[];
     error?: string;
   }>;

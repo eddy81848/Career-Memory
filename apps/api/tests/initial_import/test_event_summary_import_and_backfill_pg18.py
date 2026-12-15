@@ -642,3 +642,296 @@ def test_backfill_enricher_is_idempotent_preserves_user_edits_and_decisions_and_
     _assert_zero_canaries_across_db(
         pg_cluster, (CANARY_PR_BODY, CANARY_COMMIT_MSG, CANARY_COMMENT_BODY, _CANARY_PATCH)
     )
+
+
+def test_backfill_enricher_defers_summary_version_on_mid_pr_budget_cutoff_and_tops_up_v1_partial_prs(
+    pg_cluster: EphemeralBackfillPg18Cluster,
+) -> None:
+    """Regression for partial mid-PR budget cutoffs and legacy v1 PRs missing files/commits."""
+    fixture = OfflineGitHubRepoFixture.build_standard_multipage()
+    fixture.pr_detail_stats = {
+        10: {"changed_files": 8, "additions": 120, "deletions": 30, "commits": 3},
+        11: {"changed_files": 4, "additions": 65, "deletions": 12, "commits": 2},
+        12: {"changed_files": 5, "additions": 90, "deletions": 10, "commits": 1},
+    }
+    fixture.pr_files = {
+        10: [
+            {"filename": "apps/web/src/App.tsx", "patch": _CANARY_PATCH},
+            {"filename": "apps/api/src/main.py", "patch": _CANARY_PATCH},
+        ],
+        11: [
+            {"filename": ".github/workflows/staging-deploy.yml", "patch": _CANARY_PATCH},
+            {"filename": ".gitignore", "patch": _CANARY_PATCH},
+        ],
+        12: [{"filename": "apps/api/src/resolver.py", "patch": _CANARY_PATCH}],
+    }
+    fixture.pr_commits = {
+        10: [
+            {
+                "sha": "1" * 40,
+                "commit": {"message": f"feat(parser): stream chunks safely\n\n{CANARY_COMMIT_MSG}"},
+            }
+        ],
+        11: [
+            {
+                "sha": "2" * 40,
+                "commit": {
+                    "message": (
+                        "fix(staging-deploy): extract candidate tag URL via JSON & verify rollback health\n\n"
+                        f"{CANARY_COMMIT_MSG}"
+                    )
+                },
+            }
+        ],
+        12: [
+            {
+                "sha": "3" * 40,
+                "commit": {"message": f"feat(resolver): add Plan C bridge\n\n{CANARY_COMMIT_MSG}"},
+            }
+        ],
+    }
+
+    secret_store = InMemorySecretStore()
+    access, workspace_id, resource_id = _seed_connected_repo(pg_cluster, fixture, secret_store)
+
+    transport = SafeGitHubHttpTransport(
+        wire_transport=InMemoryWireTransport(fixture.handle_wire_request),
+        secret_store=secret_store,
+        clock=lambda: _FIXED_NOW,
+    )
+    gh_client = HttpGitHubImportClient(transport=transport, clock=lambda: _FIXED_NOW)
+    job_runtime = PostgresJobRuntime(connection_factory=pg_cluster.worker_connection)
+    sync_svc = PostgresSyncRunService(
+        connection_factory=pg_cluster.api_connection,
+        worker_connection_factory=pg_cluster.worker_connection,
+        clock=lambda: _FIXED_NOW,
+    )
+    orchestrator = InitialBackfillOrchestrator(
+        worker_connection_factory=pg_cluster.worker_connection,
+        github_client=gh_client,
+        clock=lambda: _FIXED_NOW,
+        max_pr_detail_enrichments=0,
+    )
+    candidate_builder = PostgresEventCandidateBuilder(
+        worker_connection_factory=pg_cluster.worker_connection, clock=lambda: _FIXED_NOW
+    )
+    worker = InitialBackfillJobWorker(
+        job_runtime=job_runtime,
+        orchestrator=orchestrator,
+        event_candidate_builder=candidate_builder,
+        clock=lambda: _FIXED_NOW,
+    )
+
+    sync_svc.create_initial_import(
+        access,
+        idempotency_key=str(uuid.uuid4()),
+        request_payload={
+            "source_resource_id": resource_id,
+            "mode": "INITIAL_BACKFILL",
+            "backfill_from": "2026-01-01",
+            "limits": {"max_objects": 500},
+        },
+    )
+    step = worker.claim_and_execute_next(
+        workspace_id,
+        worker_id="w-r3-b2-partial",
+        access=access,
+        run_derived_units=False,
+        run_event_candidate_builder=True,
+        now=_FIXED_NOW,
+    )
+    assert step is not None and step.execution.status is SyncRunStatus.SUCCESS
+
+    events_initial = _load_all_work_events(pg_cluster, workspace_id)
+    ev_pr10 = next(e for e in events_initial if e["summary_metadata"].get("pr_number") == 10)
+    ev_pr11 = next(e for e in events_initial if e["summary_metadata"].get("pr_number") == 11)
+    ev_pr12 = next(e for e in events_initial if e["summary_metadata"].get("pr_number") == 12)
+    ev_dc = next(e for e in events_initial if e["anchor_mode"] == "DIRECT_COMMIT")
+
+    # Strip PR_COMMIT memberships & content_unit file paths for these PRs so enricher must fetch /files & /commits,
+    # and seed 3 distinct realistic states:
+    # - PR #12 (newest): complete v1 PR (should upgrade v1 -> v2 with ZERO GitHub requests)
+    # - PR #11 (middle): partial v1 PR (like PR #50: stats+title+url present, missing top_paths & commit_subjects)
+    # - PR #10 (oldest): unenriched legacy placeholder PR (no summary_version, no stats, no files, no commits)
+    # - Direct commit: already stamped with current SUMMARY_METADATA_VERSION so we isolate PR behavior cleanly.
+    with pg_cluster.admin_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    DELETE FROM public.event_memberships
+                    WHERE workspace_id = %s::uuid
+                      AND relation_type = 'PR_COMMIT'
+                    """,
+                    (workspace_id,),
+                )
+                cur.execute(
+                    """
+                    UPDATE public.work_events
+                    SET summary_metadata = %s::jsonb
+                    WHERE id = %s::uuid
+                    """,
+                    (
+                        json.dumps(
+                            {
+                                "activity_kind": "PULL_REQUEST",
+                                "anchor_mode": "PR",
+                                "default_branch": "trunk",
+                                "pr_number": 12,
+                                "pr_state": "MERGED",
+                                "html_url": "https://github.com/acme/career-memory-core/pull/12",
+                                "commit_count": 1,
+                                "changed_files": 5,
+                                "changed_files_count": 5,
+                                "additions": 90,
+                                "deletions": 10,
+                                "top_paths": ["apps/api"],
+                                "file_extensions": [".py"],
+                                "commit_subjects": ["feat(resolver): add Plan C bridge"],
+                                "summary_version": 1,
+                            }
+                        ),
+                        ev_pr12["id"],
+                    ),
+                )
+                cur.execute(
+                    """
+                    UPDATE public.work_events
+                    SET title = 'fix(staging-deploy): extract candidate tag URL via JSON & verify rollback health',
+                        summary_metadata = %s::jsonb
+                    WHERE id = %s::uuid
+                    """,
+                    (
+                        json.dumps(
+                            {
+                                "activity_kind": "PULL_REQUEST",
+                                "anchor_mode": "PR",
+                                "default_branch": "trunk",
+                                "pr_number": 11,
+                                "pr_state": "MERGED",
+                                "html_url": "https://github.com/acme/career-memory-core/pull/11",
+                                "commit_count": 2,
+                                "changed_files": 4,
+                                "changed_files_count": 4,
+                                "additions": 65,
+                                "deletions": 12,
+                                "summary_version": 1,
+                            }
+                        ),
+                        ev_pr11["id"],
+                    ),
+                )
+                cur.execute(
+                    """
+                    UPDATE public.work_events
+                    SET title = 'PR #10',
+                        summary_metadata = '{"pr_number": 10, "default_branch": "trunk"}'::jsonb
+                    WHERE id = %s::uuid
+                    """,
+                    (ev_pr10["id"],),
+                )
+                cur.execute(
+                    """
+                    UPDATE public.work_events
+                    SET summary_metadata = jsonb_set(
+                        summary_metadata,
+                        '{summary_version}',
+                        to_jsonb(%s::int),
+                        true
+                    )
+                    WHERE id = %s::uuid
+                    """,
+                    (SUMMARY_METADATA_VERSION, ev_dc["id"]),
+                )
+
+    enricher = EventSummaryBackfillEnricher(
+        worker_connection_factory=pg_cluster.worker_connection,
+        github_client=gh_client,
+        clock=lambda: _FIXED_NOW,
+    )
+
+    # --- Pass 1: Tight budget (max_github_requests=3) ---
+    # Expected order (occurred_end_at DESC):
+    # - Phase 2A batch /pulls runs (1 req) because PR #10 has placeholder title
+    # - PR #12 (complete v1): 0 GitHub requests -> bumped to summary_version=2!
+    # - PR #11 (partial v1): skips /pulls/11 (reuses stats!), fetches /pulls/11/files (req 2) & /pulls/11/commits (req 3) -> summary_version=2!
+    # - PR #10 (legacy): budget exhausted (3/3) -> gets real title from batch, skips /pulls/10, /files, /commits -> MUST NOT stamp summary_version=2!
+    fixture.request_log.clear()
+    res1 = enricher.enrich_workspace_events(workspace_id=workspace_id, max_github_requests=3)
+    assert res1.github_requests_used == 3
+
+    pass1_reqs = list(fixture.request_log)
+    assert not any(r.endswith("/pulls/12") or "/pulls/12/" in r for r in pass1_reqs)
+    assert not any(r.endswith("/pulls/11") for r in pass1_reqs)
+    assert any(r.startswith(f"/repositories/{fixture.repo_id}/pulls/11/files") for r in pass1_reqs)
+    assert any(r.startswith(f"/repositories/{fixture.repo_id}/pulls/11/commits") for r in pass1_reqs)
+
+    by_id_1 = {e["id"]: e for e in _load_all_work_events(pg_cluster, workspace_id)}
+    # PR #12 upgraded v1 -> v2 with zero calls and preserved all fields
+    assert by_id_1[ev_pr12["id"]]["summary_metadata"]["summary_version"] == SUMMARY_METADATA_VERSION
+    assert by_id_1[ev_pr12["id"]]["summary_metadata"]["commit_subjects"] == [
+        "feat(resolver): add Plan C bridge"
+    ]
+    # PR #11 topped up files + commits + summary_line and stamped v2
+    pr11_meta = by_id_1[ev_pr11["id"]]["summary_metadata"]
+    assert pr11_meta["summary_version"] == SUMMARY_METADATA_VERSION
+    assert pr11_meta["top_paths"] == [".github/workflows", ".gitignore"]
+    assert pr11_meta["file_extensions"] == [".yml"]
+    assert pr11_meta["commit_subjects"] == [
+        "fix(staging-deploy): extract candidate tag URL via JSON & verify rollback health"
+    ]
+    assert "주요 경로 .github/workflows, .gitignore" in pr11_meta["summary_line"]
+    # PR #10 got batch title, MUST NOT be marked complete because stats/files/commits were budget-deferred
+    assert by_id_1[ev_pr10["id"]]["title"] == "Add streaming parser"
+    assert by_id_1[ev_pr10["id"]]["summary_metadata"].get("summary_version") != SUMMARY_METADATA_VERSION
+
+    # --- Pass 2: Mid-PR cutoff right after /pulls/10 + /pulls/10/files (max_github_requests=2) ---
+    # PR #10 already has real title + html_url + pr_state from batch, so Phase 2A batch is SKIPPED!
+    # Req 1: /pulls/10 (stats), Req 2: /pulls/10/files (top_paths), /pulls/10/commits deferred!
+    fixture.request_log.clear()
+    res2 = enricher.enrich_workspace_events(workspace_id=workspace_id, max_github_requests=2)
+    assert res2.events_scanned == 1
+    assert res2.github_requests_used == 2
+    pass2_reqs = list(fixture.request_log)
+    assert not any(r.startswith(f"/repositories/{fixture.repo_id}/pulls?") for r in pass2_reqs)
+    assert any(r == f"/repositories/{fixture.repo_id}/pulls/10" for r in pass2_reqs)
+    assert any(r.startswith(f"/repositories/{fixture.repo_id}/pulls/10/files") for r in pass2_reqs)
+    assert not any("/pulls/10/commits" in r for r in pass2_reqs)
+
+    by_id_2 = {e["id"]: e for e in _load_all_work_events(pg_cluster, workspace_id)}
+    pr10_mid = by_id_2[ev_pr10["id"]]["summary_metadata"]
+    assert pr10_mid["changed_files"] == 8
+    assert pr10_mid["top_paths"] == ["apps/api", "apps/web"]
+    assert pr10_mid["file_extensions"] == [".py", ".tsx"]
+    # Commits were budget-deferred, so summary_version MUST STILL NOT be stamped!
+    assert pr10_mid.get("summary_version") != SUMMARY_METADATA_VERSION
+
+    # --- Pass 3: Selective commits-only top-up (1 single request!) ---
+    fixture.request_log.clear()
+    res3 = enricher.enrich_workspace_events(workspace_id=workspace_id, max_github_requests=10)
+    assert res3.events_scanned == 1
+    assert res3.events_updated == 1
+    assert res3.github_requests_used == 1
+    pass3_reqs = list(fixture.request_log)
+    assert len(pass3_reqs) == 1
+    assert pass3_reqs[0].startswith(f"/repositories/{fixture.repo_id}/pulls/10/commits")
+
+    by_id_3 = {e["id"]: e for e in _load_all_work_events(pg_cluster, workspace_id)}
+    pr10_done = by_id_3[ev_pr10["id"]]["summary_metadata"]
+    assert pr10_done["summary_version"] == SUMMARY_METADATA_VERSION
+    assert pr10_done["changed_files"] == 8
+    assert pr10_done["top_paths"] == ["apps/api", "apps/web"]
+    assert pr10_done["commit_subjects"] == ["feat(parser): stream chunks safely"]
+
+    # --- Pass 4: 100% idempotent (0 scanned, 0 requests) ---
+    fixture.request_log.clear()
+    res4 = enricher.enrich_workspace_events(workspace_id=workspace_id)
+    assert res4.events_scanned == 0
+    assert res4.events_updated == 0
+    assert res4.github_requests_used == 0
+    assert fixture.request_log == []
+
+    # Plan C Zero-Raw guard: commit bodies & patches never persisted anywhere
+    _assert_zero_canaries_across_db(
+        pg_cluster, (CANARY_PR_BODY, CANARY_COMMIT_MSG, CANARY_COMMENT_BODY, _CANARY_PATCH)
+    )

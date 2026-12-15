@@ -207,14 +207,33 @@ class EventSummaryBackfillEnricher:
                     rate_limited = True
                 raise
 
-        # Phase 2A: Batch pre-fetch up to 100 PRs per repository in 1 HTTP request so real
-        # PR titles, authors, labels, dates, and HTML URLs are populated even under tight
-        # rate limits or time budgets (before optional per-PR diff-stat/files calls).
+        # Phase 2A: Batch pre-fetch up to 100 PRs per repository in 1 HTTP request ONLY for repos
+        # that actually have a PR candidate still missing a real title or basic PR URL/state.
         batch_pr_meta_by_repo: dict[str, dict[int, dict[str, Any]]] = {}
         seen_pr_repos: set[str] = set()
         if hasattr(self._github_client, "fetch_pull_requests_metadata_batch_by_resource"):
+            repos_needing_batch: set[str] = set()
             for cand in candidates:
                 if cand.anchor_mode is not WorkEventAnchorMode.PR:
+                    continue
+                if (
+                    _is_placeholder_title(cand.current_title)
+                    or not (
+                        cand.rev_metadata.get("html_url")
+                        or cand.current_summary_meta.get("html_url")
+                    )
+                    or not (
+                        cand.rev_metadata.get("merged_at")
+                        or cand.rev_metadata.get("state")
+                        or cand.current_summary_meta.get("pr_state")
+                    )
+                ):
+                    repos_needing_batch.add(cand.provider_resource_id)
+
+            for cand in candidates:
+                if cand.anchor_mode is not WorkEventAnchorMode.PR:
+                    continue
+                if cand.provider_resource_id not in repos_needing_batch:
                     continue
                 if cand.provider_resource_id in seen_pr_repos:
                     continue
@@ -246,23 +265,56 @@ class EventSummaryBackfillEnricher:
 
         pending_updates_by_resource: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
 
-        # Phase 2B: Per-event metadata assembly + bounded optional per-PR stats/files fetches
+        # Phase 2B: Per-event metadata assembly + bounded optional per-PR stats/files/commits fetches
         for cand in candidates:
             if shutdown_event is not None and shutdown_event.is_set():
                 break
 
             events_scanned += 1
             merged_source_meta = dict(cand.rev_metadata)
+            # Reuse previously enriched C1 metadata already stored on work_events so targeted
+            # top-up passes (e.g. missing top_paths / commit_subjects) skip redundant primary fetches.
+            for src_key, dst_key in (
+                ("pr_state", "state"),
+                ("opened_at", "created_at"),
+                ("merged_at", "merged_at"),
+                ("commit_count", "commit_count"),
+                ("changed_files", "changed_files_count"),
+                ("changed_files_count", "changed_files_count"),
+                ("additions", "additions"),
+                ("deletions", "deletions"),
+                ("top_paths", "top_paths"),
+                ("file_extensions", "file_extensions"),
+                ("labels", "labels"),
+                ("author_login", "author_login"),
+                ("html_url", "html_url"),
+                ("base_ref", "base_ref"),
+                ("head_ref", "head_ref"),
+                ("head_sha", "head_sha"),
+                ("merge_commit_sha", "merge_commit_sha"),
+                ("committed_at", "committed_at"),
+            ):
+                if merged_source_meta.get(dst_key) is None:
+                    existing_val = cand.current_summary_meta.get(src_key)
+                    if existing_val is not None:
+                        merged_source_meta[dst_key] = existing_val
+
             remote_fetch_needed = False
             remote_primary_failed = False
-            http_allowed = (
-                not rate_limited
-                and requests_used < req_cap
-                and (http_deadline is None or time.monotonic() < http_deadline)
-                and (shutdown_event is None or not shutdown_event.is_set())
-            )
-            if http_deadline is not None and time.monotonic() >= http_deadline:
-                deadline_reached = True
+            primary_deferred_by_budget = False
+            files_deferred_by_budget = False
+            commits_deferred_by_budget = False
+
+            def _can_call_http() -> bool:
+                nonlocal deadline_reached
+                if http_deadline is not None and time.monotonic() >= http_deadline:
+                    deadline_reached = True
+                    return False
+                return (
+                    not rate_limited
+                    and requests_used < req_cap
+                    and (shutdown_event is None or not shutdown_event.is_set())
+                )
 
             if cand.anchor_mode is WorkEventAnchorMode.PR:
                 pr_num = (
@@ -274,7 +326,11 @@ class EventSummaryBackfillEnricher:
                 if pr_num is not None:
                     batch_hit = batch_pr_meta_by_repo.get(cand.provider_resource_id, {}).get(pr_num)
                     if batch_hit:
-                        merged_source_meta.update(batch_hit)
+                        for bk, bv in batch_hit.items():
+                            if bv is not None and merged_source_meta.get(bk) is None:
+                                merged_source_meta[bk] = bv
+                            elif bk == "title" and bv is not None:
+                                merged_source_meta[bk] = bv
 
                 has_real_title = (
                     sanitize_single_line_title(merged_source_meta.get("title")) is not None
@@ -286,7 +342,7 @@ class EventSummaryBackfillEnricher:
                 )
                 if pr_num is not None and pr_num >= 1 and (not has_real_title or needs_stats):
                     remote_fetch_needed = True
-                    if http_allowed:
+                    if _can_call_http():
                         try:
                             remote_meta = _call_github_with_public_fallback(
                                 cand.provider_resource_id,
@@ -300,40 +356,50 @@ class EventSummaryBackfillEnricher:
                                 ),
                             )
                             merged_source_meta.update(remote_meta)
+                        except GitHubProviderError as exc:
+                            remote_primary_failed = True
+                            if exc.code is GitHubErrorCode.RATE_LIMITED:
+                                primary_deferred_by_budget = True
                         except Exception:  # noqa: BLE001
                             remote_primary_failed = True
                     else:
                         remote_primary_failed = True
+                        primary_deferred_by_budget = True
 
                 # Optional PR files aggregation for top_paths & file_extensions
-                if (
+                known_changed_files = _optional_int(merged_source_meta.get("changed_files_count"))
+                needs_files = (
                     pr_num is not None
                     and pr_num >= 1
                     and not merged_source_meta.get("top_paths")
                     and not cand.unit_file_paths
-                    and not rate_limited
-                    and requests_used < req_cap
-                    and (http_deadline is None or time.monotonic() < http_deadline)
-                    and (shutdown_event is None or not shutdown_event.is_set())
-                ):
-                    try:
-                        top_paths, file_extensions = _call_github_with_public_fallback(
-                            cand.provider_resource_id,
-                            cand.token_secret_ref,
-                            lambda ref, rid=cand.provider_resource_id, num=pr_num: (
-                                self._github_client.fetch_pull_request_files_summary_by_resource(
-                                    provider_resource_id=rid,
-                                    pr_number=num,
-                                    token_secret_ref=ref,
-                                )
-                            ),
-                        )
-                        if top_paths:
-                            merged_source_meta["top_paths"] = top_paths
-                        if file_extensions:
-                            merged_source_meta["file_extensions"] = file_extensions
-                    except Exception:  # noqa: BLE001
-                        pass
+                    and known_changed_files != 0
+                )
+                if needs_files:
+                    if _can_call_http():
+                        try:
+                            top_paths, file_extensions = _call_github_with_public_fallback(
+                                cand.provider_resource_id,
+                                cand.token_secret_ref,
+                                lambda ref, rid=cand.provider_resource_id, num=pr_num: (
+                                    self._github_client.fetch_pull_request_files_summary_by_resource(
+                                        provider_resource_id=rid,
+                                        pr_number=num,
+                                        token_secret_ref=ref,
+                                    )
+                                ),
+                            )
+                            if top_paths:
+                                merged_source_meta["top_paths"] = top_paths
+                            if file_extensions:
+                                merged_source_meta["file_extensions"] = file_extensions
+                        except GitHubProviderError as exc:
+                            if exc.code is GitHubErrorCode.RATE_LIMITED:
+                                files_deferred_by_budget = True
+                        except Exception:  # noqa: BLE001
+                            pass
+                    else:
+                        files_deferred_by_budget = True
 
                 resolved_commit_subjects: list[str] = list(cand.commit_subjects)
                 if not resolved_commit_subjects:
@@ -344,38 +410,45 @@ class EventSummaryBackfillEnricher:
                             for s in (sanitize_single_line_title(x) for x in raw_existing_subjects)
                             if s
                         ][:5]
-                if (
+                known_commit_count = _optional_int(merged_source_meta.get("commit_count"))
+                needs_commits = (
                     not resolved_commit_subjects
                     and pr_num is not None
                     and pr_num >= 1
+                    and known_commit_count != 0
                     and hasattr(
                         self._github_client, "fetch_pull_request_commits_subjects_by_resource"
                     )
-                    and not rate_limited
-                    and requests_used < req_cap
-                    and (http_deadline is None or time.monotonic() < http_deadline)
-                    and (shutdown_event is None or not shutdown_event.is_set())
-                ):
-                    try:
-                        fetched_subjects = _call_github_with_public_fallback(
-                            cand.provider_resource_id,
-                            cand.token_secret_ref,
-                            lambda ref, rid=cand.provider_resource_id, num=pr_num: (
-                                self._github_client.fetch_pull_request_commits_subjects_by_resource(
-                                    provider_resource_id=rid,
-                                    pr_number=num,
-                                    token_secret_ref=ref,
-                                )
-                            ),
-                        )
-                        if isinstance(fetched_subjects, list):
-                            resolved_commit_subjects = [
-                                s
-                                for s in (sanitize_single_line_title(x) for x in fetched_subjects)
-                                if s
-                            ][:5]
-                    except Exception:  # noqa: BLE001
-                        pass
+                )
+                if needs_commits:
+                    if _can_call_http():
+                        try:
+                            fetched_subjects = _call_github_with_public_fallback(
+                                cand.provider_resource_id,
+                                cand.token_secret_ref,
+                                lambda ref, rid=cand.provider_resource_id, num=pr_num: (
+                                    self._github_client.fetch_pull_request_commits_subjects_by_resource(
+                                        provider_resource_id=rid,
+                                        pr_number=num,
+                                        token_secret_ref=ref,
+                                    )
+                                ),
+                            )
+                            if isinstance(fetched_subjects, list):
+                                resolved_commit_subjects = [
+                                    s
+                                    for s in (
+                                        sanitize_single_line_title(x) for x in fetched_subjects
+                                    )
+                                    if s
+                                ][:5]
+                        except GitHubProviderError as exc:
+                            if exc.code is GitHubErrorCode.RATE_LIMITED:
+                                commits_deferred_by_budget = True
+                        except Exception:  # noqa: BLE001
+                            pass
+                    else:
+                        commits_deferred_by_budget = True
 
                 desired_real_title = sanitize_single_line_title(merged_source_meta.get("title"))
                 if _is_placeholder_title(cand.current_title) and desired_real_title is not None:
@@ -419,9 +492,14 @@ class EventSummaryBackfillEnricher:
                     )
                 )
 
-                # Mark summary_version=1 when primary metadata (or batch title + non-rate-limited
-                # detail) was resolved without leaving a placeholder title behind.
-                mark_version = not (
+                # Never mark summary_version complete if budget/deadline/rate-limit skipped or
+                # throttled primary detail, PR files, or PR commits before they could be attempted.
+                deferred_by_budget_or_limit = (
+                    primary_deferred_by_budget
+                    or files_deferred_by_budget
+                    or commits_deferred_by_budget
+                )
+                mark_version = not deferred_by_budget_or_limit and not (
                     remote_fetch_needed
                     and remote_primary_failed
                     and (rate_limited or effective_is_placeholder)
@@ -466,7 +544,7 @@ class EventSummaryBackfillEnricher:
                 )
                 if len(commit_sha) == 40 and (not has_real_title or needs_stats):
                     remote_fetch_needed = True
-                    if http_allowed:
+                    if _can_call_http():
                         try:
                             remote_meta = _call_github_with_public_fallback(
                                 cand.provider_resource_id,
@@ -480,10 +558,15 @@ class EventSummaryBackfillEnricher:
                                 ),
                             )
                             merged_source_meta.update(remote_meta)
+                        except GitHubProviderError as exc:
+                            remote_primary_failed = True
+                            if exc.code is GitHubErrorCode.RATE_LIMITED:
+                                primary_deferred_by_budget = True
                         except Exception:  # noqa: BLE001
                             remote_primary_failed = True
                     else:
                         remote_primary_failed = True
+                        primary_deferred_by_budget = True
 
                 desired_real_title = sanitize_single_line_title(
                     merged_source_meta.get("subject") or merged_source_meta.get("title")
@@ -525,7 +608,7 @@ class EventSummaryBackfillEnricher:
                         pr_association_state=PrAssociationState.NO_MATCH_OBSERVED,
                     )
                 )
-                mark_version = not (
+                mark_version = not primary_deferred_by_budget and not (
                     remote_fetch_needed
                     and remote_primary_failed
                     and (rate_limited or effective_is_placeholder)

@@ -31,7 +31,7 @@ from career_memory_api.schema_contracts.metadata_guard import (
     assert_no_forbidden_secret_keys,
 )
 
-SUMMARY_METADATA_VERSION = 1
+SUMMARY_METADATA_VERSION = 2
 MAX_SUMMARY_LINE_LEN = 240
 _WHITESPACE_RUN_RE = re.compile(r"\s+")
 _EXT_SAFE_RE = re.compile(r"^\.[a-z0-9][a-z0-9_-]{0,14}$")

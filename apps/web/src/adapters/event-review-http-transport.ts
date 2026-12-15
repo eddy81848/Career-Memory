@@ -269,11 +269,32 @@ function normalizeEvidenceMembership(raw: unknown): EvidenceMembershipItem {
         ? obj.title
         : `${objectType} ${providerObjId}`.trim(),
     subtitle:
-      typeof obj.subtitle === "string"
+      typeof obj.subtitle === "string" && obj.subtitle.trim()
         ? obj.subtitle
         : typeof obj.rationale_code === "string"
           ? obj.rationale_code
           : null,
+    html_url:
+      typeof obj.html_url === "string" && obj.html_url.trim()
+        ? obj.html_url
+        : null,
+    top_paths: Array.isArray(obj.top_paths) ? asStringArray(obj.top_paths) : null,
+    changed_files:
+      typeof obj.changed_files === "number" && Number.isFinite(obj.changed_files)
+        ? obj.changed_files
+        : null,
+    additions:
+      typeof obj.additions === "number" && Number.isFinite(obj.additions)
+        ? obj.additions
+        : null,
+    deletions:
+      typeof obj.deletions === "number" && Number.isFinite(obj.deletions)
+        ? obj.deletions
+        : null,
+    author_login:
+      typeof obj.author_login === "string" && obj.author_login.trim()
+        ? obj.author_login
+        : null,
     file_paths: Array.isArray(obj.file_paths)
       ? asStringArray(obj.file_paths)
       : undefined,
@@ -328,6 +349,16 @@ function normalizeContextRelation(raw: unknown): ContextRelationItem {
       typeof obj.title === "string" && obj.title.trim()
         ? obj.title
         : `${objectType} ${providerObjId}`.trim(),
+    subtitle:
+      typeof obj.subtitle === "string" && obj.subtitle.trim()
+        ? obj.subtitle
+        : null,
+    html_url:
+      typeof obj.html_url === "string" && obj.html_url.trim()
+        ? obj.html_url
+        : null,
+    content_unit_id:
+      typeof obj.content_unit_id === "string" ? obj.content_unit_id : null,
     rationale:
       typeof obj.rationale === "string" && obj.rationale.trim()
         ? obj.rationale
@@ -614,6 +645,9 @@ export function normalizeActivitySummary(
     html_url: asOptionalString(obj.html_url),
     summary_line: asOptionalString(obj.summary_line),
     summary_version: summaryVersion,
+    commit_subjects: Array.isArray(obj.commit_subjects)
+      ? asStringArray(obj.commit_subjects)
+      : null,
   };
 }
 

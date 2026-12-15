@@ -516,6 +516,7 @@ def test_backfill_enricher_is_idempotent_preserves_user_edits_and_decisions_and_
                     """
                     UPDATE public.work_events
                     SET title = 'PR #10',
+                        version = 3,
                         summary_metadata = '{"pr_number": 10, "default_branch": "trunk"}'::jsonb
                     WHERE id = %s::uuid
                     """,

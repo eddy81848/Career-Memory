@@ -1181,6 +1181,45 @@ class HttpGitHubImportClient:
         del entries
         return aggregate_changed_paths(file_paths)
 
+    def fetch_pull_request_commits_subjects_by_resource(
+        self,
+        *,
+        provider_resource_id: str,
+        pr_number: int,
+        token_secret_ref: str | None = None,
+        max_bytes: int | None = None,
+        max_subjects: int = 5,
+    ) -> list[str]:
+        """Fetch PR commits page 1 (up to 10 commits) and return Plan C safe single-line subjects."""
+        if pr_number < 1:
+            raise ValueError("pr_number must be >= 1.")
+        safe_repo_id = validate_safe_path_segment(provider_resource_id, "provider_resource_id")
+        query = urlencode({"per_page": 10, "page": 1})
+        url = f"{self._api_base_url}/repositories/{safe_repo_id}/pulls/{pr_number}/commits?{query}"
+        raw_list, _ = self._transport.get_json(
+            url,
+            token_secret_ref=token_secret_ref,
+            max_bytes=max_bytes,
+        )
+        entries = self._expect_list(raw_list, context="pull request commits")
+        subjects: list[str] = []
+        seen: set[str] = set()
+        cap = max(1, min(5, int(max_subjects)))
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            commit_obj = entry.get("commit") if isinstance(entry.get("commit"), Mapping) else {}
+            raw_msg = commit_obj.get("message") if isinstance(commit_obj.get("message"), str) else None
+            subj = sanitize_single_line_title(raw_msg)
+            del raw_msg
+            if subj and subj not in seen:
+                seen.add(subj)
+                subjects.append(subj)
+                if len(subjects) >= cap:
+                    break
+        del entries
+        return subjects
+
     def fetch_pull_request_metadata_by_resource(
         self,
         *,

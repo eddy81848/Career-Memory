@@ -19,6 +19,20 @@ import psycopg
 
 from career_memory_api.auth.postgres_guard import workspace_scoped_transaction
 from career_memory_api.authz import WorkspaceAccessContext
+from career_memory_api.event_candidates.postgres_builder import (
+    _abbreviate_sha,
+    _as_str_list,
+    _is_placeholder_title,
+    _optional_int,
+)
+from career_memory_api.event_candidates.summary_builder import (
+    build_direct_commit_summary_metadata,
+    build_pr_summary_metadata,
+)
+from career_memory_api.github_provider.models import (
+    sanitize_github_html_url,
+    sanitize_single_line_title,
+)
 from career_memory_api.schema_contracts.enums import (
     CompositeMembershipStatus,
     ContributionRole,
@@ -100,6 +114,224 @@ def _extract_review_flags(summary_metadata: dict[str, Any]) -> list[str]:
     if not isinstance(raw_flags, list):
         return []
     return [str(flag) for flag in raw_flags if isinstance(flag, str) and flag.strip()]
+
+
+def _safe_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _extract_relation_display_fields(
+    *,
+    object_type: SourceObjectType,
+    rev_meta: dict[str, Any],
+    rev_updated_at: datetime | None,
+) -> dict[str, Any]:
+    """Project strictly Plan-C-approved single-line display metadata for a source relation."""
+    title: str | None = None
+    if object_type is SourceObjectType.COMMIT:
+        title = sanitize_single_line_title(rev_meta.get("subject") or rev_meta.get("title"))
+    elif object_type in (SourceObjectType.PR, SourceObjectType.ISSUE):
+        title = sanitize_single_line_title(rev_meta.get("title"))
+    elif object_type is SourceObjectType.REVIEW:
+        state_raw = str(rev_meta.get("state") or "").strip().upper()
+        author_raw = str(rev_meta.get("author_login") or "").strip()
+        if state_raw and author_raw:
+            title = sanitize_single_line_title(f"@{author_raw} 리뷰 ({state_raw})")
+        elif state_raw:
+            title = sanitize_single_line_title(f"리뷰 ({state_raw})")
+    elif object_type is SourceObjectType.COMMENT:
+        author_raw = str(rev_meta.get("author_login") or "").strip()
+        if author_raw:
+            title = sanitize_single_line_title(f"@{author_raw} 코멘트")
+
+    changed_files = _safe_nonneg_int(
+        rev_meta.get("changed_files")
+        if rev_meta.get("changed_files") is not None
+        else rev_meta.get("changed_files_count")
+    )
+    additions = _safe_nonneg_int(rev_meta.get("additions"))
+    deletions = _safe_nonneg_int(rev_meta.get("deletions"))
+    raw_paths = rev_meta.get("top_paths")
+    top_paths = (
+        [str(p).strip()[:120] for p in raw_paths if isinstance(p, str) and p.strip()][:5]
+        if isinstance(raw_paths, list)
+        else []
+    )
+    author_login = (
+        str(rev_meta["author_login"]).strip()[:100]
+        if isinstance(rev_meta.get("author_login"), str) and rev_meta["author_login"].strip()
+        else None
+    )
+    html_url = sanitize_github_html_url(rev_meta.get("html_url"))
+    occurred_at = (
+        _parse_iso_datetime(rev_meta.get("merged_at"))
+        or _parse_iso_datetime(rev_meta.get("committed_at"))
+        or _parse_iso_datetime(rev_meta.get("updated_at"))
+        or _parse_iso_datetime(rev_meta.get("created_at"))
+        or rev_updated_at
+    )
+
+    sub_parts: list[str] = []
+    if changed_files is not None:
+        if additions is not None and deletions is not None:
+            sub_parts.append(f"파일 {changed_files}개 변경(+{additions}/−{deletions})")
+        else:
+            sub_parts.append(f"파일 {changed_files}개 변경")
+    elif additions is not None and deletions is not None:
+        sub_parts.append(f"변경 +{additions}/−{deletions}")
+    if top_paths:
+        sub_parts.append(", ".join(top_paths[:3]))
+    if not sub_parts and author_login:
+        sub_parts.append(f"@{author_login}")
+
+    subtitle = " · ".join(sub_parts)[:240] if sub_parts else None
+    return {
+        "title": title,
+        "subtitle": subtitle,
+        "html_url": html_url,
+        "top_paths": top_paths or None,
+        "changed_files": changed_files,
+        "additions": additions,
+        "deletions": deletions,
+        "author_login": author_login,
+        "occurred_at": occurred_at,
+    }
+
+
+def _resolve_read_time_event_projection(
+    *,
+    anchor_mode: WorkEventAnchorMode,
+    created_by: RecordOrigin,
+    title: str,
+    summary_metadata: dict[str, Any],
+    primary_pid: str | None,
+    primary_meta: dict[str, Any],
+    commit_subjects: list[str],
+    occurred_start_at: datetime | None,
+    fallback_rule_title: str | None = None,
+    fallback_rule_meta: dict[str, Any] | None = None,
+) -> tuple[str, Any]:
+    """Heal placeholder RULE titles and missing C1 summaries on read from stored metadata/history."""
+    effective_title = title
+    if created_by is RecordOrigin.RULE and _is_placeholder_title(title):
+        candidate_title: str | None = None
+        if primary_meta:
+            if anchor_mode is WorkEventAnchorMode.DIRECT_COMMIT:
+                candidate_title = sanitize_single_line_title(
+                    primary_meta.get("subject") or primary_meta.get("title")
+                )
+            else:
+                candidate_title = sanitize_single_line_title(primary_meta.get("title"))
+        if (
+            candidate_title is None
+            and fallback_rule_title
+            and not _is_placeholder_title(fallback_rule_title)
+        ):
+            candidate_title = sanitize_single_line_title(fallback_rule_title)
+        if candidate_title is not None:
+            effective_title = candidate_title
+
+    merged_meta = dict(summary_metadata)
+    if (
+        fallback_rule_meta
+        and created_by is RecordOrigin.RULE
+        and (
+            not merged_meta.get("summary_line")
+            or merged_meta.get("summary_version") is None
+        )
+    ):
+        for k, v in fallback_rule_meta.items():
+            if k in ("merge_reason", "regeneration_status"):
+                continue
+            if v is not None and (k not in merged_meta or merged_meta[k] in (None, "", [])):
+                merged_meta[k] = v
+        if not merged_meta.get("summary_line") and fallback_rule_meta.get("summary_line"):
+            merged_meta["summary_line"] = fallback_rule_meta["summary_line"]
+        if (
+            merged_meta.get("summary_version") is None
+            and fallback_rule_meta.get("summary_version") is not None
+        ):
+            merged_meta["summary_version"] = fallback_rule_meta["summary_version"]
+
+    if (
+        primary_meta
+        and anchor_mode in (WorkEventAnchorMode.PR, WorkEventAnchorMode.DIRECT_COMMIT)
+        and (
+            not merged_meta.get("summary_line")
+            or merged_meta.get("summary_version") is None
+        )
+    ):
+        default_branch = str(
+            merged_meta.get("default_branch")
+            or primary_meta.get("base_ref")
+            or "main"
+        ).strip() or "main"
+        if anchor_mode is WorkEventAnchorMode.PR:
+            pr_num = (
+                _optional_int(primary_meta.get("provider_number"))
+                or _optional_int(merged_meta.get("pr_number"))
+                or _optional_int(primary_pid)
+            )
+            rebuilt = build_pr_summary_metadata(
+                pr_metadata=primary_meta,
+                provider_object_id=primary_pid or str(pr_num or ""),
+                default_branch=default_branch,
+                pr_number=pr_num,
+                review_flags=(),
+                labels=_as_str_list(primary_meta.get("labels")),
+                linked_issue_count=int(merged_meta.get("linked_issue_count") or 0),
+                commit_timestamps=(),
+                matched_commit_count=int(
+                    primary_meta.get("commit_count") or len(commit_subjects)
+                ),
+                include_summary_version=False,
+            )
+            for k, v in rebuilt.items():
+                if k == "review_flags":
+                    continue
+                if v is not None and (k not in merged_meta or merged_meta[k] in (None, "", [])):
+                    merged_meta[k] = v
+            if not summary_metadata.get("summary_line") and rebuilt.get("summary_line"):
+                merged_meta["summary_line"] = rebuilt["summary_line"]
+        elif anchor_mode is WorkEventAnchorMode.DIRECT_COMMIT:
+            commit_sha = str(
+                merged_meta.get("commit_sha")
+                or primary_meta.get("head_sha")
+                or primary_pid
+                or ""
+            ).strip().lower()
+            if commit_sha:
+                rebuilt = build_direct_commit_summary_metadata(
+                    commit_metadata=primary_meta,
+                    commit_sha=commit_sha,
+                    abbreviated_sha=_abbreviate_sha(commit_sha),
+                    default_branch=default_branch,
+                    parent_count=int(merged_meta.get("parent_count") or 1),
+                    committed_at=occurred_start_at,
+                    review_flags=(),
+                    include_summary_version=False,
+                )
+                for k, v in rebuilt.items():
+                    if k == "review_flags":
+                        continue
+                    if v is not None and (
+                        k not in merged_meta or merged_meta[k] in (None, "", [])
+                    ):
+                        merged_meta[k] = v
+                if not summary_metadata.get("summary_line") and rebuilt.get("summary_line"):
+                    merged_meta["summary_line"] = rebuilt["summary_line"]
+
+    activity_summary = extract_activity_summary(
+        merged_meta,
+        commit_subjects=commit_subjects if commit_subjects else None,
+    )
+    return effective_title, activity_summary
 
 
 class PostgresWorkEventsReadService:
@@ -410,11 +642,22 @@ class PostgresWorkEventsReadService:
                     FROM public.claims c
                     WHERE c.workspace_id = we.workspace_id
                       AND c.event_id = we.id
-                ) AS stale_claim_count
+                ) AS stale_claim_count,
+                pa_rev.normalized_metadata AS pa_rev_meta
             FROM public.work_events we
             LEFT JOIN public.source_objects pa_so
                 ON pa_so.workspace_id = we.workspace_id
                AND pa_so.id = we.primary_anchor_source_object_id
+            LEFT JOIN LATERAL (
+                SELECT r.normalized_metadata
+                FROM public.source_object_revisions r
+                WHERE pa_so.id IS NOT NULL
+                  AND r.workspace_id = pa_so.workspace_id
+                  AND r.source_object_id = pa_so.id
+                  AND r.is_tombstone = false
+                ORDER BY r.observed_at DESC, r.id DESC
+                LIMIT 1
+            ) pa_rev ON true
             LEFT JOIN LATERAL (
                 SELECT
                     s.default_branch_name,
@@ -468,8 +711,10 @@ class PostgresWorkEventsReadService:
         stale_fact_count = int(row[28] or 0)
         claim_count = int(row[29] or 0)
         stale_claim_count = int(row[30] or 0)
+        pa_rev_meta = dict(row[31] or {})
 
-        # Query 2: Batch-load all relations, composite snapshots, live policy, pairwise constraints,
+        # Query 2: Batch-load all relations (with Plan C non-raw revision metadata & primary
+        # content_unit pointer), composite snapshots, live policy, pairwise constraints,
         # version history, and review actions in ONE SQL round-trip.
         cur.execute(
             """
@@ -485,11 +730,43 @@ class PostgresWorkEventsReadService:
                     em.origin,
                     em.rationale_code,
                     to_char(em.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at,
-                    em.id AS sort_id
+                    em.id AS sort_id,
+                    rev.normalized_metadata AS rev_meta,
+                    to_char(rev.provider_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS rev_updated_at,
+                    cu_pick.id::text AS content_unit_id
                 FROM public.event_memberships em
                 INNER JOIN public.source_objects so
                     ON so.workspace_id = em.workspace_id
                    AND so.id = em.source_object_id
+                LEFT JOIN LATERAL (
+                    SELECT r.id, r.normalized_metadata, r.provider_updated_at
+                    FROM public.source_object_revisions r
+                    WHERE r.workspace_id = so.workspace_id
+                      AND r.source_object_id = so.id
+                      AND r.is_tombstone = false
+                    ORDER BY r.observed_at DESC, r.id DESC
+                    LIMIT 1
+                ) rev ON true
+                LEFT JOIN LATERAL (
+                    SELECT cu.id
+                    FROM public.content_units cu
+                    WHERE rev.id IS NOT NULL
+                      AND cu.workspace_id = so.workspace_id
+                      AND cu.source_object_revision_id = rev.id
+                      AND cu.policy_state = 'ACTIVE'
+                    ORDER BY
+                        CASE cu.unit_type
+                            WHEN 'PR_BODY_SECTION' THEN 0
+                            WHEN 'COMMIT_MESSAGE' THEN 1
+                            WHEN 'DIFF_HUNK' THEN 2
+                            WHEN 'REVIEW_COMMENT' THEN 3
+                            WHEN 'COMMENT' THEN 4
+                            WHEN 'PR_TITLE' THEN 5
+                            ELSE 6
+                        END ASC,
+                        cu.id ASC
+                    LIMIT 1
+                ) cu_pick ON true
                 WHERE em.workspace_id = %s::uuid
                   AND em.event_id = %s::uuid
                   AND em.status = 'ACTIVE'
@@ -538,7 +815,10 @@ class PostgresWorkEventsReadService:
                                 'relation_type', am.relation_type,
                                 'origin', am.origin,
                                 'rationale_code', am.rationale_code,
-                                'created_at', am.created_at
+                                'created_at', am.created_at,
+                                'rev_meta', am.rev_meta,
+                                'rev_updated_at', am.rev_updated_at,
+                                'content_unit_id', am.content_unit_id
                             )
                             ORDER BY
                                 CASE WHEN am.relation_type = 'PRIMARY_ANCHOR' THEN 0 ELSE 1 END ASC,
@@ -759,6 +1039,8 @@ class PostgresWorkEventsReadService:
         cannot_link_so_ids_set: set[str] = set()
         must_link_res_set: set[str] = set()
 
+        detail_commit_subjects: list[str] = []
+        seen_detail_subjects: set[str] = set()
         for m in memberships_raw:
             rel_class = str(m["relation_class"])
             if rel_class == "CANNOT_LINK":
@@ -766,18 +1048,46 @@ class PostgresWorkEventsReadService:
                 continue
             created_dt = _parse_iso_datetime(m.get("created_at"))
             assert created_dt is not None
+            obj_type = SourceObjectType(str(m["object_type"]))
+            rev_meta_dict = dict(m.get("rev_meta") or {}) if isinstance(m.get("rev_meta"), dict) else {}
+            rev_upd_dt = _parse_iso_datetime(m.get("rev_updated_at"))
+            disp = _extract_relation_display_fields(
+                object_type=obj_type,
+                rev_meta=rev_meta_dict,
+                rev_updated_at=rev_upd_dt,
+            )
             item = EventSourceRelationItem(
                 relation_id=str(m["relation_id"]),
                 source_object_id=str(m["source_object_id"]),
-                object_type=SourceObjectType(str(m["object_type"])),
+                object_type=obj_type,
                 provider_object_id=str(m["provider_object_id"]),
                 relation_type=str(m["relation_type"]),
                 origin=EventMembershipOrigin(str(m["origin"])),
                 rationale_code=str(m["rationale_code"]) if m.get("rationale_code") is not None else None,
                 created_at=created_dt,
+                title=disp["title"],
+                subtitle=disp["subtitle"],
+                html_url=disp["html_url"],
+                top_paths=disp["top_paths"],
+                changed_files=disp["changed_files"],
+                additions=disp["additions"],
+                deletions=disp["deletions"],
+                author_login=disp["author_login"],
+                occurred_at=disp["occurred_at"],
+                content_unit_id=(
+                    str(m["content_unit_id"]) if m.get("content_unit_id") is not None else None
+                ),
             )
             if rel_class == "MUST_LINK":
                 evidence_memberships.append(item)
+                if (
+                    obj_type is SourceObjectType.COMMIT
+                    and item.title
+                    and item.title not in seen_detail_subjects
+                    and len(detail_commit_subjects) < 5
+                ):
+                    seen_detail_subjects.add(item.title)
+                    detail_commit_subjects.append(item.title)
                 if m.get("source_resource_id") is not None:
                     must_link_res_set.add(str(m["source_resource_id"]))
             elif rel_class == "CONTEXT_ONLY":
@@ -1038,6 +1348,36 @@ class PostgresWorkEventsReadService:
             anchor_scope=anchor_scope,
         )
 
+        detail_hist_rule_title: str | None = None
+        detail_hist_rule_meta: dict[str, Any] = {}
+        if created_by is RecordOrigin.RULE and (
+            _is_placeholder_title(title)
+            or not summary_metadata.get("summary_line")
+            or summary_metadata.get("summary_version") is None
+        ):
+            for v in versions_raw:
+                if str(v.get("created_by")) != RecordOrigin.RULE.value:
+                    continue
+                v_t = str(v.get("title") or "")
+                v_m = dict(v.get("summary_metadata") or {}) if isinstance(v.get("summary_metadata"), dict) else {}
+                if v_t and not _is_placeholder_title(v_t):
+                    detail_hist_rule_title = v_t
+                if v_m.get("summary_version") is not None or v_m.get("summary_line"):
+                    detail_hist_rule_meta = v_m
+
+        effective_title, effective_activity_summary = _resolve_read_time_event_projection(
+            anchor_mode=anchor_mode,
+            created_by=created_by,
+            title=title,
+            summary_metadata=summary_metadata,
+            primary_pid=pa_provider_object_id,
+            primary_meta=pa_rev_meta,
+            commit_subjects=detail_commit_subjects,
+            occurred_start_at=occurred_start_at,
+            fallback_rule_title=detail_hist_rule_title,
+            fallback_rule_meta=detail_hist_rule_meta or None,
+        )
+
         return WorkEventDetailResponse(
             event_id=event_id,
             workspace_id=workspace_id,
@@ -1047,7 +1387,7 @@ class PostgresWorkEventsReadService:
             version=version,
             etag=format_work_event_etag(version),
             is_active_top_level=is_active_top_level,
-            title=title,
+            title=effective_title,
             problem=problem,
             action=action_text,
             outcome=outcome,
@@ -1062,7 +1402,7 @@ class PostgresWorkEventsReadService:
             context_count=len(context_relations),
             direct_commit_badge=direct_commit_badge,
             composite_summary=composite_summary,
-            activity_summary=extract_activity_summary(summary_metadata),
+            activity_summary=effective_activity_summary,
             policy_state=policy_state,
             primary_anchor_source_object_id=primary_anchor_id,
             anchor_scope=anchor_scope,
@@ -1198,45 +1538,93 @@ class PostgresWorkEventsReadService:
         for ev_id, ev_cnt, ctx_cnt in cur.fetchall():
             counts_by_event[str(ev_id)] = (int(ev_cnt), int(ctx_cnt))
 
-        # 2. Batch primary_anchor -> source_resource_id
+        # 2. Batch primary_anchor -> (source_resource_id, provider_object_id, latest rev meta)
         anchor_resource_by_obj: dict[str, str] = {}
+        anchor_pid_by_obj: dict[str, str] = {}
+        anchor_rev_meta_by_obj: dict[str, dict[str, Any]] = {}
         if primary_anchor_ids:
             cur.execute(
                 """
-                SELECT id::text, source_resource_id::text
-                FROM public.source_objects
-                WHERE workspace_id = %s::uuid
-                  AND id = ANY(%s::uuid[])
+                SELECT
+                    so.id::text,
+                    so.source_resource_id::text,
+                    so.provider_object_id,
+                    rev.normalized_metadata
+                FROM public.source_objects so
+                LEFT JOIN LATERAL (
+                    SELECT r.normalized_metadata
+                    FROM public.source_object_revisions r
+                    WHERE r.workspace_id = so.workspace_id
+                      AND r.source_object_id = so.id
+                      AND r.is_tombstone = false
+                    ORDER BY r.observed_at DESC, r.id DESC
+                    LIMIT 1
+                ) rev ON true
+                WHERE so.workspace_id = %s::uuid
+                  AND so.id = ANY(%s::uuid[])
                 """,
                 (workspace_id, primary_anchor_ids),
             )
-            for obj_id, res_id in cur.fetchall():
+            for obj_id, res_id, pid, rev_meta in cur.fetchall():
+                oid_s = str(obj_id)
                 if res_id is not None:
-                    anchor_resource_by_obj[str(obj_id)] = str(res_id)
+                    anchor_resource_by_obj[oid_s] = str(res_id)
+                if pid is not None:
+                    anchor_pid_by_obj[oid_s] = str(pid)
+                if isinstance(rev_meta, dict) and rev_meta:
+                    anchor_rev_meta_by_obj[oid_s] = dict(rev_meta)
 
-        # 3. Batch MUST_LINK membership source_resource_ids per event
-        must_link_res_by_event: dict[str, list[str]] = {}
+        # 3. Batch MUST_LINK membership source_resource_ids + COMMIT subjects per event (0 extra SQL)
+        must_link_res_sets: dict[str, set[str]] = {}
+        commit_subjects_by_event: dict[str, list[str]] = {}
+        commit_subject_seen: dict[str, set[str]] = {}
         cur.execute(
             """
             SELECT
                 em.event_id::text,
-                so.source_resource_id::text
+                so.source_resource_id::text,
+                so.object_type,
+                rev.normalized_metadata ->> 'subject' AS commit_subject
             FROM public.event_memberships em
             INNER JOIN public.source_objects so
                 ON so.workspace_id = em.workspace_id
                AND so.id = em.source_object_id
+            LEFT JOIN LATERAL (
+                SELECT r.normalized_metadata, r.provider_updated_at
+                FROM public.source_object_revisions r
+                WHERE so.object_type = 'COMMIT'
+                  AND r.workspace_id = so.workspace_id
+                  AND r.source_object_id = so.id
+                  AND r.is_tombstone = false
+                ORDER BY r.observed_at DESC, r.id DESC
+                LIMIT 1
+            ) rev ON true
             WHERE em.workspace_id = %s::uuid
               AND em.event_id = ANY(%s::uuid[])
               AND em.status = 'ACTIVE'
               AND em.relation_class = 'MUST_LINK'
-            GROUP BY em.event_id, so.source_resource_id
-            ORDER BY so.source_resource_id::text ASC
+            ORDER BY
+                em.event_id ASC,
+                COALESCE(rev.provider_updated_at, em.created_at) DESC,
+                so.provider_object_id ASC
             """,
             (workspace_id, event_ids),
         )
-        for ev_id, res_id in cur.fetchall():
+        for ev_id, res_id, obj_type_raw, raw_subject in cur.fetchall():
+            ev_s = str(ev_id)
             if res_id is not None:
-                must_link_res_by_event.setdefault(str(ev_id), []).append(str(res_id))
+                must_link_res_sets.setdefault(ev_s, set()).add(str(res_id))
+            if str(obj_type_raw) == SourceObjectType.COMMIT.value and raw_subject:
+                clean_subj = sanitize_single_line_title(raw_subject)
+                if clean_subj:
+                    seen_s = commit_subject_seen.setdefault(ev_s, set())
+                    bucket_s = commit_subjects_by_event.setdefault(ev_s, [])
+                    if clean_subj not in seen_s and len(bucket_s) < 5:
+                        seen_s.add(clean_subj)
+                        bucket_s.append(clean_subj)
+        must_link_res_by_event: dict[str, list[str]] = {
+            ev_s: sorted(rids) for ev_s, rids in must_link_res_sets.items()
+        }
 
         # 4. Batch composite memberships (both active member_event_ids & member source_resource_ids)
         comp_active_members_by_event: dict[str, list[str]] = {}
@@ -1392,6 +1780,58 @@ class PostgresWorkEventsReadService:
             for fb_row in cur.fetchall():
                 dc_fallback_by_anchor[str(fb_row[0])] = fb_row
 
+        # 7. Conditional batched recovery from work_event_versions ONLY for RULE rows whose
+        # title is still a placeholder or missing summary_line when primary_meta is absent.
+        # Executes 0 SQL queries on normal enriched pages.
+        needing_history_ids: list[str] = []
+        for row in rows:
+            ev_id = str(row[0])
+            pa_id = str(row[2]) if row[2] is not None else None
+            r_mode = WorkEventAnchorMode(str(row[3]))
+            r_title = str(row[6])
+            r_meta = dict(row[10] or {})
+            r_cb = RecordOrigin(str(row[11]))
+            if (
+                r_cb is RecordOrigin.RULE
+                and r_mode in (WorkEventAnchorMode.PR, WorkEventAnchorMode.DIRECT_COMMIT)
+                and (
+                    _is_placeholder_title(r_title)
+                    or (
+                        not r_meta.get("summary_line")
+                        and r_meta.get("summary_version") is None
+                        and (pa_id is None or not anchor_rev_meta_by_obj.get(pa_id))
+                    )
+                )
+            ):
+                needing_history_ids.append(ev_id)
+
+        hist_rule_by_event: dict[str, tuple[str | None, dict[str, Any]]] = {}
+        if needing_history_ids:
+            cur.execute(
+                """
+                SELECT event_id::text, title, summary_metadata
+                FROM public.work_event_versions
+                WHERE workspace_id = %s::uuid
+                  AND event_id = ANY(%s::uuid[])
+                  AND created_by = 'RULE'
+                ORDER BY event_id ASC, version ASC
+                """,
+                (workspace_id, needing_history_ids),
+            )
+            for h_eid, h_title, h_meta in cur.fetchall():
+                eid_s = str(h_eid)
+                ht_s = str(h_title or "")
+                hm_d = dict(h_meta or {}) if isinstance(h_meta, dict) else {}
+                prev_t, prev_m = hist_rule_by_event.get(eid_s, (None, {}))
+                next_t = ht_s if (ht_s and not _is_placeholder_title(ht_s)) else prev_t
+                next_m = (
+                    hm_d
+                    if (hm_d.get("summary_version") is not None or hm_d.get("summary_line"))
+                    else prev_m
+                )
+                if next_t is not None or next_m:
+                    hist_rule_by_event[eid_s] = (next_t, next_m)
+
         results: list[WorkEventSummaryItem] = []
         for row in rows:
             event_id = str(row[0])
@@ -1452,6 +1892,24 @@ class PostgresWorkEventsReadService:
                 anchor_scope=anchor_scope,
             )
 
+            hist_t, hist_m = hist_rule_by_event.get(event_id, (None, {}))
+            effective_title, effective_activity_summary = _resolve_read_time_event_projection(
+                anchor_mode=anchor_mode,
+                created_by=created_by,
+                title=title,
+                summary_metadata=summary_metadata,
+                primary_pid=anchor_pid_by_obj.get(primary_anchor_id) if primary_anchor_id else None,
+                primary_meta=(
+                    anchor_rev_meta_by_obj.get(primary_anchor_id, {})
+                    if primary_anchor_id
+                    else {}
+                ),
+                commit_subjects=commit_subjects_by_event.get(event_id, []),
+                occurred_start_at=occurred_start_at,
+                fallback_rule_title=hist_t,
+                fallback_rule_meta=hist_m or None,
+            )
+
             results.append(
                 WorkEventSummaryItem(
                     event_id=event_id,
@@ -1462,7 +1920,7 @@ class PostgresWorkEventsReadService:
                     version=version,
                     etag=format_work_event_etag(version),
                     is_active_top_level=is_active_top_level,
-                    title=title,
+                    title=effective_title,
                     problem=problem,
                     action=action_text,
                     outcome=outcome,
@@ -1477,7 +1935,7 @@ class PostgresWorkEventsReadService:
                     context_count=context_count,
                     direct_commit_badge=direct_commit_badge,
                     composite_summary=composite_summary,
-                    activity_summary=extract_activity_summary(summary_metadata),
+                    activity_summary=effective_activity_summary,
                     policy_state=policy_state,
                 )
             )

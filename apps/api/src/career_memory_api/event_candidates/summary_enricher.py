@@ -112,6 +112,7 @@ class _CandidateRow:
     matched_commit_count: int
     linked_issue_count: int
     unit_file_paths: tuple[str, ...]
+    commit_subjects: tuple[str, ...] = ()
 
 
 class EventSummaryBackfillEnricher:
@@ -334,6 +335,48 @@ class EventSummaryBackfillEnricher:
                     except Exception:  # noqa: BLE001
                         pass
 
+                resolved_commit_subjects: list[str] = list(cand.commit_subjects)
+                if not resolved_commit_subjects:
+                    raw_existing_subjects = cand.current_summary_meta.get("commit_subjects")
+                    if isinstance(raw_existing_subjects, list):
+                        resolved_commit_subjects = [
+                            s
+                            for s in (sanitize_single_line_title(x) for x in raw_existing_subjects)
+                            if s
+                        ][:5]
+                if (
+                    not resolved_commit_subjects
+                    and pr_num is not None
+                    and pr_num >= 1
+                    and hasattr(
+                        self._github_client, "fetch_pull_request_commits_subjects_by_resource"
+                    )
+                    and not rate_limited
+                    and requests_used < req_cap
+                    and (http_deadline is None or time.monotonic() < http_deadline)
+                    and (shutdown_event is None or not shutdown_event.is_set())
+                ):
+                    try:
+                        fetched_subjects = _call_github_with_public_fallback(
+                            cand.provider_resource_id,
+                            cand.token_secret_ref,
+                            lambda ref, rid=cand.provider_resource_id, num=pr_num: (
+                                self._github_client.fetch_pull_request_commits_subjects_by_resource(
+                                    provider_resource_id=rid,
+                                    pr_number=num,
+                                    token_secret_ref=ref,
+                                )
+                            ),
+                        )
+                        if isinstance(fetched_subjects, list):
+                            resolved_commit_subjects = [
+                                s
+                                for s in (sanitize_single_line_title(x) for x in fetched_subjects)
+                                if s
+                            ][:5]
+                    except Exception:  # noqa: BLE001
+                        pass
+
                 desired_real_title = sanitize_single_line_title(merged_source_meta.get("title"))
                 if _is_placeholder_title(cand.current_title) and desired_real_title is not None:
                     effective_title = desired_real_title
@@ -395,6 +438,7 @@ class EventSummaryBackfillEnricher:
                     commit_timestamps=cand.commit_timestamps,
                     matched_commit_count=cand.matched_commit_count,
                     raw_file_paths=cand.unit_file_paths,
+                    commit_subjects=resolved_commit_subjects,
                     include_summary_version=mark_version,
                 )
 
@@ -639,7 +683,14 @@ class EventSummaryBackfillEnricher:
                           AND (
                               (
                                   we.status = 'CANDIDATE'
-                                  AND we.version = 1
+                                  AND (
+                                      we.version = 1
+                                      OR (
+                                          we.problem IS NULL
+                                          AND we.action IS NULL
+                                          AND we.outcome IS NULL
+                                      )
+                                  )
                                   AND (
                                       COALESCE(we.summary_metadata ->> 'summary_version', '') <> %s
                                       OR we.title ~ '^PR\\s+#?\\S+$'
@@ -704,6 +755,7 @@ class EventSummaryBackfillEnricher:
                         (ws_uuid, event_ids),
                     )
                     commit_ts_by_event: dict[str, list[datetime]] = {}
+                    commit_subjects_by_event: dict[str, list[str]] = {}
                     commit_count_by_event: dict[str, int] = {}
                     issue_count_by_event: dict[str, int] = {}
                     obj_ids_by_event: dict[str, set[str]] = {
@@ -719,6 +771,13 @@ class EventSummaryBackfillEnricher:
                             obj_ids_by_event.setdefault(ev_str, set()).add(so_str)
                             all_obj_ids.add(so_str)
                             meta_dict = dict(m_meta or {})
+                            subj = sanitize_single_line_title(
+                                meta_dict.get("subject") or meta_dict.get("title")
+                            )
+                            if subj:
+                                sub_list = commit_subjects_by_event.setdefault(ev_str, [])
+                                if subj not in sub_list and len(sub_list) < 5:
+                                    sub_list.append(subj)
                             ts = (
                                 _parse_iso_ts(meta_dict.get("committed_at"))
                                 or _parse_iso_ts(meta_dict.get("updated_at"))
@@ -778,6 +837,7 @@ class EventSummaryBackfillEnricher:
                                 matched_commit_count=commit_count_by_event.get(ev_id, 0),
                                 linked_issue_count=issue_count_by_event.get(ev_id, 0),
                                 unit_file_paths=tuple(sorted(set(paths))),
+                                commit_subjects=tuple(commit_subjects_by_event.get(ev_id, ())),
                             )
                         )
                     return out
@@ -828,7 +888,9 @@ class EventSummaryBackfillEnricher:
 
                     cur.execute(
                         """
-                        SELECT id::text, version, status, created_by, title, summary_metadata
+                        SELECT
+                            id::text, version, status, created_by, title, summary_metadata,
+                            problem, action, outcome
                         FROM public.work_events
                         WHERE workspace_id = %s::uuid
                           AND id = ANY(%s::uuid[])
@@ -851,11 +913,15 @@ class EventSummaryBackfillEnricher:
                         ev_created_by = str(ev_row[3])
                         ev_title = str(ev_row[4])
                         ev_meta = dict(ev_row[5] or {})
+                        ev_problem = ev_row[6]
+                        ev_action = ev_row[7]
+                        ev_outcome = ev_row[8]
 
                         # Absolute user protection: never mutate user-created events, rejected/
                         # superseded decisions, or any confirmed event with a non-placeholder title.
-                        is_eligible_candidate = (
-                            ev_status == WorkEventStatus.CANDIDATE.value and ev_version == 1
+                        is_eligible_candidate = ev_status == WorkEventStatus.CANDIDATE.value and (
+                            ev_version == 1
+                            or (ev_problem is None and ev_action is None and ev_outcome is None)
                         )
                         is_placeholder_confirmed = (
                             ev_status == WorkEventStatus.CONFIRMED.value
@@ -905,7 +971,17 @@ class EventSummaryBackfillEnricher:
                           AND we.id = v.id
                           AND we.created_by = 'RULE'
                           AND (
-                              (we.status = 'CANDIDATE' AND we.version = 1)
+                              (
+                                  we.status = 'CANDIDATE'
+                                  AND (
+                                      we.version = 1
+                                      OR (
+                                          we.problem IS NULL
+                                          AND we.action IS NULL
+                                          AND we.outcome IS NULL
+                                      )
+                                  )
+                              )
                               OR (
                                   we.status = 'CONFIRMED'
                                   AND (

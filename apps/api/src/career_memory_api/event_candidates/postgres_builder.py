@@ -749,6 +749,18 @@ class PostgresEventCandidateBuilder:
                             all_pr_raw_paths.extend(_as_str_list(c_obj.metadata.get("changed_paths")))
                             all_pr_raw_paths.extend(unit_paths_by_obj.get(c_obj.source_object_id, ()))
 
+                        pr_commit_subjects: list[str] = []
+                        seen_pr_commit_subjects: set[str] = set()
+                        for c_obj in pr_commit_objs:
+                            subj = _extract_first_line_title(
+                                c_obj.metadata.get("subject") or c_obj.metadata.get("title")
+                            )
+                            if subj and subj not in seen_pr_commit_subjects:
+                                seen_pr_commit_subjects.add(subj)
+                                pr_commit_subjects.append(subj)
+                                if len(pr_commit_subjects) >= 5:
+                                    break
+
                         # Build Plan C non-raw C1 summary_metadata
                         pr_summary_meta = build_pr_summary_metadata(
                             pr_metadata=pr.metadata,
@@ -761,6 +773,7 @@ class PostgresEventCandidateBuilder:
                             commit_timestamps=pr_commit_timestamps,
                             matched_commit_count=len(pr_commit_objs),
                             raw_file_paths=all_pr_raw_paths,
+                            commit_subjects=pr_commit_subjects,
                         )
 
                         # Occurred timestamps (guaranteed end >= start)

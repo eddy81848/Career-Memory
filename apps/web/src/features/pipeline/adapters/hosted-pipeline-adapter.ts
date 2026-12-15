@@ -3886,6 +3886,88 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     };
   }
 
+  public async fetchContentUnitEvidence(input: {
+    contentUnitId: string;
+    title: string;
+    anchorRef?: string | null;
+    sourceUrl?: string | null;
+  }): Promise<EphemeralEvidenceView> {
+    const now = new Date().toISOString();
+    if (!this.claimAdapter || !this.workspaceId || !input.contentUnitId) {
+      return {
+        proposalId: `event_cu_${input.contentUnitId}`,
+        proposalTitle: input.title,
+        contentUnitId: input.contentUnitId || "unavailable",
+        resolutionStatus: "UNAVAILABLE",
+        filePath: input.anchorRef ?? null,
+        hunkHeader: null,
+        lineRange: null,
+        sourceUrl: input.sourceUrl ?? null,
+        revisionHash: null,
+        observedAt: null,
+        checkedAt: now,
+        excerptLines: [],
+        notice:
+          "원문 스팬 조회 연결이 준비되지 않았습니다. GitHub 링크에서 원문을 직접 확인해 주세요.",
+        retryable: false,
+      };
+    }
+
+    const contentRes = await this.claimAdapter.getContentUnitContent({
+      content_unit_id: input.contentUnitId,
+      workspace_id: this.workspaceId,
+      include_context: true,
+    });
+
+    if (!contentRes.ok) {
+      const status: string =
+        contentRes.error.sourceResolution?.status ?? "UNAVAILABLE";
+      return {
+        proposalId: `event_cu_${input.contentUnitId}`,
+        proposalTitle: input.title,
+        contentUnitId: input.contentUnitId,
+        resolutionStatus:
+          status === "REVISION_MISMATCH" ||
+          status === "INVALID_LOCATOR" ||
+          status === "DELETED" ||
+          status === "POLICY_BLOCKED"
+            ? status
+            : status === "PARTIAL_WITH_LIMIT"
+              ? "LIMIT"
+              : "UNAVAILABLE",
+        filePath: input.anchorRef ?? null,
+        hunkHeader: null,
+        lineRange: null,
+        sourceUrl: input.sourceUrl ?? null,
+        revisionHash: null,
+        observedAt: null,
+        checkedAt: now,
+        excerptLines: [],
+        notice: contentRes.error.message,
+        retryable: Boolean(contentRes.error.retryable),
+      };
+    }
+
+    return {
+      proposalId: `event_cu_${input.contentUnitId}`,
+      proposalTitle: input.title,
+      contentUnitId: contentRes.data.content_unit_id,
+      resolutionStatus: "MATCHED",
+      filePath: contentRes.data.context?.file_path ?? input.anchorRef ?? null,
+      hunkHeader: contentRes.data.context?.hunk_header ?? null,
+      lineRange: null,
+      sourceUrl: input.sourceUrl ?? null,
+      revisionHash:
+        contentRes.data.source_resolution.observed_revision_hash ?? null,
+      observedAt: null,
+      checkedAt: contentRes.data.source_resolution.checked_at || now,
+      excerptLines: contentRes.data.content.split("\n"),
+      notice:
+        "실시간 리비전 해시 검증에 성공했습니다. 원문은 DB나 브라우저에 저장되지 않으며 창을 닫으면 즉시 폐기됩니다.",
+      retryable: false,
+    };
+  }
+
   public async createExport(input: {
     project: PipelineProject;
     format: ExportFileFormat;

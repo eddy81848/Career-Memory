@@ -847,6 +847,12 @@ export class DemoPipelineAdapter implements PipelineAdapter {
           labels: p.tags,
           html_url: p.sourceUrl,
           summary_line: p.summaryLine,
+          commit_subjects: isDirect
+            ? [p.title.replace(/^DIRECT_COMMIT\s+\S+\s+[—-]\s*/, "")]
+            : [
+                `${p.title.replace(/^PR #\d+\s+[—-]\s*/, "")} 핵심 구현`,
+                "단위·통합 테스트 및 예외 처리 보강",
+              ],
         },
         policy_state: { status: "ACTIVE" },
       };
@@ -924,8 +930,10 @@ export class DemoPipelineAdapter implements PipelineAdapter {
                 relation_type: "ANCHOR_PRIMARY",
                 origin: "SOURCE",
                 title: `${ev.title} (핵심 구현 변경)`,
-                subtitle: "apps/api/src · 핵심 도메인 로직",
+                subtitle: "파일 4개 변경(+148/−39) · apps/api/src",
+                html_url: ev.activity_summary?.html_url ?? null,
                 file_paths: ["apps/api/src/core.py"],
+                content_unit_id: `cu_${ev.event_id}_1`,
                 occurred_at: ev.occurred_start_at,
               },
               {
@@ -937,8 +945,10 @@ export class DemoPipelineAdapter implements PipelineAdapter {
                 relation_type: "PR_COMMIT",
                 origin: "SOURCE",
                 title: "테스트 케이스 및 BFF 연동 보강",
-                subtitle: "apps/web/src · 통합 테스트",
+                subtitle: "파일 2개 변경(+64/−12) · apps/web/src",
+                html_url: ev.activity_summary?.html_url ?? null,
                 file_paths: ["apps/web/src/adapter.ts"],
+                content_unit_id: `cu_${ev.event_id}_2`,
                 occurred_at: ev.occurred_end_at,
               },
             ],
@@ -1977,6 +1987,37 @@ export class DemoPipelineAdapter implements PipelineAdapter {
           status: isUnsupported ? "CONFLICTED" : "SUPPORTED",
         },
       ],
+    };
+  }
+
+  public async fetchContentUnitEvidence(input: {
+    contentUnitId: string;
+    title: string;
+    anchorRef?: string | null;
+    sourceUrl?: string | null;
+  }): Promise<EphemeralEvidenceView> {
+    await sleep(Math.min(this.stepDelayMs, 100));
+    const now = new Date().toISOString();
+    return {
+      proposalId: `event_cu_${input.contentUnitId}`,
+      proposalTitle: input.title,
+      contentUnitId: input.contentUnitId,
+      resolutionStatus: "MATCHED",
+      filePath: input.anchorRef ?? "PR 본문 / 커밋 원문",
+      hunkHeader: null,
+      lineRange: "cm-locator-v1",
+      sourceUrl: input.sourceUrl ?? null,
+      revisionHash: "sha256:demo9f3c2a1d4b7e",
+      observedAt: "2026-12-12T10:15:00Z",
+      checkedAt: now,
+      excerptLines: [
+        `# ${input.title}`,
+        "- 작업 단위에 연결된 PR 본문 및 커밋 메시지 원문을 방안 C로 실시간 조회했습니다.",
+        "- 원문은 DB와 브라우저 저장소에 남지 않으며 창을 닫으면 즉시 메모리에서 폐기됩니다.",
+      ],
+      notice:
+        "SHA-256 리비전 해시와 스팬 로케이터가 실시간 검증되었습니다. 창을 닫으면 즉시 폐기됩니다.",
+      retryable: false,
     };
   }
 

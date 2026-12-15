@@ -177,7 +177,10 @@ class HostedWorkerRuntime:
             max_pr_detail_enrichments=12,
             max_pr_enrichment_seconds=10.0,
             pr_reviews_batch_size=12,
-            github_concurrency=6,
+            github_concurrency=3,
+            transient_retry_max_attempts=2,
+            transient_retry_max_sleep_seconds=12.0,
+            chunk_pause_seconds=0.15,
         )
         self.derived_unit_processor = DerivedUnitIngestionProcessor(
             worker_connection_factory=worker_factory,
@@ -307,6 +310,7 @@ class HostedWorkerRuntime:
             and not self.shutdown_event.is_set()
             and time.monotonic() < slice_soft_deadline
         ):
+            slice_t0 = time.perf_counter()
             step = self.backfill_worker.claim_and_execute_next(
                 ws_uuid,
                 worker_id=self.config.worker_id,
@@ -318,17 +322,39 @@ class HostedWorkerRuntime:
             )
             if step is None:
                 break
+            slice_elapsed_s = round(time.perf_counter() - slice_t0, 2)
             processed_slices += 1
             sync_jobs_processed += 1
-            sync_job_outcomes.append(
-                {
-                    "job_id": step.claimed_job.job.id,
-                    "sync_run_id": step.execution.sync_run_id,
-                    "job_status": step.job_final_status.value,
-                    "sync_run_status": step.execution.status.value,
-                    "import_ready": step.execution.import_ready,
-                    "slice_yielded": step.execution.slice_yielded,
-                }
+            outcome_entry = {
+                "job_id": step.claimed_job.job.id,
+                "sync_run_id": step.execution.sync_run_id,
+                "job_status": step.job_final_status.value,
+                "sync_run_status": step.execution.status.value,
+                "import_ready": step.execution.import_ready,
+                "slice_yielded": step.execution.slice_yielded,
+                "failure_reason_code": step.execution.failure_reason_code,
+            }
+            sync_job_outcomes.append(outcome_entry)
+            log_fn = (
+                logger.info
+                if step.execution.import_ready or step.execution.slice_yielded
+                else logger.warning
+            )
+            log_fn(
+                "Worker sync slice finished: workspace_id=%s sync_run_id=%s status=%s "
+                "job_status=%s import_ready=%s slice_yielded=%s failure_reason=%s "
+                "pages=%d pr_events=%d direct_events=%d elapsed_s=%.2f",
+                ws_uuid,
+                step.execution.sync_run_id,
+                step.execution.status.value,
+                step.job_final_status.value,
+                step.execution.import_ready,
+                step.execution.slice_yielded,
+                step.execution.failure_reason_code,
+                step.execution.pages_committed_this_attempt,
+                len(step.execution.promoted_pr_event_ids),
+                len(step.execution.promoted_direct_commit_event_ids),
+                slice_elapsed_s,
             )
             if step.execution.slice_yielded:
                 break

@@ -1262,3 +1262,65 @@ def test_batched_concurrent_backfill_and_cooperative_slice_handoff_converge_to_i
     _assert_zero_canary_raw_text_in_db(pg_cluster)
     for k in domain_keys:
         assert snap_slice[k] == snap_seq[k], f"Cooperative slice handoff diverged on {k!r}"
+
+
+@pytest.mark.postgres
+def test_secondary_rate_limit_at_completion_gate_recovers_via_bounded_retry_without_partial(
+    pg_cluster: EphemeralBackfillPg18Cluster,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP 403 secondary rate limit (even without Retry-After) at COMPLETION_GATE retries cleanly
+    when transient_retry_max_attempts > 0 instead of dropping into 0-event PARTIAL."""
+    from career_memory_api.github_provider.transport import WireHttpResponse
+
+    fixture = OfflineGitHubRepoFixture.build_standard_multipage()
+    orig_handler = fixture.handle_wire_request
+    repo_meta_calls = 0
+
+    def _inject_completion_gate_secondary_rate_limit(req: Any) -> WireHttpResponse:
+        nonlocal repo_meta_calls
+        if req.url.endswith(f"/repositories/{fixture.repo_id}"):
+            repo_meta_calls += 1
+            if repo_meta_calls == 2:
+                return WireHttpResponse(
+                    status_code=403,
+                    headers={"Content-Type": "application/json", "X-RateLimit-Remaining": "4500"},
+                    body=b'{"message":"You have exceeded a secondary rate limit."}',
+                )
+        return orig_handler(req)
+
+    fixture.handle_wire_request = _inject_completion_gate_secondary_rate_limit  # type: ignore[method-assign]
+    sleep_calls: list[float] = []
+    monkeypatch.setattr("career_memory_api.initial_import.orchestrator.time.sleep", sleep_calls.append)
+
+    stack = _build_stack(
+        pg_cluster,
+        fixture,
+        orchestrator_kwargs={
+            "pr_reviews_batch_size": 2,
+            "github_concurrency": 3,
+            "transient_retry_max_attempts": 2,
+            "transient_retry_max_sleep_seconds": 12.0,
+            "chunk_pause_seconds": 0.0,
+        },
+    )
+    access: WorkspaceAccessContext = stack["access"]
+    rec = stack["sync_runs_service"].create_initial_import(
+        access,
+        idempotency_key=str(uuid.uuid4()),
+        request_payload={"source_resource_id": stack["resource_id"], "mode": "INITIAL_BACKFILL"},
+    )
+    step = stack["worker"].claim_and_execute_next(
+        access.workspace_id,
+        worker_id="w-retry-gate",
+        access=access,
+        now=_FIXED_NOW,
+    )
+    assert step is not None
+    assert step.execution.status is SyncRunStatus.SUCCESS
+    assert step.execution.import_ready is True
+    assert len(step.execution.promoted_pr_event_ids) == 3
+    assert len(step.execution.promoted_direct_commit_event_ids) == 1
+    assert repo_meta_calls == 3
+    assert len(sleep_calls) == 1
+    _assert_zero_canary_raw_text_in_db(pg_cluster)

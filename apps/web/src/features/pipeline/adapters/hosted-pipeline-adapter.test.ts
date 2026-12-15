@@ -1274,7 +1274,32 @@ describe("HostedPipelineAdapter rollback + hard-reload persistence via /auth/pip
         });
       }
       if (url.includes("/bff/v1/work-events")) {
-        return makeJson({ items: [], page: { next_cursor: null, has_more: false } });
+        const isRejected = url.includes("status=REJECTED");
+        return makeJson({
+          items: isRejected
+            ? []
+            : [
+                {
+                  event_id: "99999999-9999-4999-8999-999999999991",
+                  workspace_id: "ws-1",
+                  source_resource_id: repoId,
+                  anchor_mode: "PR",
+                  status: "CANDIDATE",
+                  version: 1,
+                  etag: '"v1"',
+                  is_active_top_level: true,
+                  title: "PR #1: Initial feature",
+                  created_by: "RULE",
+                  review_flags: [],
+                  allowed_actions: ["CONFIRM", "EDIT", "REJECT"],
+                  evidence_count: 2,
+                  context_count: 0,
+                  policy_state: { status: "ACTIVE" },
+                  updated_at: "2026-12-15T06:00:05Z",
+                },
+              ],
+          page: { next_cursor: null, has_more: false },
+        });
       }
       return makeJson({ ok: true });
     }) as typeof fetch;
@@ -1319,6 +1344,240 @@ describe("HostedPipelineAdapter rollback + hard-reload persistence via /auth/pip
       expect(
         emittedMessages.some((m) => m.includes("PR 리뷰·코멘트 수집 중 (34/68건)"))
       ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("runRepositoryImport blocks Step 2 on PARTIAL or 0 work events and resumes PARTIAL checkpoint on retry", async () => {
+    const makeJson = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    const repoId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const runId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let mode: "partial" | "resume_to_success" | "success_empty" = "partial";
+    let retryCalled = false;
+    let pollAfterRetry = 0;
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/auth/session")) {
+        return makeJson({
+          authenticated: true,
+          csrf_token: "csrf-part-1",
+          session: {
+            workspace_id: "ws-1",
+            user_id: "usr-1",
+            user_display_name: "Eddy",
+            user_email: "eddy@example.com",
+            github_login: "eddy81848",
+            connected_account_id: "acc-1",
+            default_source_resource_id: repoId,
+            default_confirmed_event_id: null,
+            sample_repositories: [],
+            resources: [
+              {
+                source_resource_id: repoId,
+                source_account_id: "acc-1",
+                provider_resource_id: "1463618273",
+                repository_full_name: "eddy81848/Career-Memory",
+                canonical_url: "https://github.com/eddy81848/Career-Memory",
+                visibility: "PUBLIC",
+                status: "ACTIVE",
+                default_branch: "main",
+                primary_language: "Python",
+                description: null,
+                last_pushed_at: "2026-12-15T00:00:00Z",
+                latest_sync_run_id: null,
+                latest_sync_run_status: null,
+                latest_import_ready: false,
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("/auth/ai-config")) {
+        return makeJson({ configured: false });
+      }
+      if (url.includes("/auth/pipeline-state")) {
+        return makeJson({ active_repo_id: repoId, repos: {}, updated_at: null });
+      }
+      if (url.includes(`/bff/v1/sync-runs/${runId}/retry`) && method === "POST") {
+        retryCalled = true;
+        return makeJson(
+          {
+            job_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            status: "PENDING",
+            target_type: "SYNC_RUN",
+            target_id: runId,
+            status_url: `/v1/sync-runs/${runId}`,
+          },
+          202
+        );
+      }
+      if (url.includes("/bff/v1/sync-runs") && method === "POST") {
+        if (mode === "resume_to_success") {
+          return makeJson(
+            {
+              error: {
+                code: "SYNC_ALREADY_RUNNING",
+                message: "Existing retryable partial run.",
+                details: {
+                  existing_run_id: runId,
+                },
+              },
+            },
+            409
+          );
+        }
+        return makeJson(
+          {
+            job_id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            status: "PENDING",
+            target_type: "SYNC_RUN",
+            target_id: runId,
+            status_url: `/v1/sync-runs/${runId}`,
+          },
+          202
+        );
+      }
+      if (url.includes(`/bff/v1/sync-runs/${runId}/progress`)) {
+        return makeJson({
+          sync_run_id: runId,
+          status: "RUNNING",
+          overall_percent: 90,
+          current_stage: "import_ready_seal",
+          stages: [],
+          steps: [],
+        });
+      }
+      if (url.includes(`/bff/v1/sync-runs/${runId}`) && method === "GET") {
+        if (mode === "partial") {
+          return makeJson({
+            status: "PARTIAL",
+            run_version: 2,
+            plan_id: "plan-1",
+            import_ready: false,
+            processing_status: "NOT_STARTED",
+            source_drift: false,
+            failure_reason: "TRANSIENT_PROVIDER_ERROR",
+            remaining_range: "stream=COMMIT_PR_ASSOCIATIONS,from_page=1,cursor=START,reason=RATE_LIMITED",
+            retry: { allowed: true, from_safe_checkpoint: true },
+          });
+        }
+        if (mode === "resume_to_success") {
+          if (!retryCalled) {
+            return makeJson({
+              status: "PARTIAL",
+              run_version: 2,
+              plan_id: "plan-1",
+              import_ready: false,
+              processing_status: "NOT_STARTED",
+              source_drift: false,
+              failure_reason: "TRANSIENT_PROVIDER_ERROR",
+              retry: { allowed: true, from_safe_checkpoint: true },
+            });
+          }
+          pollAfterRetry += 1;
+          return makeJson({
+            status: "SUCCESS",
+            run_version: 3,
+            plan_id: "plan-1",
+            import_ready: true,
+            processing_status: "COMPLETE",
+            source_drift: false,
+            retry: { allowed: false },
+          });
+        }
+        return makeJson({
+          status: "SUCCESS",
+          run_version: 1,
+          plan_id: "plan-1",
+          import_ready: true,
+          processing_status: "COMPLETE",
+          source_drift: false,
+          retry: { allowed: false },
+        });
+      }
+      if (url.includes("/bff/v1/work-events")) {
+        const isRejected = url.includes("status=REJECTED");
+        if (mode === "success_empty" || isRejected) {
+          return makeJson({ items: [], page: { next_cursor: null, has_more: false } });
+        }
+        return makeJson({
+          items: [
+            {
+              event_id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+              workspace_id: "ws-1",
+              source_resource_id: repoId,
+              anchor_mode: "PR",
+              status: "CANDIDATE",
+              version: 1,
+              etag: '"v1"',
+              is_active_top_level: true,
+              title: "PR #86: Recovered from checkpoint",
+              created_by: "RULE",
+              review_flags: [],
+              allowed_actions: ["CONFIRM", "EDIT", "REJECT"],
+              evidence_count: 2,
+              context_count: 0,
+              policy_state: { status: "ACTIVE" },
+              updated_at: "2026-12-15T06:00:05Z",
+            },
+          ],
+          page: { next_cursor: null, has_more: false },
+        });
+      }
+      return makeJson({ ok: true });
+    }) as typeof fetch;
+
+    const repoArg = {
+      repoId,
+      fullName: "eddy81848/Career-Memory",
+      owner: "eddy81848",
+      name: "Career-Memory",
+      defaultBranch: "main",
+      primaryLanguage: "Python",
+      canonicalUrl: "https://github.com/eddy81848/Career-Memory",
+      lockedAt: "2026-12-15T00:00:00Z",
+    };
+
+    vi.useFakeTimers();
+    try {
+      const adapter = new HostedPipelineAdapter({ mode: "hosted", fetchImpl });
+      await adapter.hydrate();
+
+      // 1. PARTIAL (import_ready=false) MUST fail closed and NOT advance to Step 2
+      mode = "partial";
+      const p1 = adapter.runRepositoryImport({ repository: repoArg, onProgress: () => undefined });
+      await vi.advanceTimersByTimeAsync(5000);
+      const r1 = await p1;
+      expect(r1.ok).toBe(false);
+      expect(r1.phase).toBe("rate_limited");
+      expect(r1.retryable).toBe(true);
+      expect(r1.workEvents).toHaveLength(0);
+
+      // 2. Retrying a retryable PARTIAL run invokes /retry (checkpoint resume) and succeeds with events
+      mode = "resume_to_success";
+      const p2 = adapter.runRepositoryImport({ repository: repoArg, onProgress: () => undefined });
+      await vi.advanceTimersByTimeAsync(5000);
+      const r2 = await p2;
+      expect(retryCalled).toBe(true);
+      expect(pollAfterRetry).toBeGreaterThanOrEqual(1);
+      expect(r2.ok).toBe(true);
+      expect(r2.workEvents).toHaveLength(1);
+
+      // 3. Even if SUCCESS, 0 work events MUST fail closed and NEVER advance to Step 2
+      mode = "success_empty";
+      const p3 = adapter.runRepositoryImport({ repository: repoArg, onProgress: () => undefined });
+      await vi.advanceTimersByTimeAsync(5000);
+      const r3 = await p3;
+      expect(r3.ok).toBe(false);
+      expect(r3.errorCode).toBe("NO_WORK_EVENTS_FOUND");
+      expect(r3.workEvents).toHaveLength(0);
     } finally {
       vi.useRealTimers();
     }

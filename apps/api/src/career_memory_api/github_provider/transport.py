@@ -675,7 +675,16 @@ class SafeGitHubHttpTransport:
             if status == 403:
                 remaining = (response.get_header("X-RateLimit-Remaining") or "").strip()
                 retry_after_hdr = response.get_header("Retry-After")
-                if remaining == "0" or (retry_after_hdr is not None and retry_after_hdr.strip() != ""):
+                body_head_lower = response.body[:512].lower()
+                is_secondary_rate_limit = (
+                    b"secondary rate limit" in body_head_lower
+                    or b"abuse detection" in body_head_lower
+                )
+                if (
+                    remaining == "0"
+                    or (retry_after_hdr is not None and retry_after_hdr.strip() != "")
+                    or is_secondary_rate_limit
+                ):
                     retry_after = parse_retry_after_seconds(retry_after_hdr, now=now)
                     reset_at = parse_rate_limit_reset_at(response.get_header("X-RateLimit-Reset"))
                     raise GitHubProviderError(

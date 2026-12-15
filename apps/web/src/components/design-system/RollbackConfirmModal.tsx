@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { AlertTriangle, Lock, RotateCcw } from "lucide-react";
+import { AlertTriangle, Loader2, Lock, RotateCcw } from "lucide-react";
 import {
   Button,
   Dialog,
@@ -92,14 +92,14 @@ export function RollbackConfirmModal({
                     {step.shortTitle}
                     {step.id === 2
                       ? isServerBacked
-                        ? " (작업 단위 목록을 다시 불러와 재정리)"
+                        ? " (기존 작업 단위 확정·병합·분할·제외를 초기화하고 처음 후보부터 재정리)"
                         : " (작업 단위 확정 · 병합 · 분할 작업 초기화)"
                       : step.id === 3
                         ? isServerBacked
-                          ? " (AI 성과 문장을 새로 생성·재검토)"
+                          ? " (이전 라운드의 사실·AI 제안·컨펌 결과를 무시하고 새로 생성·검토)"
                           : " (AI 제안 검토 · 수정 · 컨펌 상태 삭제)"
                         : isServerBacked
-                          ? " (새로 확정된 항목으로 최종 결과물·내보내기 재생성)"
+                          ? " (이전 최종 결과물 확정·내보내기 이력을 무시하고 새로 생성)"
                           : " (최종 결과물 확정 · 내보내기 이력 삭제)"}
                   </li>
                 ))}
@@ -139,10 +139,19 @@ export function RollbackConfirmModal({
             onClick={onConfirm}
             data-testid="rollback-confirm-btn"
           >
-            <RotateCcw className="ui-icon-xs" aria-hidden="true" />
-            {request?.autoStartReanalysis
-              ? "초기화하고 다시 분석 시작"
-              : `초기화하고 Step ${request?.targetStep}부터 재시작`}
+            {busy ? (
+              <>
+                <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                이후 단계 초기화 중...
+              </>
+            ) : (
+              <>
+                <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+                {request?.autoStartReanalysis
+                  ? "초기화하고 다시 분석 시작"
+                  : `초기화하고 Step ${request?.targetStep}부터 재시작`}
+              </>
+            )}
           </Button>
         </DialogFooter>
       </DialogContent>

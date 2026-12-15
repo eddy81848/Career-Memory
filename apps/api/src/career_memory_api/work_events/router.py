@@ -40,6 +40,8 @@ from career_memory_api.work_events.models import (
     ReopenWorkEventRequest,
     RevokeEventConstraintsRequest,
     RevokeEventConstraintsResponse,
+    RewindPipelineRequest,
+    RewindPipelineResponse,
     SplitWorkEventRequest,
     SplitWorkEventResponse,
     WorkEventCounts,
@@ -166,6 +168,14 @@ class WorkEventsMutationPort(Protocol):
         request: RevokeEventConstraintsRequest,
         idempotency_key_header: str | None = None,
     ) -> RevokeEventConstraintsResponse: ...
+
+    def rewind_pipeline(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        request: RewindPipelineRequest,
+        idempotency_key_header: str | None = None,
+    ) -> RewindPipelineResponse: ...
 
 
 class InMemoryWorkEventsReadService:
@@ -370,6 +380,19 @@ class InMemoryWorkEventsMutationService:
         request: RevokeEventConstraintsRequest,
         idempotency_key_header: str | None = None,
     ) -> RevokeEventConstraintsResponse:
+        del access
+        resolve_idempotency_key(
+            header_key=idempotency_key_header, body_key=request.idempotency_key
+        )
+        raise WorkspaceResourceNotFoundError()
+
+    def rewind_pipeline(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        request: RewindPipelineRequest,
+        idempotency_key_header: str | None = None,
+    ) -> RewindPipelineResponse:
         del access
         resolve_idempotency_key(
             header_key=idempotency_key_header, body_key=request.idempotency_key
@@ -708,6 +731,42 @@ def create_work_events_router(
         request_id = _resolve_request_id(request)
         result = await run_in_threadpool(
             bound_mutation_service.revoke_event_constraints,
+            access,
+            request=parsed,
+            idempotency_key_header=idempotency_key,
+        )
+        response.headers["Cache-Control"] = WORK_EVENTS_NO_STORE_HEADER
+        response.headers["X-Request-ID"] = request_id
+        return result
+
+    @router.post(
+        "/v1/work-events/actions/rewind-pipeline",
+        status_code=200,
+        response_model=RewindPipelineResponse,
+        include_in_schema=False,
+    )
+    async def rewind_pipeline_route(
+        request: Request,
+        response: Response,
+        idempotency_key: Annotated[
+            str | None,
+            Header(
+                alias="Idempotency-Key",
+                description="Idempotency key header (must match body idempotency_key if both supplied).",
+            ),
+        ] = None,
+        access: WorkspaceAccessContext = Depends(_get_access),
+    ) -> RewindPipelineResponse:
+        assert_no_prohibited_project_id(dict(request.query_params))
+        raw = await _parse_json_object(request)
+        parsed: RewindPipelineRequest = _validate_mutation_body(
+            raw,
+            RewindPipelineRequest,
+            error_code="INVALID_REWIND_PIPELINE_REQUEST",
+        )
+        request_id = _resolve_request_id(request)
+        result = await run_in_threadpool(
+            bound_mutation_service.rewind_pipeline,
             access,
             request=parsed,
             idempotency_key_header=idempotency_key,

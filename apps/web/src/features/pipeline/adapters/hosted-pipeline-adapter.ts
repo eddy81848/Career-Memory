@@ -88,6 +88,7 @@ import {
 import type {
   AnalysisExecutionOptions,
   AnalysisExecutionResult,
+  BatchProgressCallback,
   BulkProposalMutationResult,
   ClaimGenerationExecutionOptions,
   DisconnectLlmResult,
@@ -99,9 +100,49 @@ import type {
   ProposalMutationPatch,
   RefreshRepositoriesResult,
   RefreshWorkEventsResult,
+  RewindPipelineResult,
   RuntimeHydrationResult,
   Step1AuthResult,
 } from "./pipeline-adapter";
+
+/**
+ * Epoch-accurate ISO-8601 comparison with sub-millisecond tie-breaking.
+ * Prevents ASCII comparison bugs across timezone offsets (`+09:00` vs `Z`)
+ * and fractional precision differences (`.123456+00:00` vs `Z`).
+ */
+export function compareIsoTimestamps(
+  a: string | null | undefined,
+  b: string | null | undefined
+): number {
+  const sa = (a ?? "").trim();
+  const sb = (b ?? "").trim();
+  if (!sa && !sb) return 0;
+  if (!sa) return -1;
+  if (!sb) return 1;
+  const ta = Date.parse(sa);
+  const tb = Date.parse(sb);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb)) {
+    if (ta !== tb) return ta - tb;
+    const fracA = (sa.match(/\.(\d+)/)?.[1] ?? "").padEnd(6, "0").slice(0, 6);
+    const fracB = (sb.match(/\.(\d+)/)?.[1] ?? "").padEnd(6, "0").slice(0, 6);
+    if (fracA !== fracB) return fracA < fracB ? -1 : 1;
+    return 0;
+  }
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+function maxIsoTimestamp(
+  ...candidates: Array<string | null | undefined>
+): string | null {
+  let best: string | null = null;
+  for (const c of candidates) {
+    if (!c || !c.trim()) continue;
+    if (!best || compareIsoTimestamps(c, best) > 0) {
+      best = c;
+    }
+  }
+  return best;
+}
 
 /**
  * Production Hosted BFF (`NEXT_PUBLIC_API_MODE=hosted`) & Live PG18 (`live`) Adapter.
@@ -601,13 +642,13 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
   private recordClaimTimestamp(eventId: string, ts?: string | null): void {
     if (!ts) return;
-    if (!this.maxClaimTsGlobal || ts > this.maxClaimTsGlobal) {
+    if (!this.maxClaimTsGlobal || compareIsoTimestamps(ts, this.maxClaimTsGlobal) > 0) {
       this.maxClaimTsGlobal = ts;
     }
     const repoId = this.eventIdToRepoId.get(eventId);
     if (repoId) {
       const prev = this.maxClaimTsByRepo.get(repoId);
-      if (!prev || ts > prev) {
+      if (!prev || compareIsoTimestamps(ts, prev) > 0) {
         this.maxClaimTsByRepo.set(repoId, ts);
       }
     }
@@ -615,12 +656,12 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
   private recordExportTimestamp(repoId: string | null | undefined, ts?: string | null): void {
     if (!ts) return;
-    if (!this.maxExportTsGlobal || ts > this.maxExportTsGlobal) {
+    if (!this.maxExportTsGlobal || compareIsoTimestamps(ts, this.maxExportTsGlobal) > 0) {
       this.maxExportTsGlobal = ts;
     }
     if (repoId) {
       const prev = this.maxExportTsByRepo.get(repoId);
-      if (!prev || ts > prev) {
+      if (!prev || compareIsoTimestamps(ts, prev) > 0) {
         this.maxExportTsByRepo.set(repoId, ts);
       }
     }
@@ -1060,7 +1101,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         const pipeEntry = this.pipelineState?.repos[ownerRepoId];
         if (
           pipeEntry?.exports_after &&
-          exp.created_at <= pipeEntry.exports_after
+          compareIsoTimestamps(exp.created_at, pipeEntry.exports_after) <= 0
         ) {
           continue;
         }
@@ -1090,7 +1131,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         if (!repoEventIds.has(c.event_id)) return false;
         if (claimsAfter) {
           const ts = c.updated_at || c.created_at || "";
-          if (ts <= claimsAfter) return false;
+          if (compareIsoTimestamps(ts, claimsAfter) <= 0) return false;
         }
         return true;
       });
@@ -1158,7 +1199,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       const latestClaimUpdated = events.reduce((acc, ev) => {
         const c = claimsByEvent.get(ev.event_id);
         const ts = c?.updated_at || ev.updated_at || "";
-        return ts > acc ? ts : acc;
+        return compareIsoTimestamps(ts, acc) > 0 ? ts : acc;
       }, repo.lastPushedAt ?? "");
 
       const now = latestClaimUpdated || new Date().toISOString();
@@ -1166,7 +1207,10 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         id: `proj_${repo.repoId}`,
         title: repo.fullName,
         createdAt: repo.lastPushedAt ?? now,
-        updatedAt: pipeEntry?.updated_at && pipeEntry.updated_at > now ? pipeEntry.updated_at : now,
+        updatedAt:
+          pipeEntry?.updated_at && compareIsoTimestamps(pipeEntry.updated_at, now) > 0
+            ? pipeEntry.updated_at
+            : now,
         currentStep,
         viewingStep: currentStep,
         highestCompletedStep: (finalized
@@ -1217,11 +1261,59 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     return projects;
   }
 
+  public async rewindPipeline(input: {
+    repoId: string;
+    targetStep: 1 | 2 | 3;
+    reason?: string;
+  }): Promise<RewindPipelineResult> {
+    if (!this.eventAdapter?.rewindPipeline) {
+      return {
+        ok: true,
+        rewindTimestamp: new Date().toISOString(),
+      };
+    }
+    const res = await this.eventAdapter.rewindPipeline({
+      source_resource_id: input.repoId,
+      target_step: input.targetStep,
+      reason: input.reason ?? `User rewound pipeline to Step ${input.targetStep}`,
+    });
+    if (!res.ok) {
+      return { ok: false, error: res.error.message };
+    }
+    const rewindTs = res.data.rewind_timestamp;
+    if (input.targetStep === 1) {
+      this.activeEventsByRepo.delete(input.repoId);
+      this.rejectedEventsByRepo.delete(input.repoId);
+    }
+    if (input.targetStep <= 2) {
+      const prevClaimTs = this.maxClaimTsByRepo.get(input.repoId);
+      if (!prevClaimTs || compareIsoTimestamps(rewindTs, prevClaimTs) > 0) {
+        this.maxClaimTsByRepo.set(input.repoId, rewindTs);
+      }
+      if (!this.maxClaimTsGlobal || compareIsoTimestamps(rewindTs, this.maxClaimTsGlobal) > 0) {
+        this.maxClaimTsGlobal = rewindTs;
+      }
+    }
+    this.recordExportTimestamp(input.repoId, rewindTs);
+    return {
+      ok: true,
+      rewindTimestamp: rewindTs,
+      resetWorkEventsCount: res.data.reset_work_events_count,
+      supersededCompositeCount: res.data.superseded_composite_count,
+      supersededSegmentCount: res.data.superseded_segment_count,
+      revokedConstraintsCount: res.data.revoked_constraints_count,
+      supersededFactsCount: res.data.superseded_facts_count,
+      supersededClaimsCount: res.data.superseded_claims_count,
+      invalidatedExportsCount: res.data.invalidated_exports_count,
+    };
+  }
+
   public async syncPipelineState(input: {
     repoId?: string;
     step?: 1 | 2 | 3 | 4;
     forceRegenerate?: boolean;
     watermarkAction?: "snapshot_all" | "snapshot_exports" | "clear" | "preserve";
+    explicitWatermarkIso?: string | null;
     activeRepoId?: string | null;
     deleteRepoId?: string;
   }): Promise<{ ok: boolean; error?: string }> {
@@ -1243,21 +1335,27 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     if (input.repoId) {
       if (action === "snapshot_all") {
         claimsAfter =
-          this.maxClaimTsByRepo.get(input.repoId) ??
-          this.maxClaimTsGlobal ??
-          existing?.claims_after ??
-          null;
+          maxIsoTimestamp(
+            input.explicitWatermarkIso,
+            this.maxClaimTsByRepo.get(input.repoId),
+            this.maxClaimTsGlobal,
+            existing?.claims_after
+          ) ?? new Date().toISOString();
         exportsAfter =
-          this.maxExportTsByRepo.get(input.repoId) ??
-          this.maxExportTsGlobal ??
-          existing?.exports_after ??
-          null;
+          maxIsoTimestamp(
+            input.explicitWatermarkIso,
+            this.maxExportTsByRepo.get(input.repoId),
+            this.maxExportTsGlobal,
+            existing?.exports_after
+          ) ?? new Date().toISOString();
       } else if (action === "snapshot_exports") {
         exportsAfter =
-          this.maxExportTsByRepo.get(input.repoId) ??
-          this.maxExportTsGlobal ??
-          existing?.exports_after ??
-          null;
+          maxIsoTimestamp(
+            input.explicitWatermarkIso,
+            this.maxExportTsByRepo.get(input.repoId),
+            this.maxExportTsGlobal,
+            existing?.exports_after
+          ) ?? new Date().toISOString();
       } else if (action === "clear") {
         claimsAfter = null;
         exportsAfter = null;
@@ -1538,7 +1636,8 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   }
 
   public async confirmWorkEvents(
-    events: WorkEventSummaryItem[]
+    events: WorkEventSummaryItem[],
+    options?: { onProgress?: BatchProgressCallback }
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
     if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
     const candidates = events.filter(
@@ -1559,12 +1658,14 @@ export class HostedPipelineAdapter implements PipelineAdapter {
             : await safeRefresh(repoId),
       };
     }
+    options?.onProgress?.(0, candidates.length);
     const res = await this.eventAdapter.bulkConfirmWorkEvents({
       items: candidates.map((e) => ({
         event_id: e.event_id,
         expected_version: e.version,
       })),
     });
+    options?.onProgress?.(candidates.length, candidates.length);
     if (!res.ok) {
       const refreshed = await safeRefresh(repoId);
       return { ok: false, workEvents: refreshed, error: res.error.message };
@@ -1694,7 +1795,8 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   }
 
   public async excludeWorkEvents(
-    events: WorkEventSummaryItem[]
+    events: WorkEventSummaryItem[],
+    options?: { onProgress?: BatchProgressCallback }
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
     if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
     const compositeSkipped = events.filter(
@@ -1714,13 +1816,17 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       };
     }
     let firstError: string | undefined;
+    let completed = 0;
     const rejectedItems: WorkEventSummaryItem[] = [];
-    await runWithConcurrency(targets, 3, async (ev) => {
+    options?.onProgress?.(0, targets.length);
+    await runWithConcurrency(targets, 4, async (ev) => {
       const res = await this.eventAdapter!.rejectWorkEvent({
         event_id: ev.event_id,
         expected_version: ev.version,
         reason: "USER_EXCLUDED_IN_EVENT_INBOX",
       });
+      completed += 1;
+      options?.onProgress?.(completed, targets.length);
       if (!res.ok) {
         if (!firstError) firstError = res.error.message;
         return;
@@ -1768,7 +1874,8 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   }
 
   public async restoreWorkEvents(
-    events: WorkEventSummaryItem[]
+    events: WorkEventSummaryItem[],
+    options?: { onProgress?: BatchProgressCallback }
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }> {
     if (!this.eventAdapter?.reopenWorkEvent) {
       return { ok: false, error: "작업 복원 기능이 지원되지 않습니다." };
@@ -1776,13 +1883,17 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     const targets = events.filter((e) => e.status === "REJECTED");
     const repoId = events[0]?.source_resource_id;
     let firstError: string | undefined;
+    let completed = 0;
     const reopenedItems: WorkEventSummaryItem[] = [];
-    await runWithConcurrency(targets, 3, async (ev) => {
+    options?.onProgress?.(0, targets.length);
+    await runWithConcurrency(targets, 4, async (ev) => {
       const res = await this.eventAdapter!.reopenWorkEvent!({
         event_id: ev.event_id,
         expected_version: ev.version,
         reason: "USER_RESTORED_IN_EVENT_INBOX",
       });
+      completed += 1;
+      options?.onProgress?.(completed, targets.length);
       if (!res.ok) {
         if (!firstError) firstError = res.error.message;
         return;
@@ -2588,14 +2699,20 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     );
 
     if (!effectiveForceRegenerate) {
-      const { claimsByEvent: existingMap } =
+      const { allClaims: loadedClaims, claimsByEvent: existingMap } =
         await this.fetchAllWorkspaceClaims(8);
+      for (const c of loadedClaims) {
+        this.recordClaimTimestamp(c.event_id, c.updated_at || c.created_at);
+      }
       for (const [evId, c] of existingMap.entries()) {
         // Never treat a previously REJECTED or pre-rollback watermarked claim as already-generated
         if (c.status === "REJECTED") continue;
         if (
           persistedPipe?.claims_after &&
-          (c.updated_at || c.created_at || "") <= persistedPipe.claims_after
+          compareIsoTimestamps(
+            c.updated_at || c.created_at,
+            persistedPipe.claims_after
+          ) <= 0
         ) {
           continue;
         }
@@ -3008,7 +3125,10 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
   public async confirmProposals(
     proposals: ProposalItem[],
-    options?: { acknowledgeUserConfirmed?: boolean }
+    options?: {
+      acknowledgeUserConfirmed?: boolean;
+      onProgress?: BatchProgressCallback;
+    }
   ): Promise<BulkProposalMutationResult> {
     if (!this.claimAdapter || !this.eventAdapter) {
       return {
@@ -3026,9 +3146,13 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
     const updatedItems: ProposalMutationPatch[] = [];
     const failedItems: Array<{ proposalId: string; error: string }> = [];
+    let completed = 0;
+    options?.onProgress?.(0, eligible.length);
 
     await runWithConcurrency(eligible, 4, async (prop) => {
       if (!prop.claimId) {
+        completed += 1;
+        options?.onProgress?.(completed, eligible.length);
         failedItems.push({
           proposalId: prop.id,
           error:
@@ -3052,6 +3176,8 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         ...(validEpoch ? { expected_support_graph_epoch: validEpoch } : {}),
         acknowledge_user_confirmed_atoms: ackUserConfirmed,
       });
+      completed += 1;
+      options?.onProgress?.(completed, eligible.length);
 
       if (!res.ok) {
         failedItems.push({
@@ -3361,7 +3487,8 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   }
 
   public async excludeProposals(
-    proposals: ProposalItem[]
+    proposals: ProposalItem[],
+    options?: { onProgress?: BatchProgressCallback }
   ): Promise<BulkProposalMutationResult> {
     if (!this.claimAdapter) {
       return {
@@ -3372,6 +3499,8 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
     const updatedItems: ProposalMutationPatch[] = [];
     const failedItems: Array<{ proposalId: string; error: string }> = [];
+    let completed = 0;
+    options?.onProgress?.(0, proposals.length);
 
     await runWithConcurrency(proposals, 4, async (prop) => {
       if (prop.claimId) {
@@ -3380,10 +3509,13 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           expected_version: prop.claimVersion,
           reason: "USER_EXCLUDED_IN_REVIEW",
         });
+        completed += 1;
+        options?.onProgress?.(completed, proposals.length);
         if (!res.ok) {
           failedItems.push({ proposalId: prop.id, error: res.error.message });
           return;
         }
+        this.recordClaimTimestamp(prop.eventId, res.data.updated_at || res.data.created_at);
         updatedItems.push({
           proposalId: prop.id,
           claimId: res.data.claim_id,
@@ -3417,6 +3549,8 @@ export class HostedPipelineAdapter implements PipelineAdapter {
             });
           }
         }
+        completed += 1;
+        options?.onProgress?.(completed, proposals.length);
         if (!rejRes.ok) {
           failedItems.push({ proposalId: prop.id, error: rejRes.error.message });
           return;
@@ -3431,6 +3565,8 @@ export class HostedPipelineAdapter implements PipelineAdapter {
           status: "excluded",
         });
       } else {
+        completed += 1;
+        options?.onProgress?.(completed, proposals.length);
         failedItems.push({
           proposalId: prop.id,
           error:
@@ -3560,6 +3696,11 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       revalRes.data.status !== "DRAFT" &&
       revalRes.data.status !== "DRAFT_INVALID" &&
       revalRes.data.status !== "STALE";
+
+    this.recordClaimTimestamp(
+      proposal.eventId,
+      revalRes.data.updated_at || revalRes.data.created_at
+    );
 
     return {
       ok: true,

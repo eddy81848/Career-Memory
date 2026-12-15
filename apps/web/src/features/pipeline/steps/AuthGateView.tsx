@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   GitBranch,
   KeyRound,
+  Loader2,
   Lock,
   RefreshCw,
   ShieldCheck,
@@ -70,8 +71,11 @@ export function AuthGateView({
                 onClick={onRetrySessionCheck}
                 disabled={busy}
               >
-                <RefreshCw className="ui-icon-xs" aria-hidden="true" />
-                세션 다시 확인
+                <RefreshCw
+                  className={`ui-icon-xs ${busy ? "ui-spin" : ""}`}
+                  aria-hidden="true"
+                />
+                {busy ? "확인 중..." : "세션 다시 확인"}
               </Button>
             </div>
           </CardContent>
@@ -138,8 +142,11 @@ export function AuthGateView({
                   onClick={onRetrySessionCheck}
                   disabled={busy}
                 >
-                  <RefreshCw className="ui-icon-xs" aria-hidden="true" />
-                  다시 확인
+                  <RefreshCw
+                    className={`ui-icon-xs ${busy ? "ui-spin" : ""}`}
+                    aria-hidden="true"
+                  />
+                  {busy ? "확인 중..." : "다시 확인"}
                 </Button>
               </div>
             ) : null}
@@ -163,10 +170,17 @@ export function AuthGateView({
                   onClick={onDemoSignIn}
                   data-testid="demo-github-signin-btn"
                 >
-                  <GitBranch className="ui-icon-sm" aria-hidden="true" />
-                  {busy
-                    ? "GitHub 계정 인증 중..."
-                    : "GitHub 계정으로 로그인 및 시작"}
+                  {busy ? (
+                    <>
+                      <Loader2 className="ui-icon-sm ui-spin" aria-hidden="true" />
+                      GitHub 계정 인증 중...
+                    </>
+                  ) : (
+                    <>
+                      <GitBranch className="ui-icon-sm" aria-hidden="true" />
+                      GitHub 계정으로 로그인 및 시작
+                    </>
+                  )}
                 </Button>
               )}
             </div>

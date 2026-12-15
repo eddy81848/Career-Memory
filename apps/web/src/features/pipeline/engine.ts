@@ -1349,6 +1349,13 @@ export function pipelineReducer(
 
       return {
         ...updateActiveProject(state, (project) => {
+          const defaultHeadline = project.lockedRepository
+            ? `${project.lockedRepository.fullName} 주요 기술 성과`
+            : "";
+          const defaultSummary = project.lockedRepository
+            ? `${project.lockedRepository.fullName} 공개 저장소 활동을 근거 기반으로 정리한 Career Memory입니다.`
+            : "";
+
           if (targetStep === 1) {
             // Wipe Step 2 events, Step 3 proposals & Step 4 exports while STRICTLY preserving lockedRepository
             return {
@@ -1363,6 +1370,8 @@ export function pipelineReducer(
               proposals: [],
               selectedProposalIds: [],
               finalizedAt: null,
+              finalHeadline: defaultHeadline,
+              finalSummary: defaultSummary,
               exportReceipts: [],
               updatedAt: now,
             };
@@ -1400,12 +1409,14 @@ export function pipelineReducer(
               proposals: [],
               selectedProposalIds: [],
               finalizedAt: null,
+              finalHeadline: defaultHeadline,
+              finalSummary: defaultSummary,
               exportReceipts: [],
               updatedAt: now,
             };
           }
 
-          // Rollback to Step 3: wipe Step 4 finalization & exports, keep Step 3 proposals for revision
+          // Rollback to Step 3: wipe Step 4 finalization, custom headline/summary & exports, keep Step 3 proposals for revision
           return {
             ...project,
             currentStep: 3,
@@ -1413,6 +1424,8 @@ export function pipelineReducer(
             highestCompletedStep: 2,
             selectedProposalIds: [],
             finalizedAt: null,
+            finalHeadline: defaultHeadline,
+            finalSummary: defaultSummary,
             exportReceipts: [],
             updatedAt: now,
           };

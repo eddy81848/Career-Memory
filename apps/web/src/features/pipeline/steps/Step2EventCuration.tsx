@@ -46,6 +46,7 @@ import type {
 } from "@/domain/event-review-models";
 import type {
   LlmConnectionConfig,
+  PendingMutationState,
   PipelineStepId,
 } from "../types";
 
@@ -56,10 +57,14 @@ export interface Step2EventCurationProps {
   llm: LlmConnectionConfig;
   mode: "demo" | "hosted" | "live";
   busy: boolean;
+  pendingMutation?: PendingMutationState | null;
   onToggleSelect: (eventId: string) => void;
   onSelectAll: (eventIds: string[]) => void;
   onClearSelection: () => void;
-  onConfirmEvents: (events: WorkEventSummaryItem[]) => Promise<void>;
+  onConfirmEvents: (
+    events: WorkEventSummaryItem[],
+    options?: { confirmAll?: boolean }
+  ) => Promise<void>;
   onExcludeEvents: (events: WorkEventSummaryItem[]) => Promise<void>;
   onRestoreEvents: (events: WorkEventSummaryItem[]) => Promise<void>;
   onEditEvent: (input: {
@@ -169,6 +174,7 @@ export function Step2EventCuration({
   llm,
   mode,
   busy,
+  pendingMutation = null,
   onToggleSelect,
   onSelectAll,
   onClearSelection,
@@ -956,11 +962,22 @@ export function Step2EventCuration({
               variant="secondary"
               size="sm"
               disabled={busy}
-              onClick={() => void onConfirmEvents(candidateEvents)}
+              onClick={() =>
+                void onConfirmEvents(candidateEvents, { confirmAll: true })
+              }
               data-testid="event-confirm-all-candidates-btn"
             >
-              <CheckCheck className="ui-icon-xs" aria-hidden="true" />
-              대기 {candidateEvents.length}건 모두 확정
+              {pendingMutation?.kind === "events:confirm-all" ? (
+                <>
+                  <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                  모두 확정 중...
+                </>
+              ) : (
+                <>
+                  <CheckCheck className="ui-icon-xs" aria-hidden="true" />
+                  대기 {candidateEvents.length}건 모두 확정
+                </>
+              )}
             </Button>
           ) : null}
 
@@ -975,7 +992,12 @@ export function Step2EventCuration({
             }}
             title="최신 서버 작업 목록 새로고침"
           >
-            <RefreshCw className="ui-icon-xs" aria-hidden="true" />
+            <RefreshCw
+              className={`ui-icon-xs ${
+                pendingMutation?.kind === "events:refresh" ? "ui-spin" : ""
+              }`}
+              aria-hidden="true"
+            />
           </Button>
         </div>
       </div>
@@ -1220,7 +1242,18 @@ export function Step2EventCuration({
                               onClick={() => void submitEdit(ev)}
                               data-testid={`event-save-edit-${ev.event_id}`}
                             >
-                              저장
+                              {pendingMutation?.kind === "events:edit" &&
+                              pendingMutation.targetId === ev.event_id ? (
+                                <>
+                                  <Loader2
+                                    className="ui-icon-xs ui-spin"
+                                    aria-hidden="true"
+                                  />
+                                  저장 중...
+                                </>
+                              ) : (
+                                "저장"
+                              )}
                             </Button>
                           </div>
                         </div>
@@ -1501,8 +1534,21 @@ export function Step2EventCuration({
                               onClick={() => void onRestoreEvents([ev])}
                               data-testid={`event-restore-btn-${ev.event_id}`}
                             >
-                              <RotateCcw className="ui-icon-xs" aria-hidden="true" />
-                              제외 복원
+                              {pendingMutation?.kind === "events:restore" &&
+                              pendingMutation.targetId === ev.event_id ? (
+                                <>
+                                  <Loader2
+                                    className="ui-icon-xs ui-spin"
+                                    aria-hidden="true"
+                                  />
+                                  복원 중...
+                                </>
+                              ) : (
+                                <>
+                                  <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+                                  제외 복원
+                                </>
+                              )}
                             </Button>
                           ) : null
                         ) : canMutateCard && !isEditing ? (
@@ -1517,8 +1563,21 @@ export function Step2EventCuration({
                                 data-testid={`event-exclude-btn-${ev.event_id}`}
                                 title="검토 목록에서 제외합니다 (원본은 삭제되지 않음)"
                               >
-                                <EyeOff className="ui-icon-xs" aria-hidden="true" />
-                                제외
+                                {pendingMutation?.kind === "events:exclude" &&
+                                pendingMutation.targetId === ev.event_id ? (
+                                  <>
+                                    <Loader2
+                                      className="ui-icon-xs ui-spin"
+                                      aria-hidden="true"
+                                    />
+                                    제외 중...
+                                  </>
+                                ) : (
+                                  <>
+                                    <EyeOff className="ui-icon-xs" aria-hidden="true" />
+                                    제외
+                                  </>
+                                )}
                               </Button>
                             ) : null}
 
@@ -1531,8 +1590,21 @@ export function Step2EventCuration({
                                 onClick={() => void onConfirmEvents([ev])}
                                 data-testid={`event-confirm-btn-${ev.event_id}`}
                               >
-                                <Check className="ui-icon-xs" aria-hidden="true" />
-                                확정
+                                {pendingMutation?.kind === "events:confirm" &&
+                                pendingMutation.targetId === ev.event_id ? (
+                                  <>
+                                    <Loader2
+                                      className="ui-icon-xs ui-spin"
+                                      aria-hidden="true"
+                                    />
+                                    확정 중...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Check className="ui-icon-xs" aria-hidden="true" />
+                                    확정
+                                  </>
+                                )}
                               </Button>
                             ) : (
                               <Badge tone="success">
@@ -1553,96 +1625,147 @@ export function Step2EventCuration({
       )}
 
       {/* Floating Bulk Action Bar: Bulk Confirm + Merge into USER_COMPOSITE + Exclude */}
-      {!isInspectingCompleted && selectedEvents.length > 0 ? (
-        <div
-          className="cm-floating-bar"
-          role="region"
-          aria-label="선택된 작업 단위 일괄 처리"
-          data-testid="event-floating-bulk-bar"
-        >
-          <div className="cm-floating-bar__info">
-            <span className="cm-floating-bar__count">
-              {selectedEvents.length}개 작업 선택됨
-            </span>
-            {!mergeEligibility.canMerge && selectedEvents.length >= 2 ? (
-              <span className="cm-floating-bar__warning">
-                {mergeEligibility.reason}
-              </span>
-            ) : null}
-          </div>
+      {!isInspectingCompleted && selectedEvents.length > 0 ? (() => {
+        const isBulkExcluding =
+          pendingMutation?.kind === "events:exclude" && !pendingMutation.targetId;
+        const isBulkConfirming =
+          pendingMutation?.kind === "events:confirm" && !pendingMutation.targetId;
+        const isBulkRestoring =
+          pendingMutation?.kind === "events:restore" && !pendingMutation.targetId;
+        const activeBulk = isBulkExcluding || isBulkConfirming || isBulkRestoring;
+        const bulkProgressSuffix =
+          typeof pendingMutation?.completed === "number" &&
+          typeof pendingMutation?.total === "number" &&
+          pendingMutation.total > 1
+            ? ` (${pendingMutation.completed}/${pendingMutation.total})`
+            : "";
 
-          <div className="cm-floating-bar__actions">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={onClearSelection}
-            >
-              선택 해제
-            </Button>
-            {filter === "excluded" ? (
+        return (
+          <div
+            className="cm-floating-bar"
+            role="region"
+            aria-label="선택된 작업 단위 일괄 처리"
+            data-testid="event-floating-bulk-bar"
+          >
+            <div className="cm-floating-bar__info">
+              <span className="cm-floating-bar__count">
+                {activeBulk ? (
+                  <span className="cm-inline-actions">
+                    <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                    <span>{pendingMutation?.label}</span>
+                  </span>
+                ) : (
+                  `${selectedEvents.length}개 작업 선택됨`
+                )}
+              </span>
+              {!activeBulk && !mergeEligibility.canMerge && selectedEvents.length >= 2 ? (
+                <span className="cm-floating-bar__warning">
+                  {mergeEligibility.reason}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="cm-floating-bar__actions">
               <Button
                 type="button"
-                variant="primary"
+                variant="ghost"
                 size="sm"
-                disabled={busy || restorableSelectedEvents.length === 0}
-                onClick={() => void onRestoreEvents(restorableSelectedEvents)}
-                data-testid="event-bulk-restore-btn"
+                disabled={busy}
+                onClick={onClearSelection}
               >
-                <RotateCcw className="ui-icon-xs" aria-hidden="true" />
-                일괄 복원 ({restorableSelectedEvents.length})
+                선택 해제
               </Button>
-            ) : (
-              <>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={busy || excludableSelectedEvents.length === 0}
-                  onClick={() => void onExcludeEvents(excludableSelectedEvents)}
-                  data-testid="event-bulk-exclude-btn"
-                  title={
-                    excludableSelectedEvents.length === 0
-                      ? "병합된 작업(USER_COMPOSITE)은 제외 대신 '병합 해제'를 사용해 주세요."
-                      : `선택 항목 중 ${excludableSelectedEvents.length}건을 제외합니다`
-                  }
-                >
-                  <EyeOff className="ui-icon-xs" aria-hidden="true" />
-                  일괄 제외 ({excludableSelectedEvents.length})
-                </Button>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy || !mergeEligibility.canMerge}
-                  onClick={openMergeModal}
-                  data-testid="event-bulk-merge-btn"
-                  title={mergeEligibility.reason ?? "선택한 작업을 하나의 USER_COMPOSITE로 병합"}
-                >
-                  <GitMerge className="ui-icon-xs" aria-hidden="true" />
-                  선택 {selectedEvents.length}건 병합
-                </Button>
+              {filter === "excluded" ? (
                 <Button
                   type="button"
                   variant="primary"
                   size="sm"
-                  disabled={busy || confirmableSelectedEvents.length === 0}
-                  onClick={() => void onConfirmEvents(confirmableSelectedEvents)}
-                  data-testid="event-bulk-confirm-btn"
-                  title={
-                    confirmableSelectedEvents.length === 0
-                      ? "선택한 작업은 이미 확정되었습니다."
-                      : `선택 항목 중 대기 ${confirmableSelectedEvents.length}건을 확정합니다`
-                  }
+                  disabled={busy || restorableSelectedEvents.length === 0}
+                  onClick={() => void onRestoreEvents(restorableSelectedEvents)}
+                  data-testid="event-bulk-restore-btn"
                 >
-                  <CheckCheck className="ui-icon-xs" aria-hidden="true" />
-                  일괄 확정 ({confirmableSelectedEvents.length})
+                  {isBulkRestoring ? (
+                    <>
+                      <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                      복원 중{bulkProgressSuffix}...
+                    </>
+                  ) : (
+                    <>
+                      <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+                      일괄 복원 ({restorableSelectedEvents.length})
+                    </>
+                  )}
                 </Button>
-              </>
-            )}
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={busy || excludableSelectedEvents.length === 0}
+                    onClick={() => void onExcludeEvents(excludableSelectedEvents)}
+                    data-testid="event-bulk-exclude-btn"
+                    title={
+                      excludableSelectedEvents.length === 0
+                        ? "병합된 작업(USER_COMPOSITE)은 제외 대신 '병합 해제'를 사용해 주세요."
+                        : `선택 항목 중 ${excludableSelectedEvents.length}건을 제외합니다`
+                    }
+                  >
+                    {isBulkExcluding ? (
+                      <>
+                        <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                        제외 중{bulkProgressSuffix}...
+                      </>
+                    ) : (
+                      <>
+                        <EyeOff className="ui-icon-xs" aria-hidden="true" />
+                        일괄 제외 ({excludableSelectedEvents.length})
+                      </>
+                    )}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy || !mergeEligibility.canMerge}
+                    onClick={openMergeModal}
+                    data-testid="event-bulk-merge-btn"
+                    title={mergeEligibility.reason ?? "선택한 작업을 하나의 USER_COMPOSITE로 병합"}
+                  >
+                    <GitMerge className="ui-icon-xs" aria-hidden="true" />
+                    선택 {selectedEvents.length}건 병합
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={busy || confirmableSelectedEvents.length === 0}
+                    onClick={() => void onConfirmEvents(confirmableSelectedEvents)}
+                    data-testid="event-bulk-confirm-btn"
+                    title={
+                      confirmableSelectedEvents.length === 0
+                        ? "선택한 작업은 이미 확정되었습니다."
+                        : `선택 항목 중 대기 ${confirmableSelectedEvents.length}건을 확정합니다`
+                    }
+                  >
+                    {isBulkConfirming ? (
+                      <>
+                        <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                        확정 중{bulkProgressSuffix}...
+                      </>
+                    ) : (
+                      <>
+                        <CheckCheck className="ui-icon-xs" aria-hidden="true" />
+                        일괄 확정 ({confirmableSelectedEvents.length})
+                      </>
+                    )}
+                  </Button>
+                </>
+              )}
+            </div>
           </div>
-        </div>
-      ) : null}
+        );
+      })() : null}
 
       {/* Merge (USER_COMPOSITE) Modal — Strictly Server Transaction Authoritative (T-304B) */}
       <Dialog
@@ -1953,7 +2076,14 @@ export function Step2EventCuration({
               onClick={() => void confirmSplit()}
               data-testid="confirm-split-btn"
             >
-              {splitSubmitting ? "분할 처리 중..." : "2개 작업으로 분할"}
+              {splitSubmitting ? (
+                <>
+                  <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                  분할 처리 중...
+                </>
+              ) : (
+                "2개 작업으로 분할"
+              )}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -2031,7 +2161,14 @@ export function Step2EventCuration({
               }}
               data-testid="confirm-dissolve-btn"
             >
-              {dissolveSubmitting ? "병합 해제 처리 중..." : "병합 해제 실행"}
+              {dissolveSubmitting ? (
+                <>
+                  <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                  병합 해제 처리 중...
+                </>
+              ) : (
+                "병합 해제 실행"
+              )}
             </Button>
           </DialogFooter>
         </DialogContent>

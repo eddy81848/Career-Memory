@@ -158,6 +158,21 @@ export interface RefreshRepositoriesResult {
   error?: string;
 }
 
+export type BatchProgressCallback = (completed: number, total: number) => void;
+
+export interface RewindPipelineResult {
+  ok: boolean;
+  rewindTimestamp?: string;
+  resetWorkEventsCount?: number;
+  supersededCompositeCount?: number;
+  supersededSegmentCount?: number;
+  revokedConstraintsCount?: number;
+  supersededFactsCount?: number;
+  supersededClaimsCount?: number;
+  invalidatedExportsCount?: number;
+  error?: string;
+}
+
 export interface PipelineAdapter {
   readonly mode: PipelineRuntimeMode;
 
@@ -202,7 +217,8 @@ export interface PipelineAdapter {
     eventId: string
   ): Promise<{ ok: boolean; detail?: WorkEventDetailResponse; error?: string }>;
   confirmWorkEvents(
-    events: WorkEventSummaryItem[]
+    events: WorkEventSummaryItem[],
+    options?: { onProgress?: BatchProgressCallback }
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }>;
   editWorkEvent(input: {
     event: WorkEventSummaryItem;
@@ -217,10 +233,12 @@ export interface PipelineAdapter {
     error?: string;
   }>;
   excludeWorkEvents(
-    events: WorkEventSummaryItem[]
+    events: WorkEventSummaryItem[],
+    options?: { onProgress?: BatchProgressCallback }
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }>;
   restoreWorkEvents(
-    events: WorkEventSummaryItem[]
+    events: WorkEventSummaryItem[],
+    options?: { onProgress?: BatchProgressCallback }
   ): Promise<{ ok: boolean; workEvents?: WorkEventSummaryItem[]; error?: string }>;
   splitWorkEvent(input: {
     event: WorkEventSummaryItem;
@@ -307,12 +325,20 @@ export interface PipelineAdapter {
     proposal: ProposalItem
   ): Promise<{ ok: boolean; patch?: ProposalMutationPatch; error?: string }>;
 
+  /** ER-012 non-destructive server/demo rewind ignoring all downstream work after targetStep. */
+  rewindPipeline?(input: {
+    repoId: string;
+    targetStep: 1 | 2 | 3;
+    reason?: string;
+  }): Promise<RewindPipelineResult>;
+
   /** Hosted HttpOnly BFF pipeline-state persistence (Zero Web Storage compliant). */
   syncPipelineState?(input: {
     repoId?: string;
     step?: 1 | 2 | 3 | 4;
     forceRegenerate?: boolean;
     watermarkAction?: "snapshot_all" | "snapshot_exports" | "clear" | "preserve";
+    explicitWatermarkIso?: string | null;
     activeRepoId?: string | null;
     deleteRepoId?: string;
   }): Promise<{ ok: boolean; error?: string }>;
@@ -339,7 +365,10 @@ export interface PipelineAdapter {
 
   confirmProposals(
     proposals: ProposalItem[],
-    options?: { acknowledgeUserConfirmed?: boolean }
+    options?: {
+      acknowledgeUserConfirmed?: boolean;
+      onProgress?: BatchProgressCallback;
+    }
   ): Promise<BulkProposalMutationResult>;
 
   editProposal(
@@ -358,7 +387,8 @@ export interface PipelineAdapter {
   }>;
 
   excludeProposals(
-    proposals: ProposalItem[]
+    proposals: ProposalItem[],
+    options?: { onProgress?: BatchProgressCallback }
   ): Promise<BulkProposalMutationResult>;
 
   restoreProposal?(proposal: ProposalItem): Promise<{

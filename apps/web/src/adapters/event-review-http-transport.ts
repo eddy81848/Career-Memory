@@ -11,6 +11,8 @@ import type {
   RejectWorkEventInput,
   RevokeEventConstraintsInput,
   RevokeEventConstraintsResponse,
+  RewindPipelineInput,
+  RewindPipelineResponse,
   SplitWorkEventInput,
 } from "@/adapters/event-review-adapter";
 import {
@@ -1516,6 +1518,51 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
           already_revoked_constraint_ids: asStringArray(
             rec.already_revoked_constraint_ids
           ),
+        };
+      },
+    });
+  }
+
+  public async rewindPipeline(
+    input: RewindPipelineInput
+  ): Promise<EventReviewResult<RewindPipelineResponse>> {
+    const idempotencyKey = input.idempotency_key ?? this.keyGenerator();
+    return this.requestJson<RewindPipelineResponse>({
+      method: "POST",
+      path: "/v1/work-events/actions/rewind-pipeline",
+      headers: {
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: {
+        source_resource_id: input.source_resource_id,
+        target_step: input.target_step,
+        reason:
+          input.reason ?? `User rewound pipeline to Step ${input.target_step}`,
+        idempotency_key: idempotencyKey,
+      },
+      normalize: (raw) => {
+        const rec = asRecord(raw) ?? {};
+        const stepNum = Number(rec.target_step);
+        const targetStep: 1 | 2 | 3 =
+          stepNum === 1 ? 1 : stepNum === 2 ? 2 : 3;
+        return {
+          source_resource_id: String(
+            rec.source_resource_id ?? input.source_resource_id
+          ),
+          target_step: targetStep,
+          rewind_timestamp:
+            typeof rec.rewind_timestamp === "string"
+              ? rec.rewind_timestamp
+              : new Date().toISOString(),
+          reset_work_events_count: Number(rec.reset_work_events_count ?? 0),
+          superseded_composite_count: Number(
+            rec.superseded_composite_count ?? 0
+          ),
+          superseded_segment_count: Number(rec.superseded_segment_count ?? 0),
+          revoked_constraints_count: Number(rec.revoked_constraints_count ?? 0),
+          superseded_facts_count: Number(rec.superseded_facts_count ?? 0),
+          superseded_claims_count: Number(rec.superseded_claims_count ?? 0),
+          invalidated_exports_count: Number(rec.invalidated_exports_count ?? 0),
         };
       },
     });

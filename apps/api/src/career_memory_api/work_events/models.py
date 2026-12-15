@@ -867,6 +867,34 @@ class RevokeEventConstraintsResponse(BaseModel):
     already_revoked_constraint_ids: list[str] = Field(default_factory=list)
 
 
+class RewindPipelineRequest(BaseModel):
+    """POST /v1/work-events/actions/rewind-pipeline request payload (ER-012 fresh-start rewind)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_resource_id: str = Field(..., min_length=1)
+    target_step: Literal[1, 2, 3]
+    reason: str | None = Field(default=None, max_length=500)
+    idempotency_key: str | None = None
+
+
+class RewindPipelineResponse(BaseModel):
+    """POST /v1/work-events/actions/rewind-pipeline response payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_resource_id: str
+    target_step: Literal[1, 2, 3]
+    rewind_timestamp: datetime
+    reset_work_events_count: int = Field(default=0, ge=0)
+    superseded_composite_count: int = Field(default=0, ge=0)
+    superseded_segment_count: int = Field(default=0, ge=0)
+    revoked_constraints_count: int = Field(default=0, ge=0)
+    superseded_facts_count: int = Field(default=0, ge=0)
+    superseded_claims_count: int = Field(default=0, ge=0)
+    invalidated_exports_count: int = Field(default=0, ge=0)
+
+
 class DissolveWorkEventRequest(BaseModel):
     """POST /v1/work-events/{id}/actions/dissolve request payload (T-304B)."""
 
@@ -1045,6 +1073,8 @@ __all__ = [
     "ReopenWorkEventRequest",
     "RevokeEventConstraintsRequest",
     "RevokeEventConstraintsResponse",
+    "RewindPipelineRequest",
+    "RewindPipelineResponse",
     "RelationSemanticsError",
     "ReviewActionHistoryItem",
     "SplitAnchorScopeInput",

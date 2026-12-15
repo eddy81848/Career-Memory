@@ -12,6 +12,12 @@ export interface FloatingBulkActionBarProps {
   onBulkRegenerate?: () => void;
   bulkRegenerating?: boolean;
   bulkRegeneratingLabel?: string | null;
+  activeBulkAction?: {
+    kind: "confirm" | "exclude";
+    label: string;
+    completed?: number;
+    total?: number;
+  } | null;
   onBulkExclude: () => void;
   onClearSelection: () => void;
   busy?: boolean;
@@ -25,21 +31,29 @@ export function FloatingBulkActionBar({
   onBulkRegenerate,
   bulkRegenerating = false,
   bulkRegeneratingLabel = null,
+  activeBulkAction = null,
   onBulkExclude,
   onClearSelection,
   busy = false,
 }: FloatingBulkActionBarProps) {
-  if (selectedCount <= 0 && !bulkRegenerating) return null;
+  if (selectedCount <= 0 && !bulkRegenerating && !activeBulkAction) return null;
 
   const effectiveEligible =
     eligibleConfirmCount !== undefined
       ? eligibleConfirmCount
       : Math.max(0, selectedCount - unsupportedSelectedCount);
-  const actionsDisabled = busy || bulkRegenerating;
+  const actionsDisabled = busy || bulkRegenerating || Boolean(activeBulkAction);
   const highlightRegenerate =
     Boolean(onBulkRegenerate) &&
     effectiveEligible <= 0 &&
     unsupportedSelectedCount > 0;
+  const activeProgressSuffix =
+    activeBulkAction &&
+    typeof activeBulkAction.completed === "number" &&
+    typeof activeBulkAction.total === "number" &&
+    activeBulkAction.total > 1
+      ? ` (${activeBulkAction.completed}/${activeBulkAction.total})`
+      : "";
 
   return (
     <div
@@ -50,11 +64,21 @@ export function FloatingBulkActionBar({
     >
       <div className="cm-floating-bar__left">
         <span className="cm-floating-bar__count" data-testid="floating-selected-count">
-          {bulkRegenerating && bulkRegeneratingLabel
-            ? bulkRegeneratingLabel
-            : `${selectedCount}개 선택됨`}
+          {bulkRegenerating && bulkRegeneratingLabel ? (
+            <span className="cm-inline-actions">
+              <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+              <span>{bulkRegeneratingLabel}</span>
+            </span>
+          ) : activeBulkAction ? (
+            <span className="cm-inline-actions">
+              <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+              <span>{activeBulkAction.label}</span>
+            </span>
+          ) : (
+            `${selectedCount}개 선택됨`
+          )}
         </span>
-        {!bulkRegenerating && unsupportedSelectedCount > 0 ? (
+        {!bulkRegenerating && !activeBulkAction && unsupportedSelectedCount > 0 ? (
           <span className="cm-floating-bar__warn">
             미생성·근거 미확인 {unsupportedSelectedCount}건은 AI 재생성 또는 수정 필요
           </span>
@@ -94,8 +118,17 @@ export function FloatingBulkActionBar({
               : undefined
           }
         >
-          <CheckCheck className="ui-icon-xs" aria-hidden="true" />
-          선택 항목 일괄 컨펌
+          {activeBulkAction?.kind === "confirm" ? (
+            <>
+              <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+              컨펌 중{activeProgressSuffix}...
+            </>
+          ) : (
+            <>
+              <CheckCheck className="ui-icon-xs" aria-hidden="true" />
+              선택 항목 일괄 컨펌
+            </>
+          )}
         </Button>
         <Button
           type="button"
@@ -105,8 +138,17 @@ export function FloatingBulkActionBar({
           onClick={onBulkExclude}
           data-testid="bulk-exclude-btn"
         >
-          <EyeOff className="ui-icon-xs" aria-hidden="true" />
-          제외
+          {activeBulkAction?.kind === "exclude" ? (
+            <>
+              <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+              제외 중{activeProgressSuffix}...
+            </>
+          ) : (
+            <>
+              <EyeOff className="ui-icon-xs" aria-hidden="true" />
+              제외
+            </>
+          )}
         </Button>
         <Button
           type="button"

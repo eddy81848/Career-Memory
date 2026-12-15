@@ -46,6 +46,7 @@ import {
 } from "../engine";
 import type {
   AnalysisRunState,
+  PendingMutationState,
   PipelineStepId,
   ProposalItem,
   ProposalVerificationLevel,
@@ -57,6 +58,7 @@ export interface Step2ProposalReviewProps {
   currentStep: PipelineStepId;
   analysis: AnalysisRunState;
   busy: boolean;
+  pendingMutation?: PendingMutationState | null;
   onToggleSelect: (proposalId: string) => void;
   onSelectAll: (proposalIds: string[]) => void;
   onClearSelection: () => void;
@@ -77,6 +79,7 @@ export interface Step2ProposalReviewProps {
   bulkRegeneratingLabel?: string | null;
   onGenerateMissingProposals?: (ungenerated: ProposalItem[]) => void;
   generatingMissing?: boolean;
+  generatingMissingLabel?: string | null;
   onOpenEvidence: (proposal: ProposalItem) => void;
   onOpenFacts?: (proposal: ProposalItem) => void;
   onAdvanceToFinal: () => void;
@@ -161,6 +164,7 @@ export function Step2ProposalReview({
   currentStep,
   analysis,
   busy,
+  pendingMutation = null,
   onToggleSelect,
   onSelectAll,
   onClearSelection,
@@ -178,6 +182,7 @@ export function Step2ProposalReview({
   bulkRegeneratingLabel = null,
   onGenerateMissingProposals,
   generatingMissing = false,
+  generatingMissingLabel = null,
   onOpenEvidence,
   onOpenFacts,
   onAdvanceToFinal,
@@ -597,7 +602,7 @@ export function Step2ProposalReview({
                 <Sparkles className="ui-icon-xs" aria-hidden="true" />
               )}
               {generatingMissing
-                ? "AI 문장 생성 중..."
+                ? generatingMissingLabel ?? "AI 문장 생성 중..."
                 : `미생성 ${counts.ungenerated}건 이어서 AI 생성`}
             </Button>
           ) : null}
@@ -610,8 +615,20 @@ export function Step2ProposalReview({
               onClick={onConfirmAllVerified}
               data-testid="quick-confirm-all-verified-btn"
             >
-              <CheckCheck className="ui-icon-xs" aria-hidden="true" />
-              원문 검증 {counts.quickConfirmable}건 모두 컨펌
+              {pendingMutation?.kind === "proposals:confirm-all" ? (
+                <>
+                  <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+                  {typeof pendingMutation.completed === "number" &&
+                  typeof pendingMutation.total === "number"
+                    ? `컨펌 중 (${pendingMutation.completed}/${pendingMutation.total})...`
+                    : "일괄 컨펌 중..."}
+                </>
+              ) : (
+                <>
+                  <CheckCheck className="ui-icon-xs" aria-hidden="true" />
+                  원문 검증 {counts.quickConfirmable}건 모두 컨펌
+                </>
+              )}
             </Button>
           ) : null}
           <span className="cm-review-toolbar__summary mono">
@@ -848,8 +865,21 @@ export function Step2ProposalReview({
                           onClick={() => void commitEdit(item.id)}
                           data-testid={`proposal-save-edit-${item.id}`}
                         >
-                          <Check className="ui-icon-xs" aria-hidden="true" />
-                          저장
+                          {pendingMutation?.kind === "proposals:edit" &&
+                          pendingMutation.targetId === item.id ? (
+                            <>
+                              <Loader2
+                                className="ui-icon-xs ui-spin"
+                                aria-hidden="true"
+                              />
+                              저장·재검증 중...
+                            </>
+                          ) : (
+                            <>
+                              <Check className="ui-icon-xs" aria-hidden="true" />
+                              저장
+                            </>
+                          )}
                         </Button>
                       </div>
                     </div>
@@ -882,14 +912,19 @@ export function Step2ProposalReview({
                             data-testid={`proposal-generate-now-btn-${item.id}`}
                           >
                             {item.regenerating ? (
-                              <Loader2
-                                className="ui-icon-xs ui-spin"
-                                aria-hidden="true"
-                              />
+                              <>
+                                <Loader2
+                                  className="ui-icon-xs ui-spin"
+                                  aria-hidden="true"
+                                />
+                                AI 생성 중...
+                              </>
                             ) : (
-                              <Sparkles className="ui-icon-xs" aria-hidden="true" />
+                              <>
+                                <Sparkles className="ui-icon-xs" aria-hidden="true" />
+                                AI 문장 생성
+                              </>
                             )}
-                            AI 문장 생성
                           </Button>
                           <Button
                             type="button"
@@ -1004,8 +1039,21 @@ export function Step2ProposalReview({
                               title="이전 성과 문장(Claim) 버전으로 되돌립니다. 추출 사실(Fact) 변경은 '추출 사실(Fact)' 창에서 복원할 수 있습니다."
                               data-testid={`proposal-undo-btn-${item.id}`}
                             >
-                              <Undo2 className="ui-icon-xs" aria-hidden="true" />
-                              문장 되돌리기
+                              {pendingMutation?.kind === "proposals:undo" &&
+                              pendingMutation.targetId === item.id ? (
+                                <>
+                                  <Loader2
+                                    className="ui-icon-xs ui-spin"
+                                    aria-hidden="true"
+                                  />
+                                  되돌리는 중...
+                                </>
+                              ) : (
+                                <>
+                                  <Undo2 className="ui-icon-xs" aria-hidden="true" />
+                                  문장 되돌리기
+                                </>
+                              )}
                             </Button>
                           ) : null}
 
@@ -1033,7 +1081,13 @@ export function Step2ProposalReview({
                                 aria-hidden="true"
                               />
                             )}
-                            {generated ? "AI 재생성" : "AI 문장 생성"}
+                            {item.regenerating
+                              ? generated
+                                ? "AI 재생성 중..."
+                                : "AI 생성 중..."
+                              : generated
+                                ? "AI 재생성"
+                                : "AI 문장 생성"}
                           </Button>
                         </>
                       ) : null}
@@ -1050,8 +1104,21 @@ export function Step2ProposalReview({
                             onClick={() => onRestoreProposal(item.id)}
                             data-testid={`proposal-restore-btn-${item.id}`}
                           >
-                            <RotateCcw className="ui-icon-xs" aria-hidden="true" />
-                            제외 복원
+                            {pendingMutation?.kind === "proposals:restore" &&
+                            pendingMutation.targetId === item.id ? (
+                              <>
+                                <Loader2
+                                  className="ui-icon-xs ui-spin"
+                                  aria-hidden="true"
+                                />
+                                복원 중...
+                              </>
+                            ) : (
+                              <>
+                                <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+                                제외 복원
+                              </>
+                            )}
                           </Button>
                         ) : (
                           <>
@@ -1063,8 +1130,21 @@ export function Step2ProposalReview({
                               onClick={() => onExcludeProposal(item.id)}
                               data-testid={`proposal-exclude-btn-${item.id}`}
                             >
-                              <EyeOff className="ui-icon-xs" aria-hidden="true" />
-                              제외
+                              {pendingMutation?.kind === "proposals:exclude" &&
+                              pendingMutation.targetId === item.id ? (
+                                <>
+                                  <Loader2
+                                    className="ui-icon-xs ui-spin"
+                                    aria-hidden="true"
+                                  />
+                                  제외 중...
+                                </>
+                              ) : (
+                                <>
+                                  <EyeOff className="ui-icon-xs" aria-hidden="true" />
+                                  제외
+                                </>
+                              )}
                             </Button>
                             {item.status !== "confirmed" ? (
                               <Button
@@ -1075,8 +1155,21 @@ export function Step2ProposalReview({
                                 onClick={() => requestConfirmSingle(item)}
                                 data-testid={`proposal-confirm-btn-${item.id}`}
                               >
-                                <Check className="ui-icon-xs" aria-hidden="true" />
-                                컨펌
+                                {pendingMutation?.kind === "proposals:confirm" &&
+                                pendingMutation.targetId === item.id ? (
+                                  <>
+                                    <Loader2
+                                      className="ui-icon-xs ui-spin"
+                                      aria-hidden="true"
+                                    />
+                                    컨펌 중...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Check className="ui-icon-xs" aria-hidden="true" />
+                                    컨펌
+                                  </>
+                                )}
                               </Button>
                             ) : null}
                           </>
@@ -1126,6 +1219,25 @@ export function Step2ProposalReview({
           }
           bulkRegenerating={bulkRegenerating}
           bulkRegeneratingLabel={bulkRegeneratingLabel}
+          activeBulkAction={
+            pendingMutation?.kind === "proposals:confirm" &&
+            !pendingMutation.targetId
+              ? {
+                  kind: "confirm",
+                  label: pendingMutation.label,
+                  completed: pendingMutation.completed,
+                  total: pendingMutation.total,
+                }
+              : pendingMutation?.kind === "proposals:exclude" &&
+                  !pendingMutation.targetId
+                ? {
+                    kind: "exclude",
+                    label: pendingMutation.label,
+                    completed: pendingMutation.completed,
+                    total: pendingMutation.total,
+                  }
+                : null
+          }
           onBulkExclude={onBulkExclude}
           onClearSelection={onClearSelection}
           busy={busy}

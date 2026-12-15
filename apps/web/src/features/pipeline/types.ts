@@ -340,6 +340,39 @@ export interface PipelineWorkspaceState {
   bannerNotice: WorkspaceBannerNotice | null;
 }
 
+export type PendingMutationKind =
+  | "auth:signin"
+  | "auth:signout"
+  | "rollback:confirm"
+  | "events:confirm"
+  | "events:confirm-all"
+  | "events:exclude"
+  | "events:restore"
+  | "events:edit"
+  | "events:merge"
+  | "events:dissolve"
+  | "events:split"
+  | "events:refresh"
+  | "proposals:confirm"
+  | "proposals:confirm-all"
+  | "proposals:exclude"
+  | "proposals:restore"
+  | "proposals:edit"
+  | "proposals:undo"
+  | "proposals:generate-missing"
+  | "proposals:regenerate-bulk"
+  | "export:create"
+  | "export:download"
+  | "export:delete";
+
+export interface PendingMutationState {
+  kind: PendingMutationKind;
+  label: string;
+  targetId?: string;
+  completed?: number;
+  total?: number;
+}
+
 export interface StepDefinition {
   id: PipelineStepId;
   shortTitle: string;

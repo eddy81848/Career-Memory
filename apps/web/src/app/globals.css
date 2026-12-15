@@ -1106,6 +1106,35 @@ body {
   color: var(--tone-danger-text);
 }
 
+.cm-banner--progress {
+  background: var(--tone-info-bg);
+  border-color: var(--tone-info-border);
+  color: var(--tone-info-text);
+}
+
+.cm-banner__progress-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+}
+
+.cm-banner__progress-track {
+  width: 96px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.16);
+  overflow: hidden;
+}
+
+.cm-banner__progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent, #2563eb);
+  transition: width 160ms ease-out;
+}
+
 .cm-banner__close {
   border: 0;
   background: transparent;

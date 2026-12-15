@@ -1508,11 +1508,55 @@ class HostedApiRuntime:
                         }
 
                     if current_status in ACTIVE_SYNC_RUN_STATUSES:
-                        raise SyncRunApiError(
-                            status_code=409,
-                            code="SYNC_ALREADY_RUNNING",
-                            existing_run_id=run_uuid,
+                        # Allow abandoning a zombie PENDING/RUNNING sync_run whose job already ended
+                        # or whose lease has expired, rather than trapping the user in 409 forever.
+                        cur.execute(
+                            """
+                            SELECT 1
+                            FROM public.jobs j
+                            WHERE j.workspace_id = %s::uuid
+                              AND j.target_sync_run_id = %s::uuid
+                              AND (
+                                  j.status IN ('PENDING', 'RETRY_WAIT')
+                                  OR (j.status = 'RUNNING' AND j.lease_until > now())
+                              )
+                            LIMIT 1
+                            """,
+                            (access.workspace_id, run_uuid),
                         )
+                        if cur.fetchone() is not None:
+                            raise SyncRunApiError(
+                                status_code=409,
+                                code="SYNC_ALREADY_RUNNING",
+                                existing_run_id=run_uuid,
+                            )
+                        next_version = current_version + 1
+                        cur.execute(
+                            """
+                            UPDATE public.sync_runs
+                            SET status = 'FAILED',
+                                import_ready = false,
+                                processing_status = 'NOT_STARTED',
+                                retry_allowed = false,
+                                failure_reason_code = 'LEASE_EXPIRED_BUDGET_EXHAUSTED',
+                                source_drift = false,
+                                is_abandoned = true,
+                                run_version = %s,
+                                last_terminal_transition_at = now(),
+                                updated_at = now()
+                            WHERE workspace_id = %s::uuid
+                              AND id = %s::uuid
+                            """,
+                            (next_version, access.workspace_id, run_uuid),
+                        )
+                        restored = _restore_public_resource_if_verified()
+                        return {
+                            "id": run_uuid,
+                            "status": SyncRunStatus.FAILED.value,
+                            "is_abandoned": True,
+                            "run_version": next_version,
+                            "resource_policy_restored": restored,
+                        }
 
                     if (
                         current_status
@@ -2350,7 +2394,13 @@ def create_hosted_api_app(
             and request.url.path.endswith("/deletion-confirm")
             and response.status_code == 202
         ):
-            ws_id = (request.headers.get("X-Workspace-ID") or "").strip()
+            ws_id = (
+                (request.headers.get("X-Workspace-ID") or "").strip()
+                or str(
+                    getattr(getattr(request.state, "resolved_access", None), "workspace_id", "")
+                    or ""
+                ).strip()
+            )
             if ws_id and isinstance(runtime.wake_notifier, HttpCloudRunWakeNotifier):
                 runtime.wake_notifier.notify_deletion_job_async(workspace_id=ws_id)
         return response

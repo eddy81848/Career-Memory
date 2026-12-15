@@ -3804,6 +3804,54 @@ class PostgresWorkEventMutationService:
                         )
                     invalidated_exports_count = len(cur.fetchall())
 
+                # 5b. Step 1 rollback -> abandon prior terminal SyncRuns (and cancel any zombie
+                # PENDING/RUNNING SyncRuns with no live job lease) so Step 1 re-analysis triggers
+                # a fresh GitHub snapshot collecting all newly merged PRs and commits.
+                if request.target_step == 1:
+                    cur.execute(
+                        """
+                        UPDATE public.sync_runs
+                        SET is_abandoned = true,
+                            retry_allowed = false,
+                            run_version = run_version + 1,
+                            updated_at = %s
+                        WHERE workspace_id = %s::uuid
+                          AND source_resource_id = %s::uuid
+                          AND is_abandoned = false
+                          AND status IN ('SUCCESS', 'PARTIAL', 'PARTIAL_WITH_LIMIT', 'FAILED')
+                        """,
+                        (now, access.workspace_id, res_uuid),
+                    )
+                    cur.execute(
+                        """
+                        UPDATE public.sync_runs sr
+                        SET status = 'CANCELED',
+                            import_ready = false,
+                            processing_status = 'NOT_STARTED',
+                            retry_allowed = false,
+                            failure_reason_code = NULL,
+                            source_drift = false,
+                            is_abandoned = true,
+                            run_version = sr.run_version + 1,
+                            last_terminal_transition_at = %s,
+                            updated_at = %s
+                        WHERE sr.workspace_id = %s::uuid
+                          AND sr.source_resource_id = %s::uuid
+                          AND sr.status IN ('PENDING', 'RUNNING')
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.jobs j
+                              WHERE j.workspace_id = sr.workspace_id
+                                AND j.target_sync_run_id = sr.id
+                                AND (
+                                    j.status IN ('PENDING', 'RETRY_WAIT')
+                                    OR (j.status = 'RUNNING' AND j.lease_until > %s)
+                                )
+                          )
+                        """,
+                        (now, now, access.workspace_id, res_uuid, now),
+                    )
+
                 audit_meta = {
                     "target_step": request.target_step,
                     "idempotency_key": idem_key,

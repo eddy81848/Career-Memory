@@ -1036,4 +1036,291 @@ describe("HostedPipelineAdapter rollback + hard-reload persistence via /auth/pip
     );
     expect(res.lineRange).toBe("전체 2개 섹션 (방안 C 검증)");
   });
+
+  it("deleteProjectRepository sends a valid UUID v4 Idempotency-Key and waits for deletion job completion", async () => {
+    const makeJson = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    const repoId = "44444444-4444-4444-8444-444444444444";
+    const delJobId = "55555555-5555-4555-8555-555555555555";
+    let confirmIdempotencyHeader: string | null = null;
+    let deletionStatusPolls = 0;
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/auth/session")) {
+        return makeJson({
+          authenticated: true,
+          csrf_token: "csrf-del-1",
+          session: {
+            workspace_id: "ws-1",
+            user_id: "usr-1",
+            user_display_name: "Eddy",
+            user_email: "eddy@example.com",
+            github_login: "eddy81848",
+            connected_account_id: "acc-1",
+            default_source_resource_id: repoId,
+            default_confirmed_event_id: null,
+            sample_repositories: [],
+            resources: [
+              {
+                source_resource_id: repoId,
+                source_account_id: "acc-1",
+                provider_resource_id: "1206608785",
+                repository_full_name: "eddy81848/Career-Memory",
+                canonical_url: "https://github.com/eddy81848/Career-Memory",
+                visibility: "PUBLIC",
+                status: "ACTIVE",
+                default_branch: "main",
+                primary_language: "Python",
+                description: null,
+                last_pushed_at: "2026-12-15T00:00:00Z",
+                latest_sync_run_id: null,
+                latest_sync_run_status: null,
+                latest_import_ready: false,
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("/auth/ai-config")) {
+        return makeJson({ configured: false });
+      }
+      if (url.includes("/auth/pipeline-state")) {
+        return makeJson({ active_repo_id: repoId, repos: {}, updated_at: null });
+      }
+      if (url.includes(`/bff/v1/source-resources/${repoId}/deletion-preview`)) {
+        return makeJson({
+          source_resource_id: repoId,
+          repository_full_name: "eddy81848/Career-Memory",
+          resource_version: 3,
+          impact_scope_version: "scope-v3",
+          resource_status: "ACTIVE",
+          confirmation_required: true,
+          impact: {
+            source_objects_count: 100,
+            content_units_count: 150,
+            work_events_count: 50,
+            facts_count: 145,
+            claims_count: 2,
+            exports_count: 2,
+            search_documents_count: 50,
+            active_sync_runs_count: 0,
+            active_jobs_count: 0,
+          },
+          generated_at: "2026-12-15T06:00:00Z",
+        });
+      }
+      if (url.includes(`/bff/v1/source-resources/${repoId}/deletion-confirm`)) {
+        const headers = new Headers(init?.headers);
+        confirmIdempotencyHeader = headers.get("Idempotency-Key");
+        return makeJson(
+          {
+            deletion_job_id: delJobId,
+            source_resource_id: repoId,
+            status: "QUEUED",
+            resource_status: "DELETING",
+            impact_scope_version: "scope-v3",
+            fence_active: true,
+            requested_at: "2026-12-15T06:00:01Z",
+            completed_at: null,
+          },
+          202
+        );
+      }
+      if (url.includes(`/bff/v1/deletion-jobs/${delJobId}`)) {
+        deletionStatusPolls += 1;
+        return makeJson({
+          deletion_job_id: delJobId,
+          source_resource_id: repoId,
+          status: deletionStatusPolls >= 2 ? "SUCCEEDED" : "RUNNING",
+          resource_status: deletionStatusPolls >= 2 ? "DELETED" : "DELETING",
+          impact_scope_version: "scope-v3",
+          fence_active: true,
+          requested_at: "2026-12-15T06:00:01Z",
+          completed_at: deletionStatusPolls >= 2 ? "2026-12-15T06:00:02Z" : null,
+          components: {},
+        });
+      }
+      return makeJson({ items: [], page: { next_cursor: null, has_more: false } });
+    }) as typeof fetch;
+
+    vi.useFakeTimers();
+    try {
+      const adapter = new HostedPipelineAdapter({ mode: "hosted", fetchImpl });
+      await adapter.hydrate();
+
+      const delPromise = adapter.deleteProjectRepository(repoId);
+      await vi.advanceTimersByTimeAsync(1500);
+      const delRes = await delPromise;
+
+      expect(delRes.ok).toBe(true);
+      expect(confirmIdempotencyHeader).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+      );
+      expect(deletionStatusPolls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("runRepositoryImport emits strictly monotonic progress percentages and Korean stage detail across even/odd polls", async () => {
+    const makeJson = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    const repoId = "66666666-6666-4666-8666-666666666666";
+    const runId = "77777777-7777-4777-8777-777777777777";
+    let statusPolls = 0;
+    let progressFetches = 0;
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/auth/session")) {
+        return makeJson({
+          authenticated: true,
+          csrf_token: "csrf-prog-1",
+          session: {
+            workspace_id: "ws-1",
+            user_id: "usr-1",
+            user_display_name: "Eddy",
+            user_email: "eddy@example.com",
+            github_login: "eddy81848",
+            connected_account_id: "acc-1",
+            default_source_resource_id: repoId,
+            default_confirmed_event_id: null,
+            sample_repositories: [],
+            resources: [
+              {
+                source_resource_id: repoId,
+                source_account_id: "acc-1",
+                provider_resource_id: "1206608785",
+                repository_full_name: "eddy81848/Career-Memory",
+                canonical_url: "https://github.com/eddy81848/Career-Memory",
+                visibility: "PUBLIC",
+                status: "ACTIVE",
+                default_branch: "main",
+                primary_language: "Python",
+                description: null,
+                last_pushed_at: "2026-12-15T00:00:00Z",
+                latest_sync_run_id: null,
+                latest_sync_run_status: null,
+                latest_import_ready: false,
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("/auth/ai-config")) {
+        return makeJson({ configured: false });
+      }
+      if (url.includes("/auth/pipeline-state")) {
+        return makeJson({ active_repo_id: repoId, repos: {}, updated_at: null });
+      }
+      if (url.includes("/bff/v1/sync-runs") && method === "POST") {
+        return makeJson(
+          {
+            job_id: "88888888-8888-4888-8888-888888888888",
+            status: "PENDING",
+            target_type: "SYNC_RUN",
+            target_id: runId,
+            status_url: `/v1/sync-runs/${runId}`,
+          },
+          202
+        );
+      }
+      if (url.includes(`/bff/v1/sync-runs/${runId}/progress`)) {
+        progressFetches += 1;
+        // 1st fetch: 10% (PRS), 2nd fetch: 65% (PR_REVIEWS)
+        const pct = progressFetches === 1 ? 10 : 65;
+        const detail =
+          progressFetches === 1
+            ? "PR 목록 수집 중 (page 1)"
+            : "PR 리뷰·코멘트 수집 중 (34/68건)";
+        return makeJson({
+          sync_run_id: runId,
+          status: "RUNNING",
+          overall_percent: pct,
+          current_stage: progressFetches === 1 ? "prs_fetch" : "pr_reviews_fetch",
+          stages: [
+            {
+              key: progressFetches === 1 ? "prs_fetch" : "pr_reviews_fetch",
+              label:
+                progressFetches === 1 ? "PR 스냅샷 수집" : "PR 리뷰·코멘트 수집",
+              status: "in_progress",
+              percent: pct,
+              detail,
+            },
+          ],
+          steps: [],
+        });
+      }
+      if (url.includes(`/bff/v1/sync-runs/${runId}`) && method === "GET") {
+        statusPolls += 1;
+        const done = statusPolls >= 4;
+        return makeJson({
+          status: done ? "SUCCESS" : "RUNNING",
+          run_version: 1,
+          plan_id: "plan-1",
+          import_ready: done,
+          processing_status: done ? "COMPLETE" : "NOT_STARTED",
+          source_drift: false,
+          retry: { allowed: false },
+          has_safe_checkpoint: true,
+        });
+      }
+      if (url.includes("/bff/v1/work-events")) {
+        return makeJson({ items: [], page: { next_cursor: null, has_more: false } });
+      }
+      return makeJson({ ok: true });
+    }) as typeof fetch;
+
+    vi.useFakeTimers();
+    try {
+      const adapter = new HostedPipelineAdapter({ mode: "hosted", fetchImpl });
+      await adapter.hydrate();
+
+      const emittedPercents: number[] = [];
+      const emittedMessages: string[] = [];
+      const importPromise = adapter.runRepositoryImport({
+        repository: {
+          repoId,
+          fullName: "eddy81848/Career-Memory",
+          owner: "eddy81848",
+          name: "Career-Memory",
+          defaultBranch: "main",
+          primaryLanguage: "Python",
+          canonicalUrl: "https://github.com/eddy81848/Career-Memory",
+          lockedAt: "2026-12-15T00:00:00Z",
+        },
+        onProgress: (ev) => {
+          if (typeof ev.percent === "number") {
+            emittedPercents.push(ev.percent);
+          }
+          if (typeof ev.currentMessage === "string") {
+            emittedMessages.push(ev.currentMessage);
+          }
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(15000);
+      const res = await importPromise;
+
+      expect(res.ok).toBe(true);
+      expect(emittedPercents.length).toBeGreaterThanOrEqual(5);
+      // Strictly monotonically non-decreasing across every even & odd poll tick!
+      for (let i = 1; i < emittedPercents.length; i += 1) {
+        expect(emittedPercents[i]).toBeGreaterThanOrEqual(emittedPercents[i - 1]);
+      }
+      expect(
+        emittedMessages.some((m) => m.includes("PR 리뷰·코멘트 수집 중 (34/68건)"))
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

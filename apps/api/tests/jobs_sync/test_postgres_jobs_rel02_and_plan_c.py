@@ -339,6 +339,138 @@ def test_rel02_reclaim_expired_leases_sweeper_moves_retryable_and_exhausted_jobs
     assert by_id[exhausted_id].error_code == "LEASE_EXPIRED_BUDGET_EXHAUSTED"
 
 
+def test_reclaim_expired_leases_fails_exhausted_sync_run_heals_zombies_and_supports_immediate_retry(
+    clean_db: EphemeralPg18Cluster,
+) -> None:
+    access, acc_id, repo_a = seed_workspace_with_repo(clean_db)
+    repo_b = add_repo_to_workspace(
+        clean_db,
+        workspace_id=access.workspace_id,
+        source_account_id=acc_id,
+        repo_name="acme/zombie-heal-repo-b",
+    )
+    t0 = datetime(2026, 10, 5, 11, 45, tzinfo=UTC)
+    service = PostgresSyncRunService(
+        connection_factory=clean_db.api_connection,
+        worker_connection_factory=clean_db.worker_connection,
+        clock=lambda: t0,
+    )
+    runtime = PostgresJobRuntime(connection_factory=clean_db.worker_connection)
+
+    rec_a = service.create_initial_import(
+        access,
+        idempotency_key=str(uuid.uuid4()),
+        request_payload={"source_resource_id": repo_a, "mode": "INITIAL_BACKFILL"},
+    )
+    rec_b = service.create_initial_import(
+        access,
+        idempotency_key=str(uuid.uuid4()),
+        request_payload={"source_resource_id": repo_b, "mode": "INITIAL_BACKFILL"},
+    )
+
+    c1 = runtime.claim_next_job(
+        access.workspace_id, worker_id="w1", lease_duration=timedelta(seconds=10), now=t0
+    )
+    c2 = runtime.claim_next_job(
+        access.workspace_id, worker_id="w2", lease_duration=timedelta(seconds=10), now=t0
+    )
+    assert c1 is not None and c2 is not None
+
+    # Set repo A's RUNNING job max_attempts=1 so first lease expiry exhausts its budget; leave repo B at 3.
+    with clean_db.admin_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE public.jobs SET max_attempts = 1 WHERE target_sync_run_id = %s::uuid",
+                    (rec_a.target_id,),
+                )
+                cur.execute(
+                    "UPDATE public.sync_runs SET status = 'RUNNING' WHERE id IN (%s::uuid, %s::uuid)",
+                    (rec_a.target_id, rec_b.target_id),
+                )
+
+    # Expire both leases and reclaim with immediate_retry=True
+    t_sweep = t0 + timedelta(seconds=20)
+    swept = runtime.reclaim_expired_leases(
+        access.workspace_id,
+        now=t_sweep,
+        backoff_policy=BackoffPolicy(base_seconds=30, multiplier=2, max_seconds=60),
+        immediate_retry=True,
+    )
+    by_run = {j.target_sync_run_id: j for j in swept}
+
+    # Repo A exhausted -> job FAILED_TERMINAL AND sync_run atomically transitioned to FAILED!
+    assert by_run[rec_a.target_id].status == JobStatus.FAILED_TERMINAL
+    with clean_db.admin_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status, failure_reason_code, retry_allowed FROM public.sync_runs WHERE id = %s::uuid",
+                (rec_a.target_id,),
+            )
+            assert cur.fetchone() == ("FAILED", "LEASE_EXPIRED_BUDGET_EXHAUSTED", False)
+
+    # Repo B retryable -> RETRY_WAIT with next_run_at == t_sweep (immediately claimable)
+    job_b = by_run[rec_b.target_id]
+    assert job_b.status == JobStatus.RETRY_WAIT
+    assert job_b.next_run_at == t_sweep
+
+    # Claim Repo B immediately at t_sweep and test cooperative yield_job_slice
+    c_b = runtime.claim_next_job(
+        access.workspace_id, worker_id="w3", lease_duration=timedelta(seconds=30), now=t_sweep
+    )
+    assert c_b is not None and c_b.job.id == job_b.id
+    yielded = runtime.yield_job_slice(
+        access.workspace_id,
+        job_id=c_b.job.id,
+        lease_token=c_b.lease_token,
+        now=t_sweep + timedelta(seconds=5),
+    )
+    assert yielded.status == JobStatus.RETRY_WAIT
+    assert yielded.next_run_at == t_sweep + timedelta(seconds=5)
+    assert yielded.max_attempts == 4
+    assert yielded.attempt == c_b.job.attempt
+
+    # Claim Repo B once more and force job directly to FAILED_TERMINAL (leaving sync_run RUNNING)
+    # to simulate a pre-existing zombie RUNNING sync_run -> reclaim_expired_leases self-heals it!
+    c_b2 = runtime.claim_next_job(
+        access.workspace_id,
+        worker_id="w4",
+        lease_duration=timedelta(seconds=30),
+        now=t_sweep + timedelta(seconds=6),
+    )
+    assert c_b2 is not None and c_b2.job.id == job_b.id
+    with clean_db.admin_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE public.jobs
+                    SET status = 'FAILED_TERMINAL',
+                        error_class = 'POISON_BUDGET_EXHAUSTED',
+                        error_code = 'LEASE_EXPIRED_BUDGET_EXHAUSTED',
+                        lease_owner = NULL,
+                        lease_token = NULL,
+                        lease_until = NULL,
+                        completed_at = %s
+                    WHERE id = %s::uuid
+                    """,
+                    (t_sweep + timedelta(seconds=10), job_b.id),
+                )
+
+    runtime.reclaim_expired_leases(
+        access.workspace_id,
+        now=t_sweep + timedelta(seconds=15),
+        immediate_retry=True,
+    )
+    with clean_db.admin_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status, failure_reason_code, retry_allowed FROM public.sync_runs WHERE id = %s::uuid",
+                (rec_b.target_id,),
+            )
+            assert cur.fetchone() == ("FAILED", "LEASE_EXPIRED_BUDGET_EXHAUSTED", False)
+
+
 def test_rel02_manual_replay_preserves_parent_lineage_and_single_logical_effect(
     clean_db: EphemeralPg18Cluster,
 ) -> None:

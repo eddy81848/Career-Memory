@@ -17,6 +17,7 @@ Verifies:
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -172,6 +173,7 @@ def _build_stack(
     fixture: OfflineGitHubRepoFixture,
     *,
     lifecycle_hook: Any = None,
+    orchestrator_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     secret_store = InMemorySecretStore()
     access, connect_service, resource_id = _seed_connected_workspace_and_repo(
@@ -197,6 +199,7 @@ def _build_stack(
         github_connect_service=connect_service,
         lifecycle_hook=lifecycle_hook,
         clock=lambda: _FIXED_NOW,
+        **(orchestrator_kwargs or {}),
     )
     derived_processor = DerivedUnitIngestionProcessor(
         worker_connection_factory=cluster.worker_connection,
@@ -1127,3 +1130,135 @@ def test_derived_units_projects_blocked_source_and_blocked_policy_preserving_suc
     assert st_b.status is SyncRunStatus.SUCCESS
     assert st_b.import_ready is True
     assert st_b.processing_status is ProcessingStatus.BLOCKED_POLICY
+
+
+# =============================================================================
+# 6. Batched/Concurrent Backfill & Cooperative Slice Handoff Convergence
+# =============================================================================
+@pytest.mark.postgres
+def test_batched_concurrent_backfill_and_cooperative_slice_handoff_converge_to_identical_snapshot(
+    pg_cluster: EphemeralBackfillPg18Cluster,
+) -> None:
+    domain_keys = (
+        "sync_run",
+        "source_objects",
+        "source_object_revisions",
+        "sync_commit_pr_associations",
+        "sync_item_outcomes",
+        "work_events",
+        "event_memberships",
+        "import_ready_outbox",
+        "content_units",
+    )
+
+    # 1. Baseline sequential run (pr_reviews_batch_size=1, github_concurrency=1)
+    fixture_seq = OfflineGitHubRepoFixture.build_standard_multipage()
+    stack_seq = _build_stack(pg_cluster, fixture_seq)
+    access_seq: WorkspaceAccessContext = stack_seq["access"]
+    rec_seq = stack_seq["sync_runs_service"].create_initial_import(
+        access_seq,
+        idempotency_key=str(uuid.uuid4()),
+        request_payload={"source_resource_id": stack_seq["resource_id"], "mode": "INITIAL_BACKFILL"},
+    )
+    step_seq = stack_seq["worker"].claim_and_execute_next(
+        access_seq.workspace_id,
+        worker_id="w-seq",
+        access=access_seq,
+        now=_FIXED_NOW,
+    )
+    assert step_seq is not None and step_seq.execution.status is SyncRunStatus.SUCCESS
+    snap_seq = _extract_logical_db_snapshot(pg_cluster, access_seq.workspace_id, rec_seq.target_id)
+    _assert_zero_canary_raw_text_in_db(pg_cluster)
+
+    # 2. Fast batched + concurrent run (pr_reviews_batch_size=2, github_concurrency=3)
+    pg_cluster.truncate_all()
+    fixture_fast = OfflineGitHubRepoFixture.build_standard_multipage()
+    stack_fast = _build_stack(
+        pg_cluster,
+        fixture_fast,
+        orchestrator_kwargs={
+            "pr_reviews_batch_size": 2,
+            "github_concurrency": 3,
+            "max_pr_enrichment_seconds": 10.0,
+        },
+    )
+    access_fast: WorkspaceAccessContext = stack_fast["access"]
+    rec_fast = stack_fast["sync_runs_service"].create_initial_import(
+        access_fast,
+        idempotency_key=str(uuid.uuid4()),
+        request_payload={"source_resource_id": stack_fast["resource_id"], "mode": "INITIAL_BACKFILL"},
+    )
+    step_fast = stack_fast["worker"].claim_and_execute_next(
+        access_fast.workspace_id,
+        worker_id="w-fast",
+        access=access_fast,
+        now=_FIXED_NOW,
+    )
+    assert step_fast is not None and step_fast.execution.status is SyncRunStatus.SUCCESS
+    assert step_fast.execution.slice_yielded is False
+    snap_fast = _extract_logical_db_snapshot(pg_cluster, access_fast.workspace_id, rec_fast.target_id)
+    _assert_zero_canary_raw_text_in_db(pg_cluster)
+    for k in domain_keys:
+        assert snap_fast[k] == snap_seq[k], f"Batched/concurrent backfill diverged on {k!r}"
+
+    # 3. Cooperative slice handoff: soft deadline already elapsed -> yields cleanly to RETRY_WAIT
+    #    without failing sync_run or burning retry budget, then resumes and converges identically!
+    pg_cluster.truncate_all()
+    fixture_slice = OfflineGitHubRepoFixture.build_standard_multipage()
+    stack_slice = _build_stack(
+        pg_cluster,
+        fixture_slice,
+        orchestrator_kwargs={
+            "pr_reviews_batch_size": 2,
+            "github_concurrency": 3,
+            "max_pr_enrichment_seconds": 10.0,
+        },
+    )
+    access_slice: WorkspaceAccessContext = stack_slice["access"]
+    rec_slice = stack_slice["sync_runs_service"].create_initial_import(
+        access_slice,
+        idempotency_key=str(uuid.uuid4()),
+        request_payload={"source_resource_id": stack_slice["resource_id"], "mode": "INITIAL_BACKFILL"},
+    )
+    step_yield = stack_slice["worker"].claim_and_execute_next(
+        access_slice.workspace_id,
+        worker_id="w-slice-1",
+        access=access_slice,
+        now=_FIXED_NOW,
+        slice_deadline_monotonic=time.monotonic() - 1.0,
+    )
+    assert step_yield is not None
+    assert step_yield.execution.slice_yielded is True
+    assert step_yield.execution.status is SyncRunStatus.RUNNING
+    assert step_yield.job_final_status is JobStatus.RETRY_WAIT
+    with pg_cluster.admin_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status, next_run_at, max_attempts FROM public.jobs WHERE id = %s::uuid",
+                (step_yield.claimed_job.job.id,),
+            )
+            j_status, j_next_run, j_max_att = cur.fetchone()  # type: ignore[misc]
+            assert j_status == "RETRY_WAIT"
+            assert j_next_run <= _FIXED_NOW
+            assert j_max_att == 4
+    st_mid = stack_slice["sync_runs_service"].get_status(access_slice, run_id=rec_slice.target_id)
+    assert st_mid.status is SyncRunStatus.RUNNING
+
+    # Next slice picks up immediately from checkpoint without deadline and completes to SUCCESS
+    step_resume = stack_slice["worker"].claim_and_execute_next(
+        access_slice.workspace_id,
+        worker_id="w-slice-2",
+        access=access_slice,
+        now=_FIXED_NOW,
+        slice_deadline_monotonic=None,
+    )
+    assert step_resume is not None
+    assert step_resume.execution.slice_yielded is False
+    assert step_resume.execution.status is SyncRunStatus.SUCCESS
+    assert step_resume.job_final_status is JobStatus.SUCCEEDED
+    snap_slice = _extract_logical_db_snapshot(
+        pg_cluster, access_slice.workspace_id, rec_slice.target_id
+    )
+    _assert_zero_canary_raw_text_in_db(pg_cluster)
+    for k in domain_keys:
+        assert snap_slice[k] == snap_seq[k], f"Cooperative slice handoff diverged on {k!r}"

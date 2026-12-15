@@ -2647,6 +2647,11 @@
             "default": null,
             "title": "Html Url"
           },
+          "is_merge_commit": {
+            "default": false,
+            "title": "Is Merge Commit",
+            "type": "boolean"
+          },
           "object_type": {
             "$ref": "#/components/schemas/SourceObjectType"
           },

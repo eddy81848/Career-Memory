@@ -169,6 +169,7 @@ export interface EvidenceMembershipItem {
   content_unit_id?: string | null;
   content_unit_ids?: string[] | null;
   occurred_at?: string | null;
+  is_merge_commit?: boolean;
 }
 
 export interface ContextRelationItem {

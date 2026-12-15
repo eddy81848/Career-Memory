@@ -160,6 +160,7 @@ function formatEvidenceItemLabel(em: {
   object_type: string;
   provider_object_id: string;
   title: string;
+  is_merge_commit?: boolean;
 }): string {
   const rawType = (em.object_type || "").toUpperCase();
   const pid = (em.provider_object_id || "").trim();
@@ -175,6 +176,9 @@ function formatEvidenceItemLabel(em: {
   }
   if (rawType === "COMMIT") {
     const shortSha = pid.length > 10 ? pid.slice(0, 7) : pid;
+    if (em.is_merge_commit) {
+      return isRawGenerated ? `Merge ${shortSha}` : `Merge ${shortSha} · ${title}`;
+    }
     return isRawGenerated ? `Commit ${shortSha}` : `${shortSha} · ${title}`;
   }
   return isRawGenerated ? `${rawType} ${pid}` : `[${rawType}] ${title}`;
@@ -1363,7 +1367,17 @@ export function Step2EventCuration({
                             (isComposite
                               ? ev.composite_summary?.merge_reason ??
                                 `${ev.composite_summary?.member_count ?? 2}개 작업이 하나의 논리적 Work Event로 통합되었습니다.`
-                              : `${anchorLabel} · 확인된 근거 ${ev.evidence_count}건`)}
+                              : [
+                                  anchorLabel,
+                                  !isDirect &&
+                                  typeof ev.activity_summary?.commit_count === "number" &&
+                                  ev.activity_summary.commit_count > 0
+                                    ? `커밋 ${ev.activity_summary.commit_count}개`
+                                    : null,
+                                  `확인된 근거 ${ev.evidence_count}건`,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · "))}
                         </p>
                         {(() => {
                           const previewSubjects = (
@@ -1543,9 +1557,54 @@ export function Step2EventCuration({
                             {!detail.composite_details ||
                             detail.evidence_memberships.length > 0 ? (
                               <div className="cm-event-detail-section">
-                                <h4>
-                                  MUST_LINK 핵심 근거 ({detail.evidence_memberships.length}건)
-                                </h4>
+                                {(() => {
+                                  const prCommitMembers = detail.evidence_memberships.filter(
+                                    (m) => m.object_type === "COMMIT" && !m.is_merge_commit
+                                  ).length;
+                                  const mergeCommitMembers = detail.evidence_memberships.filter(
+                                    (m) => m.object_type === "COMMIT" && Boolean(m.is_merge_commit)
+                                  ).length;
+                                  const reportedPrCommits =
+                                    detail.activity_summary?.commit_count ??
+                                    ev.activity_summary?.commit_count ??
+                                    null;
+                                  let commitBreakdown = "";
+                                  if (detail.anchor_mode === "DIRECT_COMMIT") {
+                                    if (prCommitMembers > 0) {
+                                      commitBreakdown = ` · 직접 커밋 ${prCommitMembers}개`;
+                                    }
+                                  } else if (mergeCommitMembers > 0) {
+                                    const workCount =
+                                      reportedPrCommits !== null && reportedPrCommits > 0
+                                        ? reportedPrCommits
+                                        : prCommitMembers;
+                                    commitBreakdown =
+                                      workCount > 0
+                                        ? ` · PR 커밋 ${workCount}개 + 머지 커밋 ${mergeCommitMembers}개`
+                                        : ` · 머지 커밋 ${mergeCommitMembers}개`;
+                                  } else if (
+                                    reportedPrCommits !== null &&
+                                    reportedPrCommits > prCommitMembers &&
+                                    prCommitMembers > 0
+                                  ) {
+                                    commitBreakdown = ` · PR 커밋 ${reportedPrCommits}개 → 스쿼시 병합 커밋 ${prCommitMembers}개`;
+                                  } else if (
+                                    prCommitMembers > 0 ||
+                                    (reportedPrCommits !== null && reportedPrCommits > 0)
+                                  ) {
+                                    const count =
+                                      reportedPrCommits !== null && reportedPrCommits > 0
+                                        ? reportedPrCommits
+                                        : prCommitMembers;
+                                    commitBreakdown = ` · PR 커밋 ${count}개`;
+                                  }
+                                  return (
+                                    <h4 data-testid={`event-evidence-heading-${ev.event_id}`}>
+                                      MUST_LINK 핵심 근거 ({detail.evidence_memberships.length}건
+                                      {commitBreakdown})
+                                    </h4>
+                                  );
+                                })()}
                                 {detail.evidence_memberships.length === 0 ? (
                                   <p className="cm-muted">연결된 MUST_LINK 항목이 없습니다.</p>
                                 ) : (
@@ -1553,6 +1612,11 @@ export function Step2EventCuration({
                                     {detail.evidence_memberships.map((em) => {
                                       const formattedSub = formatEvidenceSubtitle(em.subtitle);
                                       const emUrl = sanitizeGithubActivityUrl(em.html_url);
+                                      const badgeLabel = em.is_merge_commit
+                                        ? "MERGE"
+                                        : em.object_type === "PULL_REQUEST"
+                                          ? "PR"
+                                          : em.object_type;
                                       return (
                                         <li
                                           key={em.membership_id}
@@ -1560,10 +1624,11 @@ export function Step2EventCuration({
                                           data-testid={`event-evidence-item-${em.source_object_id}`}
                                         >
                                           <div className="cm-event-evidence-row__main">
-                                            <Badge tone="success" className="mono">
-                                              {em.object_type === "PULL_REQUEST"
-                                                ? "PR"
-                                                : em.object_type}
+                                            <Badge
+                                              tone={em.is_merge_commit ? "neutral" : "success"}
+                                              className="mono"
+                                            >
+                                              {badgeLabel}
                                             </Badge>
                                             <span className="cm-event-evidence-row__title">
                                               {formatEvidenceItemLabel(em)}
@@ -2394,9 +2459,26 @@ export function Step2EventCuration({
                             >
                               <span
                                 className="mono"
-                                style={{ flex: "1 1 220px", fontSize: "0.84rem" }}
+                                style={{
+                                  flex: "1 1 220px",
+                                  fontSize: "0.84rem",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "0.4rem",
+                                  flexWrap: "wrap",
+                                }}
                               >
-                                {formatEvidenceItemLabel(em)}
+                                <Badge
+                                  tone={em.is_merge_commit ? "neutral" : "success"}
+                                  className="mono"
+                                >
+                                  {em.is_merge_commit
+                                    ? "MERGE"
+                                    : em.object_type === "PULL_REQUEST"
+                                      ? "PR"
+                                      : em.object_type}
+                                </Badge>
+                                <span>{formatEvidenceItemLabel(em)}</span>
                               </span>
                               <div
                                 className="cm-inline-actions"

@@ -45,6 +45,9 @@ from career_memory_api.event_candidates.summary_builder import (
     SUMMARY_METADATA_VERSION,
     build_direct_commit_summary_metadata,
     build_pr_summary_metadata,
+    is_merge_pr_commit_subject,
+    is_redundant_pr_merge_commit,
+    normalize_commit_sha_for_match,
 )
 from career_memory_api.github_provider.import_client import HttpGitHubImportClient
 from career_memory_api.github_provider.models import (
@@ -401,14 +404,16 @@ class EventSummaryBackfillEnricher:
                     else:
                         files_deferred_by_budget = True
 
-                resolved_commit_subjects: list[str] = list(cand.commit_subjects)
+                resolved_commit_subjects: list[str] = [
+                    s for s in cand.commit_subjects if not is_merge_pr_commit_subject(s)
+                ]
                 if not resolved_commit_subjects:
                     raw_existing_subjects = cand.current_summary_meta.get("commit_subjects")
                     if isinstance(raw_existing_subjects, list):
                         resolved_commit_subjects = [
                             s
                             for s in (sanitize_single_line_title(x) for x in raw_existing_subjects)
-                            if s
+                            if s and not is_merge_pr_commit_subject(s)
                         ][:5]
                 known_commit_count = _optional_int(merged_source_meta.get("commit_count"))
                 needs_commits = (
@@ -440,7 +445,7 @@ class EventSummaryBackfillEnricher:
                                     for s in (
                                         sanitize_single_line_title(x) for x in fetched_subjects
                                     )
-                                    if s
+                                    if s and not is_merge_pr_commit_subject(s)
                                 ][:5]
                         except GitHubProviderError as exc:
                             if exc.code is GitHubErrorCode.RATE_LIMITED:
@@ -818,9 +823,13 @@ class EventSummaryBackfillEnricher:
                             em.event_id::text,
                             em.relation_type,
                             em.source_object_id::text,
+                            so.provider_object_id,
                             rev.normalized_metadata,
                             rev.provider_updated_at
                         FROM public.event_memberships em
+                        INNER JOIN public.source_objects so
+                          ON so.workspace_id = em.workspace_id
+                         AND so.id = em.source_object_id
                         LEFT JOIN LATERAL (
                             SELECT r.normalized_metadata, r.provider_updated_at
                             FROM public.source_object_revisions r
@@ -837,7 +846,24 @@ class EventSummaryBackfillEnricher:
                         """,
                         (ws_uuid, event_ids),
                     )
+                    pr_ctx_by_event: dict[str, tuple[str, str, int | None]] = {}
+                    for r in filtered_rows:
+                        ev_key = str(r[0])
+                        cur_meta = dict(r[3] or {})
+                        rev_meta = dict(r[10] or {})
+                        pr_ctx_by_event[ev_key] = (
+                            normalize_commit_sha_for_match(
+                                rev_meta.get("merge_commit_sha") or cur_meta.get("merge_commit_sha")
+                            ),
+                            normalize_commit_sha_for_match(
+                                rev_meta.get("head_sha") or cur_meta.get("head_sha")
+                            ),
+                            _optional_int(rev_meta.get("commit_count"))
+                            or _optional_int(cur_meta.get("commit_count")),
+                        )
+
                     commit_ts_by_event: dict[str, list[datetime]] = {}
+                    raw_commits_by_event: dict[str, list[tuple[str, str | None, int | None]]] = {}
                     commit_subjects_by_event: dict[str, list[str]] = {}
                     commit_count_by_event: dict[str, int] = {}
                     issue_count_by_event: dict[str, int] = {}
@@ -846,21 +872,23 @@ class EventSummaryBackfillEnricher:
                     }
                     all_obj_ids: set[str] = {str(r[4]) for r in filtered_rows}
 
-                    for ev_id, rel_type, so_id, m_meta, m_upd in cur.fetchall():
+                    for ev_id, rel_type, so_id, so_pid, m_meta, m_upd in cur.fetchall():
                         ev_str = str(ev_id)
                         so_str = str(so_id)
                         if rel_type == "PR_COMMIT":
-                            commit_count_by_event[ev_str] = commit_count_by_event.get(ev_str, 0) + 1
                             obj_ids_by_event.setdefault(ev_str, set()).add(so_str)
                             all_obj_ids.add(so_str)
                             meta_dict = dict(m_meta or {})
+                            c_sha = normalize_commit_sha_for_match(
+                                meta_dict.get("head_sha") or so_pid
+                            )
                             subj = sanitize_single_line_title(
                                 meta_dict.get("subject") or meta_dict.get("title")
                             )
-                            if subj:
-                                sub_list = commit_subjects_by_event.setdefault(ev_str, [])
-                                if subj not in sub_list and len(sub_list) < 5:
-                                    sub_list.append(subj)
+                            c_parent_count = _optional_int(meta_dict.get("parent_count"))
+                            raw_commits_by_event.setdefault(ev_str, []).append(
+                                (c_sha, subj, c_parent_count)
+                            )
                             ts = (
                                 _parse_iso_ts(meta_dict.get("committed_at"))
                                 or _parse_iso_ts(meta_dict.get("updated_at"))
@@ -871,6 +899,30 @@ class EventSummaryBackfillEnricher:
                                 commit_ts_by_event.setdefault(ev_str, []).append(ts)
                         elif rel_type == "ISSUE_REFERENCE":
                             issue_count_by_event[ev_str] = issue_count_by_event.get(ev_str, 0) + 1
+
+                    for ev_str, commit_entries in raw_commits_by_event.items():
+                        pr_merge_sha, pr_head_sha, reported_commits = pr_ctx_by_event.get(
+                            ev_str, ("", "", None)
+                        )
+                        all_shas = [entry[0] for entry in commit_entries if entry[0]]
+                        non_merge_cnt = 0
+                        for c_sha, subj, c_parent_count in commit_entries:
+                            if is_redundant_pr_merge_commit(
+                                commit_sha=c_sha,
+                                commit_subject=subj,
+                                pr_merge_sha=pr_merge_sha,
+                                pr_head_sha=pr_head_sha,
+                                all_pr_commit_shas=all_shas,
+                                commit_parent_count=c_parent_count,
+                                reported_pr_commit_count=reported_commits,
+                            ):
+                                continue
+                            non_merge_cnt += 1
+                            if subj:
+                                sub_list = commit_subjects_by_event.setdefault(ev_str, [])
+                                if subj not in sub_list and len(sub_list) < 5:
+                                    sub_list.append(subj)
+                        commit_count_by_event[ev_str] = non_merge_cnt
 
                     # Load any content_units anchor file_paths for these source objects
                     unit_paths_by_obj: dict[str, list[str]] = {}

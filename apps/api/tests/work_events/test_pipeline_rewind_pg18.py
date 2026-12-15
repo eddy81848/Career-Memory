@@ -25,6 +25,7 @@ from career_memory_api.schema_contracts.enums import (
     WorkEventStatus,
 )
 from career_memory_api.search import PostgresSearchIndexer
+from career_memory_api.sync_runs import PostgresSyncRunService, SyncRunApiError
 from career_memory_api.work_events import (
     ConfirmWorkEventRequest,
     EditWorkEventRequest,
@@ -1040,3 +1041,75 @@ def test_merge_commit_pr_and_squash_pr_commit_counts_and_is_merge_commit_pg18(
     assert d55.activity_summary.commit_count == 1
     assert d55.activity_summary.summary_line == "PR #55 · 커밋 1개"
     assert d55.activity_summary.commit_subjects == ["fix(ci): pin action sha"]
+
+
+def test_step1_rewind_abandons_completed_sync_runs_allowing_fresh_resync_pg18(
+    pg18_cluster: EphemeralBackfillPg18Cluster,
+) -> None:
+    """Rewinding to Step 1 abandons prior terminal SyncRuns so re-analyzing fetches latest PRs."""
+    now = datetime(2026, 12, 15, 6, 0, 0, tzinfo=UTC)
+    seed = seed_workspace_repo_and_sync_run(pg18_cluster, default_branch="main")
+    ws_id = seed["workspace_id"]
+    res_id = seed["source_resource_id"]
+    old_run_id = seed["sync_run_id"]
+    access = _access_for(seed)
+
+    # Mark seeded sync_run as completed SUCCESS (simulating prior 44-PR import)
+    with pg18_cluster.admin_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE public.sync_runs
+                    SET status = 'SUCCESS',
+                        import_ready = true,
+                        processing_status = 'COMPLETE',
+                        is_abandoned = false,
+                        retry_allowed = false,
+                        updated_at = %s
+                    WHERE workspace_id = %s::uuid
+                      AND id = %s::uuid
+                    """,
+                    (now, ws_id, old_run_id),
+                )
+
+    sync_svc = PostgresSyncRunService(
+        connection_factory=pg18_cluster.api_connection,
+        worker_connection_factory=pg18_cluster.worker_connection,
+        clock=lambda: now,
+    )
+    # Before Step 1 rewind, creating a new initial import is rejected with 409
+    with pytest.raises(SyncRunApiError) as exc_info:
+        sync_svc.create_initial_import(
+            access,
+            idempotency_key=str(uuid.uuid4()),
+            request_payload={"source_resource_id": res_id, "mode": "INITIAL_BACKFILL"},
+        )
+    assert exc_info.value.status_code == 409
+
+    # Rewind to Step 1 -> abandons old SUCCESS run so fresh backfill can collect newer PRs
+    mut_svc = PostgresWorkEventMutationService(
+        api_connection_factory=pg18_cluster.api_connection,
+        search_indexer=PostgresSearchIndexer(connection_factory=pg18_cluster.api_connection),
+    )
+    mut_svc.rewind_pipeline(
+        access,
+        request=RewindPipelineRequest(source_resource_id=res_id, target_step=1),
+        idempotency_key_header=f"rewind-step1-resync-{uuid.uuid4()}",
+    )
+
+    with pg18_cluster.admin_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT is_abandoned, retry_allowed FROM public.sync_runs WHERE id = %s::uuid",
+                (old_run_id,),
+            )
+            assert cur.fetchone() == (True, False)
+
+    # Fresh POST /v1/sync-runs now succeeds with a brand-new SyncRun ID!
+    fresh = sync_svc.create_initial_import(
+        access,
+        idempotency_key=str(uuid.uuid4()),
+        request_payload={"source_resource_id": res_id, "mode": "INITIAL_BACKFILL"},
+    )
+    assert fresh.target_id != old_run_id

@@ -1035,6 +1035,33 @@ def _stream_stage_progress(
     if has_any_cp or active_stream in primary_stream_names:
         est_hint = job_checkpoint.get("estimated_total_pages")
         if p_done and not s_done:
+            sec_meta = (
+                secondary_cp.get("cursor_metadata")
+                if secondary_cp and isinstance(secondary_cp.get("cursor_metadata"), dict)
+                else {}
+            )
+            pri_meta = (
+                primary_cp.get("cursor_metadata")
+                if primary_cp and isinstance(primary_cp.get("cursor_metadata"), dict)
+                else {}
+            )
+            pr_next = sec_meta.get("pr_review_next") if isinstance(sec_meta, dict) else None
+            cues_list = pri_meta.get("merged_pr_cues") if isinstance(pri_meta, dict) else None
+            total_prs = (
+                int(pr_next["total_prs"])
+                if isinstance(pr_next, dict) and isinstance(pr_next.get("total_prs"), int) and pr_next["total_prs"] > 0
+                else (len(cues_list) if isinstance(cues_list, list) and len(cues_list) > 0 else 0)
+            )
+            if isinstance(pr_next, dict) and isinstance(pr_next.get("pr_idx"), int) and total_prs > 0:
+                pr_done_cnt = min(total_prs, max(0, int(pr_next["pr_idx"])))
+                pct = min(95, max(50, 50 + int(round((pr_done_cnt * 45.0) / total_prs))))
+                return (
+                    "in_progress",
+                    pct,
+                    pr_done_cnt,
+                    total_prs,
+                    f"PR 리뷰·코멘트 수집 중 ({pr_done_cnt}/{total_prs}건)",
+                )
             completed_units = max(1, p_pages + s_pages)
             est_total = max(completed_units + 1, p_pages * 2)
             pct = min(95, max(50, int(round((completed_units * 100.0) / est_total))))

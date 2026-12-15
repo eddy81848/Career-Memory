@@ -24,6 +24,7 @@ import {
   type HostedBackendSession,
 } from "@/adapters/hosted-bff-client";
 import type { ImportServiceAdapter } from "@/adapters/import-service-adapter";
+import { generateUuidV4 } from "@/adapters/synthetic-http-transport";
 import {
   createLiveClaimReviewTransport,
   createLiveEventReviewTransport,
@@ -58,7 +59,10 @@ import type {
   WorkEventDetailResponse,
   WorkEventSummaryItem,
 } from "@/domain/event-review-models";
-import type { PublicRepositoryOption } from "@/domain/view-models";
+import type {
+  ImportRunProgressSnapshot,
+  PublicRepositoryOption,
+} from "@/domain/view-models";
 import {
   createDefaultGenerationLogs,
   createDefaultImportLogs,
@@ -1885,7 +1889,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       expected_resource_version: preview.data.resource_version,
       expected_impact_scope_version: preview.data.impact_scope_version,
       acknowledge_irreversible_purge: true,
-      idempotency_key: `hub-delete-${repoId}-${Date.now()}`,
+      idempotency_key: generateUuidV4(),
     });
     if (!confirm.ok) {
       return { ok: false, error: confirm.error.message };
@@ -1897,11 +1901,28 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     this.maxClaimTsByRepo.delete(repoId);
     this.maxExportTsByRepo.delete(repoId);
 
+    // Wait briefly (best-effort, <= ~4.5s) for cm-worker 5-component purge to reach SUCCEEDED
+    // so immediately re-adding the same GitHub repository in Step 1 starts clean from scratch.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const statusRes = await this.memoryOpsAdapter
+        .getDeletionJobStatus(confirm.data.deletion_job_id)
+        .catch(() => null);
+      if (
+        statusRes &&
+        statusRes.ok &&
+        (statusRes.data.status === "SUCCEEDED" ||
+          statusRes.data.status === "PARTIAL" ||
+          statusRes.data.status === "FAILED")
+      ) {
+        break;
+      }
+      if (attempt < 4) {
+        await new Promise((resolve) => setTimeout(resolve, 900));
+      }
+    }
+
     await this.syncPipelineState({ deleteRepoId: repoId });
-    void this.memoryOpsAdapter
-      .getDeletionJobStatus(confirm.data.deletion_job_id)
-      .catch(() => undefined);
-    void this.importAdapter
+    await this.importAdapter
       ?.bootstrapSession({ skipRecoverLatestRun: true })
       .catch(() => undefined);
 
@@ -2849,9 +2870,13 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       }
     }
 
-    // Adaptive polling keeping request rate well below EdgeGuard 60 req/min limit (<25 req/min)
-    const maxPolls = 40;
+    // Adaptive polling keeping request rate well below EdgeGuard 60 req/min limit (<25 req/min).
+    // Preserves last known backend progress snapshot and enforces strict monotonicity so the
+    // progress bar never oscillates backwards between even/odd poll ticks.
+    const maxPolls = 90;
     let consecutivePollErrors = 0;
+    let lastSnap: ImportRunProgressSnapshot | null = null;
+    let lastReportedPercent = 18;
     for (let pollCount = 0; pollCount < maxPolls; pollCount++) {
       if (options.signal?.aborted) {
         return {
@@ -2868,23 +2893,37 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         break;
       }
 
-      let snap = null;
       if (pollCount === 0 || pollCount % 2 === 0) {
-        snap =
+        const fetchedSnap =
           (await this.importAdapter.getImportRunProgress?.(activeRun.runId)) ??
           null;
+        if (fetchedSnap) {
+          lastSnap = fetchedSnap;
+        }
       }
-      const pct = Math.max(
-        20,
-        Math.min(82, Math.round((snap?.overallPercent ?? 25 + pollCount * 3) * 0.82))
+      const rawPct =
+        lastSnap && typeof lastSnap.overallPercent === "number"
+          ? Math.max(20, Math.min(86, Math.round(lastSnap.overallPercent * 0.86)))
+          : Math.min(24, 18 + Math.floor(pollCount / 2));
+      const pct = Math.max(lastReportedPercent, rawPct);
+      lastReportedPercent = pct;
+
+      const activeStage = lastSnap?.stages?.find(
+        (st) => st.status === "active"
       );
+      const stageMessage = activeStage
+        ? [activeStage.label, activeStage.detail].filter(Boolean).join(" · ")
+        : lastSnap?.currentStage &&
+            !/^[a-z0-9_]+$/.test(String(lastSnap.currentStage))
+          ? String(lastSnap.currentStage)
+          : "GitHub 공개 PR · 커밋 스냅샷을 수집 중입니다...";
+
       options.onProgress({
         stageMode: "import",
         syncRunId: activeRun.runId,
         percent: pct,
-        currentMessage:
-          snap?.currentStage ?? "GitHub 공개 PR · 커밋 스냅샷을 수집 중입니다...",
-        logs: markLog(0, "running"),
+        currentMessage: stageMessage,
+        logs: markLog(0, "running", stageMessage),
       });
 
       const delayMs = pollCount < 3 ? 1400 : pollCount < 10 ? 2200 : 3000;
@@ -2967,7 +3006,10 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         logs: markLog(0, "failed", errMsg),
         errorCode: activeRun.error?.code ?? "IMPORT_FAILED",
         errorMessage: errMsg,
-        retryable: activeRun.retryPolicy.allowed,
+        retryable:
+          activeRun.retryPolicy.allowed ||
+          (activeRun.status !== "permission_revoked" &&
+            Boolean(this.importAdapter.abandonImportRun)),
       };
     }
 

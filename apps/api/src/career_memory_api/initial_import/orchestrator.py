@@ -14,6 +14,7 @@ import json
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -359,6 +360,7 @@ class InitialBackfillExecutionResult:
     pages_committed_this_attempt: int = 0
     frozen_plan_fingerprint: str | None = None
     diagnostic_message: str | None = None
+    slice_yielded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +426,9 @@ class InitialBackfillOrchestrator:
         association_classifier: CommitPrAssociationClassifier | None = None,
         clock: Callable[[], datetime] | None = None,
         max_pr_detail_enrichments: int = DEFAULT_MAX_PR_DETAIL_ENRICHMENTS_PER_RUN,
+        max_pr_enrichment_seconds: float | None = None,
+        pr_reviews_batch_size: int = 1,
+        github_concurrency: int = 1,
     ) -> None:
         self._worker_connection_factory = worker_connection_factory
         self._github_client = github_client
@@ -439,6 +444,13 @@ class InitialBackfillOrchestrator:
         self._completion_gate = completion_gate or CompletionGateEvaluator()
         self._association_classifier = association_classifier or CommitPrAssociationClassifier()
         self._max_pr_detail_enrichments = max(0, int(max_pr_detail_enrichments))
+        self._max_pr_enrichment_seconds = (
+            max(0.5, float(max_pr_enrichment_seconds))
+            if max_pr_enrichment_seconds is not None
+            else None
+        )
+        self._pr_reviews_batch_size = max(1, int(pr_reviews_batch_size))
+        self._github_concurrency = max(1, min(12, int(github_concurrency)))
 
     @property
     def page_committer(self) -> PostgresBackfillPageCommitter:
@@ -457,6 +469,7 @@ class InitialBackfillOrchestrator:
         attempt: int = 1,
         on_page_committed: Callable[[PageHookContext], None] | None = None,
         now: datetime | None = None,
+        slice_deadline_monotonic: float | None = None,
     ) -> InitialBackfillExecutionResult:
         """Execute or safely resume an initial backfill SyncRun from its last committed checkpoint."""
         ts = now or self._clock()
@@ -798,6 +811,23 @@ class InitialBackfillOrchestrator:
         safeguard = self._build_safeguard_from_db(ws_uuid, run_uuid, run_ctx.source_resource_id, plan)
         pages_committed = 0
 
+        def _should_yield_slice() -> bool:
+            return (
+                slice_deadline_monotonic is not None
+                and time.monotonic() >= slice_deadline_monotonic
+            )
+
+        def _yield_slice_result(stage_hint: str) -> InitialBackfillExecutionResult:
+            return self._build_result_from_db(
+                ws_uuid=ws_uuid,
+                run_uuid=run_uuid,
+                resumed_from_checkpoint=resumed,
+                pages_committed=pages_committed,
+                plan_fp=plan_fp,
+                diagnostic_message=f"Cooperative slice deadline reached before {stage_hint}.",
+                slice_yielded=True,
+            )
+
         def _commit_and_hook(
             *,
             stream_name: BackfillStreamName,
@@ -940,6 +970,8 @@ class InitialBackfillOrchestrator:
             }
 
             while True:
+                if pages_committed > 0 and _should_yield_slice():
+                    return _yield_slice_result(f"PRS page {page}")
                 try:
                     pr_page = _github_call_with_telemetry(
                         span_name="github.fetch_pulls_page",
@@ -1038,6 +1070,7 @@ class InitialBackfillOrchestrator:
                     plan=plan,
                     token_secret_ref=token_secret_ref,
                     budget_state=pr_enrichment_budget,
+                    slice_deadline_monotonic=slice_deadline_monotonic,
                 )
 
                 extra_meta = {
@@ -1141,183 +1174,421 @@ class InitialBackfillOrchestrator:
                 else:
                     pr_idx, kind_idx, sub_page = 0, 0, 1
 
-                while pr_idx < len(sorted_pr_numbers):
-                    pr_num = sorted_pr_numbers[pr_idx]
-                    kind = _PR_REVIEW_SUBSTREAMS[kind_idx]
-                    try:
-                        if kind == "reviews":
-                            rev_page = _github_call_with_telemetry(
-                                span_name="github.fetch_pr_reviews_page",
-                                stream_name=BackfillStreamName.PR_REVIEWS.value,
-                                page_number=page_num,
-                                clock=self._clock,
-                                fn=lambda pn=pr_num, sp=sub_page: self._github_client.fetch_pull_request_reviews_page(
-                                    plan,
-                                    pr_number=pn,
-                                    page=sp,
-                                    token_secret_ref=token_secret_ref,
+                if self._pr_reviews_batch_size > 1:
+                    while pr_idx < len(sorted_pr_numbers):
+                        if pages_committed > 0 and _should_yield_slice():
+                            return _yield_slice_result(f"PR_REVIEWS pr_idx={pr_idx}")
+
+                        remaining_req_budget = max(
+                            0, plan.limits.max_requests - safeguard.requests_total
+                        )
+                        if remaining_req_budget < 1:
+                            return self._record_limit_exceeded(
+                                ws_uuid=ws_uuid,
+                                run_ctx=run_ctx,
+                                stream_name=BackfillStreamName.PR_REVIEWS,
+                                processed_range=(
+                                    f"stream=PR_REVIEWS,committed_pages=0..{page_num - 1},"
+                                    f"requests={safeguard.requests_total}"
                                 ),
+                                remaining_range=(
+                                    f"stream=PR_REVIEWS,from_page={page_num},"
+                                    f"reason=max_requests({plan.limits.max_requests})"
+                                ),
+                                resumed=resumed,
+                                pages_committed=pages_committed,
+                                plan_fp=plan_fp,
                             )
-                        elif kind == "review_comments":
-                            rev_page = _github_call_with_telemetry(
-                                span_name="github.fetch_pr_review_comments_page",
-                                stream_name=BackfillStreamName.PR_REVIEWS.value,
-                                page_number=page_num,
-                                clock=self._clock,
-                                fn=lambda pn=pr_num, sp=sub_page: self._github_client.fetch_pull_request_review_comments_page(
-                                    plan,
-                                    pr_number=pn,
-                                    page=sp,
-                                    token_secret_ref=token_secret_ref,
+
+                        max_prs_by_budget = max(1, remaining_req_budget // len(_PR_REVIEW_SUBSTREAMS))
+                        batch_len = min(
+                            self._pr_reviews_batch_size,
+                            len(sorted_pr_numbers) - pr_idx,
+                            max_prs_by_budget,
+                        )
+                        batch_end_idx = pr_idx + batch_len
+
+                        batch_tasks: list[tuple[int, int, str, int]] = []
+                        for offset_idx in range(pr_idx, batch_end_idx):
+                            pn = sorted_pr_numbers[offset_idx]
+                            k_start = kind_idx if offset_idx == pr_idx else 0
+                            for k_idx in range(k_start, len(_PR_REVIEW_SUBSTREAMS)):
+                                sp_start = (
+                                    sub_page
+                                    if (offset_idx == pr_idx and k_idx == kind_idx)
+                                    else 1
+                                )
+                                batch_tasks.append((pn, k_idx, _PR_REVIEW_SUBSTREAMS[k_idx], sp_start))
+
+                        def _fetch_substream_all_pages(
+                            task: tuple[int, int, str, int],
+                        ) -> tuple[list[ObservedGitHubRevision], int, int]:
+                            t_pn, _t_kidx, t_kind, t_sp = task
+                            collected_items: list[ObservedGitHubRevision] = []
+                            req_used = 0
+                            bytes_used = 0
+                            cur_sp = t_sp
+                            while True:
+                                if t_kind == "reviews":
+                                    pg = self._github_client.fetch_pull_request_reviews_page(
+                                        plan,
+                                        pr_number=t_pn,
+                                        page=cur_sp,
+                                        token_secret_ref=token_secret_ref,
+                                    )
+                                elif t_kind == "review_comments":
+                                    pg = self._github_client.fetch_pull_request_review_comments_page(
+                                        plan,
+                                        pr_number=t_pn,
+                                        page=cur_sp,
+                                        token_secret_ref=token_secret_ref,
+                                    )
+                                else:
+                                    pg = self._github_client.fetch_pull_request_issue_comments_page(
+                                        plan,
+                                        pr_number=t_pn,
+                                        page=cur_sp,
+                                        token_secret_ref=token_secret_ref,
+                                    )
+                                collected_items.extend(pg.items)
+                                req_used += pg.requests_used
+                                bytes_used += pg.bytes_read
+                                if not pg.has_next:
+                                    break
+                                cur_sp = pg.next_page if pg.next_page is not None else cur_sp + 1
+                            return collected_items, req_used, bytes_used
+
+                        batch_started = self._clock()
+                        batch_t0 = time.perf_counter()
+                        batch_revs: list[ObservedGitHubRevision] = []
+                        batch_reqs = 0
+                        batch_bytes = 0
+                        try:
+                            if self._github_concurrency > 1 and len(batch_tasks) > 1:
+                                with ThreadPoolExecutor(
+                                    max_workers=min(self._github_concurrency, len(batch_tasks))
+                                ) as pool:
+                                    futures = [
+                                        pool.submit(_fetch_substream_all_pages, t)
+                                        for t in batch_tasks
+                                    ]
+                                    for fut in futures:
+                                        items_part, req_part, bytes_part = fut.result()
+                                        batch_revs.extend(items_part)
+                                        batch_reqs += req_part
+                                        batch_bytes += bytes_part
+                            else:
+                                for t in batch_tasks:
+                                    items_part, req_part, bytes_part = _fetch_substream_all_pages(t)
+                                    batch_revs.extend(items_part)
+                                    batch_reqs += req_part
+                                    batch_bytes += bytes_part
+                        except GitHubProviderError as exc:
+                            if recorder is not None:
+                                recorder.record_span(
+                                    stage_category=StageCategory.GITHUB_API,
+                                    span_name="github.fetch_pr_reviews_batch",
+                                    started_at=batch_started,
+                                    ended_at=self._clock(),
+                                    latency_ms=max(
+                                        0, int(round((time.perf_counter() - batch_t0) * 1000.0))
+                                    ),
+                                    status="FAIL",
+                                    error_code=exc.code.value,
+                                    attributes={
+                                        "stream_name": BackfillStreamName.PR_REVIEWS.value,
+                                        "page_number": page_num,
+                                        "batch_prs": batch_len,
+                                    },
+                                )
+                            return self._handle_provider_error(
+                                ws_uuid=ws_uuid,
+                                run_ctx=run_ctx,
+                                stream_name=BackfillStreamName.PR_REVIEWS,
+                                exc=exc,
+                                access=access,
+                                resumed=resumed,
+                                pages_committed=pages_committed,
+                                safeguard=safeguard,
+                                current_page=page_num,
+                                current_cursor=expected_cursor,
+                                ts=self._clock(),
+                                plan_fp=plan_fp,
+                            )
+
+                        if recorder is not None:
+                            recorder.record_span(
+                                stage_category=StageCategory.GITHUB_API,
+                                span_name="github.fetch_pr_reviews_batch",
+                                started_at=batch_started,
+                                ended_at=self._clock(),
+                                latency_ms=max(
+                                    0, int(round((time.perf_counter() - batch_t0) * 1000.0))
                                 ),
+                                status="SUCCESS",
+                                attributes={
+                                    "stream_name": BackfillStreamName.PR_REVIEWS.value,
+                                    "page_number": page_num,
+                                    "batch_prs": batch_len,
+                                    "requests_used": batch_reqs,
+                                    "item_count": len(batch_revs),
+                                },
+                            )
+
+                        has_more = batch_end_idx < len(sorted_pr_numbers)
+                        next_pr_idx = batch_end_idx if has_more else len(sorted_pr_numbers)
+                        next_cursor = (
+                            f"pr_batch:{sorted_pr_numbers[next_pr_idx]}:idx:{next_pr_idx}"
+                            if has_more
+                            else None
+                        )
+                        envelope = ProviderPageEnvelope(
+                            stream_name=BackfillStreamName.PR_REVIEWS,
+                            page_number=page_num,
+                            http_status=200,
+                            request_cursor=expected_cursor,
+                            next_cursor=next_cursor,
+                            items=tuple(_revision_to_envelope_item(r) for r in batch_revs),
+                            has_next_page=has_more,
+                            payload_bytes=batch_bytes,
+                            skipped_items=_skip_outcomes_for_revisions(
+                                BackfillStreamName.PR_REVIEWS, batch_revs
+                            ),
+                        )
+                        decision = safeguard.evaluate_page(envelope)
+                        if not decision.accepted:
+                            return self._handle_safeguard_rejection(
+                                ws_uuid=ws_uuid,
+                                run_ctx=run_ctx,
+                                stream_name=BackfillStreamName.PR_REVIEWS,
+                                decision=decision,
+                                resumed=resumed,
+                                pages_committed=pages_committed,
+                                plan_fp=plan_fp,
+                            )
+                        if batch_reqs > 1:
+                            safeguard._requests_total += batch_reqs - 1  # noqa: SLF001
+
+                        pr_review_next = (
+                            {
+                                "pr_idx": next_pr_idx,
+                                "kind_idx": 0,
+                                "sub_page": 1,
+                                "total_prs": len(sorted_pr_numbers),
+                            }
+                            if has_more
+                            else None
+                        )
+                        status, new_ver, new_cur, reason = _commit_and_hook(
+                            stream_name=BackfillStreamName.PR_REVIEWS,
+                            page_number=page_num,
+                            expected_version=expected_version,
+                            expected_cursor=expected_cursor,
+                            next_cursor=next_cursor,
+                            page_fingerprint=decision.page_fingerprint,
+                            items=decision.deduplicated_items,
+                            item_outcomes=decision.item_outcomes,
+                            commit_associations=(),
+                            stream_completed=not has_more,
+                            cursor_metadata_extra={"pr_review_next": pr_review_next},
+                        )
+                        if status is not PageCommitStatus.COMMITTED:
+                            return self._handle_commit_block(
+                                ws_uuid=ws_uuid,
+                                run_uuid=run_uuid,
+                                status=status,
+                                reason=reason,
+                                resumed=resumed,
+                                pages_committed=pages_committed,
+                                plan_fp=plan_fp,
+                            )
+
+                        expected_version = new_ver
+                        expected_cursor = new_cur
+                        page_num += 1
+                        pr_idx, kind_idx, sub_page = next_pr_idx, 0, 1
+                        if not has_more:
+                            break
+                else:
+                    while pr_idx < len(sorted_pr_numbers):
+                        if pages_committed > 0 and _should_yield_slice():
+                            return _yield_slice_result(f"PR_REVIEWS pr_idx={pr_idx}")
+                        pr_num = sorted_pr_numbers[pr_idx]
+                        kind = _PR_REVIEW_SUBSTREAMS[kind_idx]
+                        try:
+                            if kind == "reviews":
+                                rev_page = _github_call_with_telemetry(
+                                    span_name="github.fetch_pr_reviews_page",
+                                    stream_name=BackfillStreamName.PR_REVIEWS.value,
+                                    page_number=page_num,
+                                    clock=self._clock,
+                                    fn=lambda pn=pr_num, sp=sub_page: self._github_client.fetch_pull_request_reviews_page(
+                                        plan,
+                                        pr_number=pn,
+                                        page=sp,
+                                        token_secret_ref=token_secret_ref,
+                                    ),
+                                )
+                            elif kind == "review_comments":
+                                rev_page = _github_call_with_telemetry(
+                                    span_name="github.fetch_pr_review_comments_page",
+                                    stream_name=BackfillStreamName.PR_REVIEWS.value,
+                                    page_number=page_num,
+                                    clock=self._clock,
+                                    fn=lambda pn=pr_num, sp=sub_page: self._github_client.fetch_pull_request_review_comments_page(
+                                        plan,
+                                        pr_number=pn,
+                                        page=sp,
+                                        token_secret_ref=token_secret_ref,
+                                    ),
+                                )
+                            else:
+                                rev_page = _github_call_with_telemetry(
+                                    span_name="github.fetch_pr_issue_comments_page",
+                                    stream_name=BackfillStreamName.PR_REVIEWS.value,
+                                    page_number=page_num,
+                                    clock=self._clock,
+                                    fn=lambda pn=pr_num, sp=sub_page: self._github_client.fetch_pull_request_issue_comments_page(
+                                        plan,
+                                        pr_number=pn,
+                                        page=sp,
+                                        token_secret_ref=token_secret_ref,
+                                    ),
+                                )
+                        except GitHubProviderError as exc:
+                            return self._handle_provider_error(
+                                ws_uuid=ws_uuid,
+                                run_ctx=run_ctx,
+                                stream_name=BackfillStreamName.PR_REVIEWS,
+                                exc=exc,
+                                access=access,
+                                resumed=resumed,
+                                pages_committed=pages_committed,
+                                safeguard=safeguard,
+                                current_page=page_num,
+                                current_cursor=expected_cursor,
+                                ts=self._clock(),
+                                plan_fp=plan_fp,
+                            )
+
+                        parse_started = self._clock()
+                        parse_t0 = time.perf_counter()
+                        if rev_page.has_next:
+                            next_pr_idx, next_kind_idx = pr_idx, kind_idx
+                            next_sub_page = (
+                                rev_page.next_page if rev_page.next_page is not None else sub_page + 1
+                            )
+                            has_more = True
+                            next_cursor = (
+                                rev_page.next_url
+                                or f"pr:{pr_num}:kind:{kind}:page:{next_sub_page}"
+                            )
+                        elif kind_idx + 1 < len(_PR_REVIEW_SUBSTREAMS):
+                            next_pr_idx, next_kind_idx, next_sub_page = pr_idx, kind_idx + 1, 1
+                            has_more = True
+                            next_cursor = (
+                                f"pr:{sorted_pr_numbers[next_pr_idx]}"
+                                f":kind:{_PR_REVIEW_SUBSTREAMS[next_kind_idx]}:page:1"
+                            )
+                        elif pr_idx + 1 < len(sorted_pr_numbers):
+                            next_pr_idx, next_kind_idx, next_sub_page = pr_idx + 1, 0, 1
+                            has_more = True
+                            next_cursor = (
+                                f"pr:{sorted_pr_numbers[next_pr_idx]}"
+                                f":kind:{_PR_REVIEW_SUBSTREAMS[0]}:page:1"
                             )
                         else:
-                            rev_page = _github_call_with_telemetry(
-                                span_name="github.fetch_pr_issue_comments_page",
-                                stream_name=BackfillStreamName.PR_REVIEWS.value,
-                                page_number=page_num,
-                                clock=self._clock,
-                                fn=lambda pn=pr_num, sp=sub_page: self._github_client.fetch_pull_request_issue_comments_page(
-                                    plan,
-                                    pr_number=pn,
-                                    page=sp,
-                                    token_secret_ref=token_secret_ref,
-                                ),
-                            )
-                    except GitHubProviderError as exc:
-                        return self._handle_provider_error(
-                            ws_uuid=ws_uuid,
-                            run_ctx=run_ctx,
+                            next_pr_idx, next_kind_idx, next_sub_page = len(sorted_pr_numbers), 0, 1
+                            has_more = False
+                            next_cursor = None
+
+                        envelope = ProviderPageEnvelope(
                             stream_name=BackfillStreamName.PR_REVIEWS,
-                            exc=exc,
-                            access=access,
-                            resumed=resumed,
-                            pages_committed=pages_committed,
-                            safeguard=safeguard,
-                            current_page=page_num,
-                            current_cursor=expected_cursor,
-                            ts=self._clock(),
-                            plan_fp=plan_fp,
-                        )
-
-                    parse_started = self._clock()
-                    parse_t0 = time.perf_counter()
-                    if rev_page.has_next:
-                        next_pr_idx, next_kind_idx = pr_idx, kind_idx
-                        next_sub_page = (
-                            rev_page.next_page if rev_page.next_page is not None else sub_page + 1
-                        )
-                        has_more = True
-                        next_cursor = (
-                            rev_page.next_url
-                            or f"pr:{pr_num}:kind:{kind}:page:{next_sub_page}"
-                        )
-                    elif kind_idx + 1 < len(_PR_REVIEW_SUBSTREAMS):
-                        next_pr_idx, next_kind_idx, next_sub_page = pr_idx, kind_idx + 1, 1
-                        has_more = True
-                        next_cursor = (
-                            f"pr:{sorted_pr_numbers[next_pr_idx]}"
-                            f":kind:{_PR_REVIEW_SUBSTREAMS[next_kind_idx]}:page:1"
-                        )
-                    elif pr_idx + 1 < len(sorted_pr_numbers):
-                        next_pr_idx, next_kind_idx, next_sub_page = pr_idx + 1, 0, 1
-                        has_more = True
-                        next_cursor = (
-                            f"pr:{sorted_pr_numbers[next_pr_idx]}"
-                            f":kind:{_PR_REVIEW_SUBSTREAMS[0]}:page:1"
-                        )
-                    else:
-                        next_pr_idx, next_kind_idx, next_sub_page = len(sorted_pr_numbers), 0, 1
-                        has_more = False
-                        next_cursor = None
-
-                    envelope = ProviderPageEnvelope(
-                        stream_name=BackfillStreamName.PR_REVIEWS,
-                        page_number=page_num,
-                        http_status=200,
-                        request_cursor=expected_cursor,
-                        next_cursor=next_cursor,
-                        items=tuple(_revision_to_envelope_item(r) for r in rev_page.items),
-                        has_next_page=has_more,
-                        payload_bytes=rev_page.bytes_read,
-                        skipped_items=_skip_outcomes_for_revisions(
-                            BackfillStreamName.PR_REVIEWS, rev_page.items
-                        ),
-                    )
-                    decision = safeguard.evaluate_page(envelope)
-                    if recorder is not None:
-                        recorder.record_span(
-                            stage_category=StageCategory.CANONICALIZE_PARSE,
-                            span_name="parse.pr_reviews_page",
-                            started_at=parse_started,
-                            ended_at=self._clock(),
-                            latency_ms=max(0, int(round((time.perf_counter() - parse_t0) * 1000.0))),
-                            status="SUCCESS" if decision.accepted else "FAIL",
-                            error_code=(
-                                None
-                                if decision.accepted
-                                else (
-                                    decision.failure_reason_code.value
-                                    if decision.failure_reason_code
-                                    else "SAFEGUARD_REJECTED"
-                                )
+                            page_number=page_num,
+                            http_status=200,
+                            request_cursor=expected_cursor,
+                            next_cursor=next_cursor,
+                            items=tuple(_revision_to_envelope_item(r) for r in rev_page.items),
+                            has_next_page=has_more,
+                            payload_bytes=rev_page.bytes_read,
+                            skipped_items=_skip_outcomes_for_revisions(
+                                BackfillStreamName.PR_REVIEWS, rev_page.items
                             ),
-                            attributes={
-                                "stream_name": BackfillStreamName.PR_REVIEWS.value,
-                                "page_number": page_num,
-                                "item_count": len(rev_page.items),
-                            },
                         )
-                    if not decision.accepted:
-                        return self._handle_safeguard_rejection(
-                            ws_uuid=ws_uuid,
-                            run_ctx=run_ctx,
+                        decision = safeguard.evaluate_page(envelope)
+                        if recorder is not None:
+                            recorder.record_span(
+                                stage_category=StageCategory.CANONICALIZE_PARSE,
+                                span_name="parse.pr_reviews_page",
+                                started_at=parse_started,
+                                ended_at=self._clock(),
+                                latency_ms=max(0, int(round((time.perf_counter() - parse_t0) * 1000.0))),
+                                status="SUCCESS" if decision.accepted else "FAIL",
+                                error_code=(
+                                    None
+                                    if decision.accepted
+                                    else (
+                                        decision.failure_reason_code.value
+                                        if decision.failure_reason_code
+                                        else "SAFEGUARD_REJECTED"
+                                    )
+                                ),
+                                attributes={
+                                    "stream_name": BackfillStreamName.PR_REVIEWS.value,
+                                    "page_number": page_num,
+                                    "item_count": len(rev_page.items),
+                                },
+                            )
+                        if not decision.accepted:
+                            return self._handle_safeguard_rejection(
+                                ws_uuid=ws_uuid,
+                                run_ctx=run_ctx,
+                                stream_name=BackfillStreamName.PR_REVIEWS,
+                                decision=decision,
+                                resumed=resumed,
+                                pages_committed=pages_committed,
+                                plan_fp=plan_fp,
+                            )
+
+                        pr_review_next = (
+                            {
+                                "pr_idx": next_pr_idx,
+                                "kind_idx": next_kind_idx,
+                                "sub_page": next_sub_page,
+                            }
+                            if has_more
+                            else None
+                        )
+                        status, new_ver, new_cur, reason = _commit_and_hook(
                             stream_name=BackfillStreamName.PR_REVIEWS,
-                            decision=decision,
-                            resumed=resumed,
-                            pages_committed=pages_committed,
-                            plan_fp=plan_fp,
+                            page_number=page_num,
+                            expected_version=expected_version,
+                            expected_cursor=expected_cursor,
+                            next_cursor=next_cursor,
+                            page_fingerprint=decision.page_fingerprint,
+                            items=decision.deduplicated_items,
+                            item_outcomes=decision.item_outcomes,
+                            commit_associations=(),
+                            stream_completed=not has_more,
+                            cursor_metadata_extra={"pr_review_next": pr_review_next},
                         )
+                        if status is not PageCommitStatus.COMMITTED:
+                            return self._handle_commit_block(
+                                ws_uuid=ws_uuid,
+                                run_uuid=run_uuid,
+                                status=status,
+                                reason=reason,
+                                resumed=resumed,
+                                pages_committed=pages_committed,
+                                plan_fp=plan_fp,
+                            )
 
-                    pr_review_next = (
-                        {
-                            "pr_idx": next_pr_idx,
-                            "kind_idx": next_kind_idx,
-                            "sub_page": next_sub_page,
-                        }
-                        if has_more
-                        else None
-                    )
-                    status, new_ver, new_cur, reason = _commit_and_hook(
-                        stream_name=BackfillStreamName.PR_REVIEWS,
-                        page_number=page_num,
-                        expected_version=expected_version,
-                        expected_cursor=expected_cursor,
-                        next_cursor=next_cursor,
-                        page_fingerprint=decision.page_fingerprint,
-                        items=decision.deduplicated_items,
-                        item_outcomes=decision.item_outcomes,
-                        commit_associations=(),
-                        stream_completed=not has_more,
-                        cursor_metadata_extra={"pr_review_next": pr_review_next},
-                    )
-                    if status is not PageCommitStatus.COMMITTED:
-                        return self._handle_commit_block(
-                            ws_uuid=ws_uuid,
-                            run_uuid=run_uuid,
-                            status=status,
-                            reason=reason,
-                            resumed=resumed,
-                            pages_committed=pages_committed,
-                            plan_fp=plan_fp,
-                        )
-
-                    expected_version = new_ver
-                    expected_cursor = new_cur
-                    page_num += 1
-                    pr_idx, kind_idx, sub_page = next_pr_idx, next_kind_idx, next_sub_page
-                    if not has_more:
-                        break
+                        expected_version = new_ver
+                        expected_cursor = new_cur
+                        page_num += 1
+                        pr_idx, kind_idx, sub_page = next_pr_idx, next_kind_idx, next_sub_page
+                        if not has_more:
+                            break
 
         # =====================================================================
         # STREAM 3: DEFAULT_BRANCH_COMMITS (anchored strictly to plan.start_head_sha)
@@ -1348,6 +1619,8 @@ class InitialBackfillOrchestrator:
             expected_cursor = commits_cp.current_cursor if commits_cp is not None else None
 
             while True:
+                if pages_committed > 0 and _should_yield_slice():
+                    return _yield_slice_result(f"DEFAULT_BRANCH_COMMITS page {page}")
                 try:
                     commit_page = _github_call_with_telemetry(
                         span_name="github.fetch_commits_page",
@@ -1548,6 +1821,8 @@ class InitialBackfillOrchestrator:
                 )
 
                 for batch_idx in range(start_batch_idx, total_batches):
+                    if pages_committed > 0 and _should_yield_slice():
+                        return _yield_slice_result(f"COMMIT_PR_ASSOCIATIONS batch {batch_idx}")
                     batch_shas = observed_commit_shas[
                         batch_idx * batch_size : (batch_idx + 1) * batch_size
                     ]
@@ -1565,39 +1840,86 @@ class InitialBackfillOrchestrator:
                     batch_requests = 0
                     batch_bytes = 0
 
-                    for sha in batch_shas:
-                        if sha in known_pr_shas:
-                            continue
-                        if safeguard.requests_total + batch_requests + 1 > plan.limits.max_requests:
-                            return self._record_limit_exceeded(
-                                ws_uuid=ws_uuid,
-                                run_ctx=run_ctx,
-                                stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS,
-                                processed_range=(
-                                    f"stream=COMMIT_PR_ASSOCIATIONS,committed_pages=0..{page_num - 1},"
-                                    f"unique_objects={safeguard.unique_objects_total},"
-                                    f"requests={safeguard.requests_total + batch_requests}"
-                                ),
-                                remaining_range=(
-                                    f"stream=COMMIT_PR_ASSOCIATIONS,from_page={page_num},"
-                                    f"reason=max_requests({plan.limits.max_requests})"
-                                ),
-                                resumed=resumed,
-                                pages_committed=pages_committed,
-                                plan_fp=plan_fp,
-                            )
-                        try:
-                            assoc_res = _github_call_with_telemetry(
-                                span_name="github.fetch_commit_pr_associations",
-                                stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS.value,
-                                page_number=page_num,
-                                clock=self._clock,
-                                fn=lambda s=sha: self._github_client.fetch_commit_pull_request_associations(
+                    unknown_shas = [sha for sha in batch_shas if sha not in known_pr_shas]
+                    if (
+                        unknown_shas
+                        and safeguard.requests_total + len(unknown_shas) > plan.limits.max_requests
+                        and self._github_concurrency > 1
+                    ):
+                        use_concurrent_assoc = False
+                    else:
+                        use_concurrent_assoc = self._github_concurrency > 1 and len(unknown_shas) > 1
+
+                    if use_concurrent_assoc:
+                        assoc_t0 = time.perf_counter()
+                        assoc_started = self._clock()
+
+                        def _lookup_one_sha(s: str) -> tuple[str, Any, GitHubProviderError | None]:
+                            try:
+                                res = self._github_client.fetch_commit_pull_request_associations(
                                     plan,
                                     commit_sha=s,
                                     token_secret_ref=token_secret_ref,
+                                )
+                                return s, res, None
+                            except GitHubProviderError as exc:
+                                return s, None, exc
+
+                        with ThreadPoolExecutor(
+                            max_workers=min(self._github_concurrency, len(unknown_shas))
+                        ) as pool:
+                            assoc_outcomes = list(pool.map(_lookup_one_sha, unknown_shas))
+                        if recorder is not None:
+                            recorder.record_span(
+                                stage_category=StageCategory.GITHUB_API,
+                                span_name="github.fetch_commit_pr_associations_batch",
+                                started_at=assoc_started,
+                                ended_at=self._clock(),
+                                latency_ms=max(
+                                    0, int(round((time.perf_counter() - assoc_t0) * 1000.0))
                                 ),
+                                status="SUCCESS",
+                                attributes={
+                                    "stream_name": BackfillStreamName.COMMIT_PR_ASSOCIATIONS.value,
+                                    "page_number": page_num,
+                                    "lookup_count": len(unknown_shas),
+                                },
                             )
+                        for sha, assoc_res, exc in assoc_outcomes:
+                            if exc is not None:
+                                if (
+                                    exc.code in _TRANSIENT_ERROR_CODES
+                                    or exc.retryable
+                                    or exc.code
+                                    in (
+                                        GitHubErrorCode.AUTH_REVOKED,
+                                        GitHubErrorCode.FORBIDDEN_POLICY,
+                                        GitHubErrorCode.MISSING_CREDENTIALS,
+                                        GitHubErrorCode.BYTE_LIMIT_EXCEEDED,
+                                    )
+                                ):
+                                    return self._handle_provider_error(
+                                        ws_uuid=ws_uuid,
+                                        run_ctx=run_ctx,
+                                        stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS,
+                                        exc=exc,
+                                        access=access,
+                                        resumed=resumed,
+                                        pages_committed=pages_committed,
+                                        safeguard=safeguard,
+                                        current_page=page_num,
+                                        current_cursor=expected_cursor,
+                                        ts=self._clock(),
+                                        plan_fp=plan_fp,
+                                    )
+                                lookups.append(
+                                    CommitPrLookupObservation(
+                                        commit_sha=sha,
+                                        lookup_succeeded=False,
+                                        error_code=exc.code.value,
+                                    )
+                                )
+                                continue
                             batch_requests += assoc_res.requests_used
                             batch_bytes += assoc_res.bytes_read
                             if safeguard.bytes_total + batch_bytes > plan.limits.max_total_bytes:
@@ -1628,64 +1950,125 @@ class InitialBackfillOrchestrator:
                                     },
                                 )
                             )
-                        except GitHubProviderError as exc:
-                            if exc.code in _TRANSIENT_ERROR_CODES or exc.retryable:
-                                return self._handle_provider_error(
+                    else:
+                        for sha in unknown_shas:
+                            if safeguard.requests_total + batch_requests + 1 > plan.limits.max_requests:
+                                return self._record_limit_exceeded(
                                     ws_uuid=ws_uuid,
                                     run_ctx=run_ctx,
                                     stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS,
-                                    exc=exc,
-                                    access=access,
+                                    processed_range=(
+                                        f"stream=COMMIT_PR_ASSOCIATIONS,committed_pages=0..{page_num - 1},"
+                                        f"unique_objects={safeguard.unique_objects_total},"
+                                        f"requests={safeguard.requests_total + batch_requests}"
+                                    ),
+                                    remaining_range=(
+                                        f"stream=COMMIT_PR_ASSOCIATIONS,from_page={page_num},"
+                                        f"reason=max_requests({plan.limits.max_requests})"
+                                    ),
                                     resumed=resumed,
                                     pages_committed=pages_committed,
-                                    safeguard=safeguard,
-                                    current_page=page_num,
-                                    current_cursor=expected_cursor,
-                                    ts=self._clock(),
                                     plan_fp=plan_fp,
                                 )
-                            if exc.code in (
-                                GitHubErrorCode.AUTH_REVOKED,
-                                GitHubErrorCode.FORBIDDEN_POLICY,
-                                GitHubErrorCode.MISSING_CREDENTIALS,
-                            ):
-                                return self._handle_provider_error(
-                                    ws_uuid=ws_uuid,
-                                    run_ctx=run_ctx,
-                                    stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS,
-                                    exc=exc,
-                                    access=access,
-                                    resumed=resumed,
-                                    pages_committed=pages_committed,
-                                    safeguard=safeguard,
-                                    current_page=page_num,
-                                    current_cursor=expected_cursor,
-                                    ts=self._clock(),
-                                    plan_fp=plan_fp,
+                            try:
+                                assoc_res = _github_call_with_telemetry(
+                                    span_name="github.fetch_commit_pr_associations",
+                                    stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS.value,
+                                    page_number=page_num,
+                                    clock=self._clock,
+                                    fn=lambda s=sha: self._github_client.fetch_commit_pull_request_associations(
+                                        plan,
+                                        commit_sha=s,
+                                        token_secret_ref=token_secret_ref,
+                                    ),
                                 )
-                            if exc.code is GitHubErrorCode.BYTE_LIMIT_EXCEEDED:
-                                return self._handle_provider_error(
-                                    ws_uuid=ws_uuid,
-                                    run_ctx=run_ctx,
-                                    stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS,
-                                    exc=exc,
-                                    access=access,
-                                    resumed=resumed,
-                                    pages_committed=pages_committed,
-                                    safeguard=safeguard,
-                                    current_page=page_num,
-                                    current_cursor=expected_cursor,
-                                    ts=self._clock(),
-                                    plan_fp=plan_fp,
+                                batch_requests += assoc_res.requests_used
+                                batch_bytes += assoc_res.bytes_read
+                                if safeguard.bytes_total + batch_bytes > plan.limits.max_total_bytes:
+                                    return self._record_limit_exceeded(
+                                        ws_uuid=ws_uuid,
+                                        run_ctx=run_ctx,
+                                        stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS,
+                                        processed_range=(
+                                            f"stream=COMMIT_PR_ASSOCIATIONS,committed_pages=0..{page_num - 1},"
+                                            f"bytes={safeguard.bytes_total}"
+                                        ),
+                                        remaining_range=(
+                                            f"stream=COMMIT_PR_ASSOCIATIONS,from_page={page_num},"
+                                            f"reason=max_bytes({plan.limits.max_total_bytes})"
+                                        ),
+                                        resumed=resumed,
+                                        pages_committed=pages_committed,
+                                        plan_fp=plan_fp,
+                                    )
+                                assoc_pr_ids = tuple(str(n) for n in assoc_res.associated_pr_numbers)
+                                lookups.append(
+                                    CommitPrLookupObservation(
+                                        commit_sha=sha,
+                                        lookup_succeeded=True,
+                                        associated_pr_ids=assoc_pr_ids,
+                                        associated_pr_in_window={
+                                            pid: (pid in in_window_pr_id_set) for pid in assoc_pr_ids
+                                        },
+                                    )
                                 )
-                            # Non-retryable lookup failure -> explicit UNKNOWN association!
-                            lookups.append(
-                                CommitPrLookupObservation(
-                                    commit_sha=sha,
-                                    lookup_succeeded=False,
-                                    error_code=exc.code.value,
+                            except GitHubProviderError as exc:
+                                if exc.code in _TRANSIENT_ERROR_CODES or exc.retryable:
+                                    return self._handle_provider_error(
+                                        ws_uuid=ws_uuid,
+                                        run_ctx=run_ctx,
+                                        stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS,
+                                        exc=exc,
+                                        access=access,
+                                        resumed=resumed,
+                                        pages_committed=pages_committed,
+                                        safeguard=safeguard,
+                                        current_page=page_num,
+                                        current_cursor=expected_cursor,
+                                        ts=self._clock(),
+                                        plan_fp=plan_fp,
+                                    )
+                                if exc.code in (
+                                    GitHubErrorCode.AUTH_REVOKED,
+                                    GitHubErrorCode.FORBIDDEN_POLICY,
+                                    GitHubErrorCode.MISSING_CREDENTIALS,
+                                ):
+                                    return self._handle_provider_error(
+                                        ws_uuid=ws_uuid,
+                                        run_ctx=run_ctx,
+                                        stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS,
+                                        exc=exc,
+                                        access=access,
+                                        resumed=resumed,
+                                        pages_committed=pages_committed,
+                                        safeguard=safeguard,
+                                        current_page=page_num,
+                                        current_cursor=expected_cursor,
+                                        ts=self._clock(),
+                                        plan_fp=plan_fp,
+                                    )
+                                if exc.code is GitHubErrorCode.BYTE_LIMIT_EXCEEDED:
+                                    return self._handle_provider_error(
+                                        ws_uuid=ws_uuid,
+                                        run_ctx=run_ctx,
+                                        stream_name=BackfillStreamName.COMMIT_PR_ASSOCIATIONS,
+                                        exc=exc,
+                                        access=access,
+                                        resumed=resumed,
+                                        pages_committed=pages_committed,
+                                        safeguard=safeguard,
+                                        current_page=page_num,
+                                        current_cursor=expected_cursor,
+                                        ts=self._clock(),
+                                        plan_fp=plan_fp,
+                                    )
+                                lookups.append(
+                                    CommitPrLookupObservation(
+                                        commit_sha=sha,
+                                        lookup_succeeded=False,
+                                        error_code=exc.code.value,
+                                    )
                                 )
-                            )
 
                     parse_started = self._clock()
                     parse_t0 = time.perf_counter()
@@ -1806,90 +2189,137 @@ class InitialBackfillOrchestrator:
                 total_batches = (len(issue_numbers) + batch_size - 1) // batch_size
 
                 for batch_idx in range(page_num - 1, total_batches):
+                    if pages_committed > 0 and _should_yield_slice():
+                        return _yield_slice_result(f"CONTEXT_ISSUES batch {batch_idx}")
                     batch_issues = issue_numbers[
                         batch_idx * batch_size : (batch_idx + 1) * batch_size
                     ]
                     fetched_revs: list[ObservedGitHubRevision] = []
                     opt_exclusions: list[ItemOutcomeRecord] = []
 
-                    for issue_num in batch_issues:
+                    def _fetch_issue_entry(
+                        inum: int,
+                    ) -> tuple[int, ObservedGitHubRevision | None, GitHubProviderError | None]:
                         try:
-                            rev = _github_call_with_telemetry(
-                                span_name="github.fetch_context_issue",
-                                stream_name=BackfillStreamName.CONTEXT_ISSUES.value,
-                                page_number=page_num,
-                                clock=self._clock,
-                                fn=lambda inum=issue_num: self._github_client.fetch_referenced_issue(
-                                    plan,
-                                    issue_number=inum,
-                                    token_secret_ref=token_secret_ref,
-                                ),
+                            r = self._github_client.fetch_referenced_issue(
+                                plan,
+                                issue_number=inum,
+                                token_secret_ref=token_secret_ref,
                             )
-                            fetched_revs.append(rev)
+                            return inum, r, None
                         except GitHubProviderError as exc:
-                            if exc.code in (
-                                GitHubErrorCode.NOT_FOUND_OR_INACCESSIBLE,
-                                GitHubErrorCode.FORBIDDEN_POLICY,
-                            ):
-                                opt_exclusions.append(
-                                    ItemOutcomeRecord(
-                                        stream_name=BackfillStreamName.CONTEXT_ISSUES,
-                                        object_type="ISSUE",
-                                        provider_object_id=str(issue_num),
-                                        outcome_kind=ItemOutcomeKind.EXCLUDED,
-                                        reason_code=SkipReasonCode.OPTIONAL_CONTEXT_UNAVAILABLE.value,
-                                        retryable=False,
-                                        outcome_metadata={
-                                            "http_status": exc.http_status,
-                                            "error_code": exc.code.value,
-                                        },
-                                    )
+                            return inum, None, exc
+
+                    if self._github_concurrency > 1 and len(batch_issues) > 1:
+                        iss_t0 = time.perf_counter()
+                        iss_started = self._clock()
+                        with ThreadPoolExecutor(
+                            max_workers=min(self._github_concurrency, len(batch_issues))
+                        ) as pool:
+                            issue_results = list(pool.map(_fetch_issue_entry, batch_issues))
+                        if recorder is not None:
+                            recorder.record_span(
+                                stage_category=StageCategory.GITHUB_API,
+                                span_name="github.fetch_context_issues_batch",
+                                started_at=iss_started,
+                                ended_at=self._clock(),
+                                latency_ms=max(
+                                    0, int(round((time.perf_counter() - iss_t0) * 1000.0))
+                                ),
+                                status="SUCCESS",
+                                attributes={
+                                    "stream_name": BackfillStreamName.CONTEXT_ISSUES.value,
+                                    "page_number": page_num,
+                                    "issue_count": len(batch_issues),
+                                },
+                            )
+                    else:
+                        issue_results = []
+                        for issue_num in batch_issues:
+                            try:
+                                rev = _github_call_with_telemetry(
+                                    span_name="github.fetch_context_issue",
+                                    stream_name=BackfillStreamName.CONTEXT_ISSUES.value,
+                                    page_number=page_num,
+                                    clock=self._clock,
+                                    fn=lambda inum=issue_num: self._github_client.fetch_referenced_issue(
+                                        plan,
+                                        issue_number=inum,
+                                        token_secret_ref=token_secret_ref,
+                                    ),
                                 )
-                            elif exc.code in _TRANSIENT_ERROR_CODES or exc.retryable:
-                                return self._handle_provider_error(
-                                    ws_uuid=ws_uuid,
-                                    run_ctx=run_ctx,
+                                issue_results.append((issue_num, rev, None))
+                            except GitHubProviderError as exc:
+                                issue_results.append((issue_num, None, exc))
+
+                    for issue_num, rev, exc in issue_results:
+                        if exc is None and rev is not None:
+                            fetched_revs.append(rev)
+                            continue
+                        assert exc is not None
+                        if exc.code in (
+                            GitHubErrorCode.NOT_FOUND_OR_INACCESSIBLE,
+                            GitHubErrorCode.FORBIDDEN_POLICY,
+                        ):
+                            opt_exclusions.append(
+                                ItemOutcomeRecord(
                                     stream_name=BackfillStreamName.CONTEXT_ISSUES,
-                                    exc=exc,
-                                    access=access,
-                                    resumed=resumed,
-                                    pages_committed=pages_committed,
-                                    safeguard=safeguard,
-                                    current_page=page_num,
-                                    current_cursor=expected_cursor,
-                                    ts=self._clock(),
-                                    plan_fp=plan_fp,
+                                    object_type="ISSUE",
+                                    provider_object_id=str(issue_num),
+                                    outcome_kind=ItemOutcomeKind.EXCLUDED,
+                                    reason_code=SkipReasonCode.OPTIONAL_CONTEXT_UNAVAILABLE.value,
+                                    retryable=False,
+                                    outcome_metadata={
+                                        "http_status": exc.http_status,
+                                        "error_code": exc.code.value,
+                                    },
                                 )
-                            elif exc.code in (
-                                GitHubErrorCode.AUTH_REVOKED,
-                                GitHubErrorCode.MISSING_CREDENTIALS,
-                            ):
-                                return self._handle_provider_error(
-                                    ws_uuid=ws_uuid,
-                                    run_ctx=run_ctx,
+                            )
+                        elif exc.code in _TRANSIENT_ERROR_CODES or exc.retryable:
+                            return self._handle_provider_error(
+                                ws_uuid=ws_uuid,
+                                run_ctx=run_ctx,
+                                stream_name=BackfillStreamName.CONTEXT_ISSUES,
+                                exc=exc,
+                                access=access,
+                                resumed=resumed,
+                                pages_committed=pages_committed,
+                                safeguard=safeguard,
+                                current_page=page_num,
+                                current_cursor=expected_cursor,
+                                ts=self._clock(),
+                                plan_fp=plan_fp,
+                            )
+                        elif exc.code in (
+                            GitHubErrorCode.AUTH_REVOKED,
+                            GitHubErrorCode.MISSING_CREDENTIALS,
+                        ):
+                            return self._handle_provider_error(
+                                ws_uuid=ws_uuid,
+                                run_ctx=run_ctx,
+                                stream_name=BackfillStreamName.CONTEXT_ISSUES,
+                                exc=exc,
+                                access=access,
+                                resumed=resumed,
+                                pages_committed=pages_committed,
+                                safeguard=safeguard,
+                                current_page=page_num,
+                                current_cursor=expected_cursor,
+                                ts=self._clock(),
+                                plan_fp=plan_fp,
+                            )
+                        else:
+                            opt_exclusions.append(
+                                ItemOutcomeRecord(
                                     stream_name=BackfillStreamName.CONTEXT_ISSUES,
-                                    exc=exc,
-                                    access=access,
-                                    resumed=resumed,
-                                    pages_committed=pages_committed,
-                                    safeguard=safeguard,
-                                    current_page=page_num,
-                                    current_cursor=expected_cursor,
-                                    ts=self._clock(),
-                                    plan_fp=plan_fp,
+                                    object_type="ISSUE",
+                                    provider_object_id=str(issue_num),
+                                    outcome_kind=ItemOutcomeKind.EXCLUDED,
+                                    reason_code=SkipReasonCode.OPTIONAL_CONTEXT_UNAVAILABLE.value,
+                                    retryable=False,
+                                    outcome_metadata={"error_code": exc.code.value},
                                 )
-                            else:
-                                opt_exclusions.append(
-                                    ItemOutcomeRecord(
-                                        stream_name=BackfillStreamName.CONTEXT_ISSUES,
-                                        object_type="ISSUE",
-                                        provider_object_id=str(issue_num),
-                                        outcome_kind=ItemOutcomeKind.EXCLUDED,
-                                        reason_code=SkipReasonCode.OPTIONAL_CONTEXT_UNAVAILABLE.value,
-                                        retryable=False,
-                                        outcome_metadata={"error_code": exc.code.value},
-                                    )
-                                )
+                            )
 
                     has_more = (batch_idx + 1) < total_batches
                     next_cursor = f"issues_batch:{batch_idx + 2}" if has_more else None
@@ -1954,6 +2384,8 @@ class InitialBackfillOrchestrator:
         # =====================================================================
         # COMPLETION GATE: End Snapshot + 2nd-Pass PR Re-Enumeration + Atomic Finalize
         # =====================================================================
+        if pages_committed > 0 and _should_yield_slice():
+            return _yield_slice_result("COMPLETION_GATE")
         try:
             end_repo_snapshot = _github_call_with_telemetry(
                 span_name="github.fetch_end_repository_snapshot",
@@ -2805,6 +3237,7 @@ class InitialBackfillOrchestrator:
         pages_committed: int,
         plan_fp: str | None = None,
         diagnostic_message: str | None = None,
+        slice_yielded: bool = False,
     ) -> InitialBackfillExecutionResult:
         refreshed = self._load_run_context(ws_uuid, run_uuid)
         assert refreshed is not None
@@ -2826,6 +3259,7 @@ class InitialBackfillOrchestrator:
             pages_committed_this_attempt=pages_committed,
             frozen_plan_fingerprint=plan_fp,
             diagnostic_message=diagnostic_message,
+            slice_yielded=slice_yielded,
         )
 
     def _build_safeguard_from_db(
@@ -2910,16 +3344,27 @@ class InitialBackfillOrchestrator:
         plan: FrozenImportPlan,
         token_secret_ref: str | None,
         budget_state: dict[str, Any],
+        slice_deadline_monotonic: float | None = None,
     ) -> tuple[Any, ...]:
         """Best-effort PR detail/files metadata enrichment capped per run (never fails import)."""
         if not items or self._max_pr_detail_enrichments <= 0:
             return items
+
+        enrichment_deadline: float | None = slice_deadline_monotonic
+        if self._max_pr_enrichment_seconds is not None:
+            local_dl = time.monotonic() + self._max_pr_enrichment_seconds
+            enrichment_deadline = (
+                min(enrichment_deadline, local_dl) if enrichment_deadline is not None else local_dl
+            )
 
         files_fn = getattr(self._github_client, "fetch_pull_request_files_summary", None)
         enriched: list[Any] = []
 
         for item in items:
             if item.object_type is not SourceObjectType.PR:
+                enriched.append(item)
+                continue
+            if enrichment_deadline is not None and time.monotonic() >= enrichment_deadline:
                 enriched.append(item)
                 continue
 

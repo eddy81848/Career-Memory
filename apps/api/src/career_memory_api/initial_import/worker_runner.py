@@ -88,6 +88,7 @@ class InitialBackfillJobWorker:
         run_derived_units: bool = True,
         run_event_candidate_builder: bool = True,
         now: datetime | None = None,
+        slice_deadline_monotonic: float | None = None,
     ) -> WorkerStepResult | None:
         """Claim and execute the next ready `INITIAL_BACKFILL_SYNC` job, or return None."""
         ts = now or self._clock()
@@ -107,6 +108,7 @@ class InitialBackfillJobWorker:
             run_derived_units=run_derived_units,
             run_event_candidate_builder=run_event_candidate_builder,
             now=ts,
+            slice_deadline_monotonic=slice_deadline_monotonic,
         )
 
     def execute_claimed_job(
@@ -118,6 +120,7 @@ class InitialBackfillJobWorker:
         run_derived_units: bool = True,
         run_event_candidate_builder: bool = True,
         now: datetime | None = None,
+        slice_deadline_monotonic: float | None = None,
     ) -> WorkerStepResult:
         """Execute an already-claimed `ClaimedJob` with lease heartbeat and terminal settlement."""
         ts = now or self._clock()
@@ -180,6 +183,7 @@ class InitialBackfillJobWorker:
                     attempt=job.attempt,
                     on_page_committed=_on_page_committed,
                     now=ts,
+                    slice_deadline_monotonic=slice_deadline_monotonic,
                 )
             except Exception as exc:
                 recorder.record_step_log(
@@ -196,7 +200,27 @@ class InitialBackfillJobWorker:
             effect_applied = False
             final_job_status: JobStatus
 
-            if execution.status is SyncRunStatus.SUCCESS:
+            if execution.slice_yielded:
+                try:
+                    yielded_job = self._job_runtime.yield_job_slice(
+                        job.workspace_id,
+                        job_id=job.id,
+                        lease_token=claimed.lease_token,
+                        now=self._clock(),
+                    )
+                    final_job_status = yielded_job.status
+                except (StaleJobLeaseError, DeletionFenceActiveError):
+                    final_job_status = JobStatus.CANCELED
+                recorder.record_step_log(
+                    step_name="SLICE_YIELDED",
+                    status="SUCCESS",
+                    metrics={
+                        "job_final_status": final_job_status.value,
+                        "sync_run_status": execution.status.value,
+                        "pages_committed": execution.pages_committed_this_attempt,
+                    },
+                )
+            elif execution.status is SyncRunStatus.SUCCESS:
                 try:
                     completed_job, effect_applied = self._job_runtime.complete_job_with_effect(
                         job.workspace_id,

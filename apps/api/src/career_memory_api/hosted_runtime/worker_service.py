@@ -174,6 +174,10 @@ class HostedWorkerRuntime:
             github_client=self.github_import_client,
             page_committer=page_committer,
             github_connect_service=None,
+            max_pr_detail_enrichments=12,
+            max_pr_enrichment_seconds=10.0,
+            pr_reviews_batch_size=12,
+            github_concurrency=6,
         )
         self.derived_unit_processor = DerivedUnitIngestionProcessor(
             worker_connection_factory=worker_factory,
@@ -296,11 +300,12 @@ class HostedWorkerRuntime:
         sync_job_outcomes: list[dict[str, Any]] = []
         deletion_job_outcomes: list[dict[str, Any]] = []
 
-        # 1. Bounded SYNC_RUN slices
+        # 1. Bounded SYNC_RUN slices (leave safety margin before Cloud Run hard timeout)
+        slice_soft_deadline = deadline - min(35.0, max(5.0, budget_s * 0.2))
         while (
             processed_slices < cap
             and not self.shutdown_event.is_set()
-            and time.monotonic() < deadline
+            and time.monotonic() < slice_soft_deadline
         ):
             step = self.backfill_worker.claim_and_execute_next(
                 ws_uuid,
@@ -309,6 +314,7 @@ class HostedWorkerRuntime:
                 lease_duration=lease_duration,
                 run_derived_units=True,
                 run_event_candidate_builder=True,
+                slice_deadline_monotonic=slice_soft_deadline,
             )
             if step is None:
                 break
@@ -321,8 +327,11 @@ class HostedWorkerRuntime:
                     "job_status": step.job_final_status.value,
                     "sync_run_status": step.execution.status.value,
                     "import_ready": step.execution.import_ready,
+                    "slice_yielded": step.execution.slice_yielded,
                 }
             )
+            if step.execution.slice_yielded:
+                break
 
         # 2. Bounded deletion_jobs slices (OD-003)
         remaining = cap - processed_slices
@@ -431,7 +440,7 @@ class HostedWorkerRuntime:
         for ws_uuid in normalized_ids:
             if self.shutdown_event.is_set():
                 break
-            reclaimed = self.job_runtime.reclaim_expired_leases(ws_uuid)
+            reclaimed = self.job_runtime.reclaim_expired_leases(ws_uuid, immediate_retry=True)
             total_reclaimed += len(reclaimed)
 
             slice_report = self.process_workspace_slices(

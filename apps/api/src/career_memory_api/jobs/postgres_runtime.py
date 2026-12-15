@@ -220,6 +220,41 @@ def _lookup_sync_run_resource(
     return str(row[0]) if row is not None else None
 
 
+def _fail_sync_run_for_terminal_job(
+    cur: psycopg.Cursor,
+    *,
+    workspace_id: str,
+    sync_run_id: str | None,
+    failure_reason_code: str,
+    now: datetime,
+) -> bool:
+    """Transition an active SyncRun to FAILED when its owning job becomes FAILED_TERMINAL.
+
+    Prevents permanent zombie ``RUNNING`` SyncRuns after lease-exhaustion / poison isolation.
+    """
+    if sync_run_id is None:
+        return False
+    cur.execute(
+        """
+        UPDATE public.sync_runs
+        SET status = 'FAILED',
+            import_ready = false,
+            processing_status = 'NOT_STARTED',
+            retry_allowed = false,
+            failure_reason_code = %s,
+            source_drift = false,
+            run_version = run_version + 1,
+            last_terminal_transition_at = %s,
+            updated_at = %s
+        WHERE workspace_id = %s::uuid
+          AND id = %s::uuid
+          AND status IN ('PENDING', 'RUNNING')
+        """,
+        (failure_reason_code, now, now, workspace_id, sync_run_id),
+    )
+    return int(cur.rowcount or 0) > 0
+
+
 def _cancel_job_and_sync_run_for_fence(
     cur: psycopg.Cursor,
     *,
@@ -372,6 +407,13 @@ class PostgresJobRuntime:
                                 """,
                                 (ts, ts, ws_uuid, candidate.id),
                             )
+                            _fail_sync_run_for_terminal_job(
+                                cur,
+                                workspace_id=ws_uuid,
+                                sync_run_id=candidate.target_sync_run_id,
+                                failure_reason_code="LEASE_EXPIRED_BUDGET_EXHAUSTED",
+                                now=ts,
+                            )
                             _insert_audit_event(
                                 cur,
                                 workspace_id=ws_uuid,
@@ -443,8 +485,9 @@ class PostgresJobRuntime:
         *,
         now: datetime | None = None,
         backoff_policy: BackoffPolicy | None = None,
+        immediate_retry: bool = False,
     ) -> list[JobRecord]:
-        """Sweep expired RUNNING leases into RETRY_WAIT or FAILED_TERMINAL."""
+        """Sweep expired RUNNING leases into RETRY_WAIT or FAILED_TERMINAL and heal zombie SyncRuns."""
         ts = now or datetime.now(UTC)
         policy = backoff_policy or self._default_backoff
         reclaimed: list[JobRecord] = []
@@ -485,8 +528,20 @@ class PostgresJobRuntime:
                                 """,
                                 (ts, ts, ws_uuid, job.id),
                             )
+                            updated = cur.fetchone()
+                            _fail_sync_run_for_terminal_job(
+                                cur,
+                                workspace_id=ws_uuid,
+                                sync_run_id=job.target_sync_run_id,
+                                failure_reason_code="LEASE_EXPIRED_BUDGET_EXHAUSTED",
+                                now=ts,
+                            )
                         else:
-                            next_run_at = ts + policy.delay_for_attempt(max(job.attempt, 1))
+                            next_run_at = (
+                                ts
+                                if immediate_retry
+                                else ts + policy.delay_for_attempt(max(job.attempt, 1))
+                            )
                             cur.execute(
                                 f"""
                                 UPDATE public.jobs
@@ -504,10 +559,92 @@ class PostgresJobRuntime:
                                 """,
                                 (next_run_at, ts, ws_uuid, job.id),
                             )
-                        updated = cur.fetchone()
+                            updated = cur.fetchone()
                         assert updated is not None
                         reclaimed.append(_row_to_job(updated))
+
+                    # Self-heal any pre-existing zombie PENDING/RUNNING SyncRuns whose jobs have
+                    # already ended terminally (e.g. FAILED_TERMINAL / CANCELED) with zero live jobs.
+                    cur.execute(
+                        """
+                        UPDATE public.sync_runs sr
+                        SET status = 'FAILED',
+                            import_ready = false,
+                            processing_status = 'NOT_STARTED',
+                            retry_allowed = false,
+                            failure_reason_code = 'LEASE_EXPIRED_BUDGET_EXHAUSTED',
+                            source_drift = false,
+                            run_version = sr.run_version + 1,
+                            last_terminal_transition_at = %s,
+                            updated_at = %s
+                        WHERE sr.workspace_id = %s::uuid
+                          AND sr.status IN ('PENDING', 'RUNNING')
+                          AND EXISTS (
+                              SELECT 1
+                              FROM public.jobs j_term
+                              WHERE j_term.workspace_id = sr.workspace_id
+                                AND j_term.target_sync_run_id = sr.id
+                                AND j_term.status IN ('FAILED_TERMINAL', 'CANCELED')
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.jobs j_live
+                              WHERE j_live.workspace_id = sr.workspace_id
+                                AND j_live.target_sync_run_id = sr.id
+                                AND j_live.status IN ('PENDING', 'RUNNING', 'RETRY_WAIT')
+                          )
+                        """,
+                        (ts, ts, ws_uuid),
+                    )
         return reclaimed
+
+    def yield_job_slice(
+        self,
+        workspace_id: str,
+        *,
+        job_id: str,
+        lease_token: str,
+        now: datetime | None = None,
+    ) -> JobRecord:
+        """Cooperatively release a RUNNING job back to immediate RETRY_WAIT after a bounded slice.
+
+        Preserves monotonic ``attempt`` while bumping ``max_attempts`` (capped at 20) so clean
+        multi-slice backfill handoffs never exhaust error retry budget or trigger Cloud Run 504s.
+        """
+        ts = now or datetime.now(UTC)
+        job_uuid = _normalize_uuid(job_id, "job_id")
+        token_uuid = _normalize_uuid(lease_token, "lease_token")
+
+        with self._connection_factory() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    ws_uuid = bind_worker_workspace_context(cur, workspace_id)
+                    cur.execute(
+                        f"""
+                        UPDATE public.jobs
+                        SET status = 'RETRY_WAIT',
+                            lease_owner = NULL,
+                            lease_token = NULL,
+                            lease_until = NULL,
+                            next_run_at = %s,
+                            max_attempts = LEAST(max_attempts + 1, 20),
+                            error_class = NULL,
+                            error_code = NULL,
+                            updated_at = %s
+                        WHERE workspace_id = %s::uuid
+                          AND id = %s::uuid
+                          AND status = 'RUNNING'
+                          AND lease_token = %s::uuid
+                        RETURNING {_JOB_SELECT_COLUMNS}
+                        """,
+                        (ts, ts, ws_uuid, job_uuid, token_uuid),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        raise StaleJobLeaseError(
+                            f"Lease token is stale or job {job_uuid} is no longer RUNNING."
+                        )
+                    return _row_to_job(row)
 
     def heartbeat_and_checkpoint(
         self,

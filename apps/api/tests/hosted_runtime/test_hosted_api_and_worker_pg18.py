@@ -806,3 +806,386 @@ def test_hosted_api_session_zero_db_hold_edge_guard_and_worker_recovery_pg18() -
     finally:
         auth_server.close()
         oidc_server.close()
+
+
+@pytest.mark.postgres
+def test_hosted_auth_revoked_recovery_public_repo_readd_and_account_withdrawal_rejoin_pg18() -> None:
+    """Verify Pillars 2, 3, and 4 end-to-end against real PG18 + HostedApiRuntime."""
+    keypair = LocalEs256KeyPair.generate(kid="supabase-test-es256-2")
+    auth_server = _LoopbackSupabaseAuthServer(keypair)
+    origin_secret = "test-origin-hmac-secret-pillars-2026"
+    issuer = auth_server.auth_url
+
+    class _MockPublicGitHubTransport:
+        def __init__(self) -> None:
+            self.repos: dict[str, dict[str, Any]] = {
+                "seoyeon-dev/algo-repo": {
+                    "id": 991001,
+                    "full_name": "seoyeon-dev/algo-repo",
+                    "private": False,
+                    "visibility": "public",
+                    "default_branch": "main",
+                    "description": "Public algorithms playground",
+                    "language": "Python",
+                    "html_url": "https://github.com/seoyeon-dev/algo-repo",
+                    "pushed_at": "2026-12-10T09:00:00Z",
+                },
+                "seoyeon-dev/extra-public": {
+                    "id": 991002,
+                    "full_name": "seoyeon-dev/extra-public",
+                    "private": False,
+                    "visibility": "public",
+                    "default_branch": "main",
+                    "description": "Extra discoverable public repo",
+                    "language": "TypeScript",
+                    "html_url": "https://github.com/seoyeon-dev/extra-public",
+                    "pushed_at": "2026-12-12T10:00:00Z",
+                },
+                "seoyeon-dev/secret-private": {
+                    "id": 991003,
+                    "full_name": "seoyeon-dev/secret-private",
+                    "private": True,
+                    "visibility": "private",
+                    "default_branch": "main",
+                    "description": "Private repo must be blocked",
+                    "language": "Python",
+                    "html_url": "https://github.com/seoyeon-dev/secret-private",
+                },
+            }
+
+        def send(self, req: Any) -> Any:
+            from career_memory_api.github_provider.transport import WireHttpResponse
+
+            url = str(req.url)
+            if "/users/seoyeon-dev/repos" in url:
+                public_list = [r for r in self.repos.values() if not r["private"]]
+                return WireHttpResponse(
+                    status_code=200,
+                    headers={"content-type": "application/json"},
+                    body=json.dumps(public_list).encode("utf-8"),
+                )
+            for full_name, payload in self.repos.items():
+                if url.rstrip("/").endswith(f"/repos/{full_name}"):
+                    return WireHttpResponse(
+                        status_code=200,
+                        headers={"content-type": "application/json"},
+                        body=json.dumps(payload).encode("utf-8"),
+                    )
+            return WireHttpResponse(
+                status_code=404,
+                headers={"content-type": "application/json"},
+                body=b'{"message": "Not Found"}',
+            )
+
+    try:
+        with EphemeralConformancePg18Cluster(prefix="cm-hosted-p234-") as cluster:
+            dbname = "cm_hosted_p234"
+            cluster.create_database(dbname)
+            admin_dsn = cluster.dsn(dbname)
+
+            mig_report = run_staging_migrations(
+                admin_dsn,
+                migrations_dir=MIGRATIONS_DIR,
+                allow_insecure_local_test=True,
+            )
+            assert mig_report.audit.passed is True
+
+            with psycopg.connect(admin_dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        CREATE ROLE cm_api_p234_login LOGIN PASSWORD 'api_pw'
+                            NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOBYPASSRLS;
+                        GRANT cm_api_app TO cm_api_p234_login;
+                        """
+                    )
+
+            enrolled = enroll_pilot_user(
+                admin_dsn,
+                auth_issuer=issuer,
+                auth_subject="sub-pillar-user",
+                workspace_name="Pillar Test Workspace",
+                email="pillar@example.test",
+                display_name="Pillar Owner",
+                github_login="seoyeon-dev",
+                github_external_id="990011",
+                public_repositories=(("991001", "seoyeon-dev/algo-repo"),),
+                allow_insecure_local_test=True,
+            )
+            old_ws_id = enrolled.workspace_id
+            algo_sr_id = enrolled.source_resource_ids[0]
+
+            api_dsn = f"postgresql://cm_api_p234_login:api_pw@127.0.0.1:{cluster.port}/{dbname}"
+            api_config = HostedApiServiceConfig(
+                db_pool=HostedDbPoolConfig(
+                    database_url=api_dsn,
+                    min_size=0,
+                    max_size=2,
+                    require_tls=False,
+                    allow_insecure_local_test=True,
+                    expected_role_group="cm_api_app",
+                ),
+                jwt_issuer=issuer,
+                jwks_url=auth_server.jwks_url,
+                jwt_audience="authenticated",
+                supabase_auth_url=auth_server.auth_url,
+                supabase_anon_key="test-anon-key-public",
+                require_origin_auth=True,
+                origin_hmac_secrets=(origin_secret,),
+                allow_run_app_host_with_origin_proof=True,
+                allowed_web_origins=frozenset({"https://app.career-memory.example"}),
+                allowed_redirect_uris=("https://app.career-memory.example/api/auth/github/callback",),
+                allow_http_loopback_for_tests=True,
+            )
+
+            api_app = create_hosted_api_app(
+                api_config,
+                github_wire_transport=_MockPublicGitHubTransport(),
+            )
+
+            user_jwt = _sign_supabase_jwt(keypair, issuer=issuer, subject="sub-pillar-user")
+            stranger_jwt = _sign_supabase_jwt(keypair, issuer=issuer, subject="sub-never-enrolled")
+            auth_server.user_subject_id = "sub-pillar-user"
+
+            def _hdr(method: str, path: str, *, ws_id: str | None = None, jwt_tok: str = user_jwt, extra: dict[str, str] | None = None) -> dict[str, str]:
+                h = {
+                    "Host": "cm-api-xyz.a.run.app",
+                    "X-CM-Origin-Auth": sign_origin_auth_header(
+                        origin_secret, method=method, path=path, timestamp=int(time.time())
+                    ),
+                    "Authorization": f"Bearer {jwt_tok}",
+                }
+                if ws_id is not None:
+                    h["X-Workspace-ID"] = ws_id
+                if extra:
+                    h.update(extra)
+                return h
+
+            # Seed Pillar 2 scenario: legacy FAILED(AUTH_REVOKED) sync_run + POLICY_REVIEW_REQUIRED public repo
+            failed_run_id = str(uuid.uuid4())
+            with psycopg.connect(admin_dsn, autocommit=False) as conn:
+                with conn.transaction():
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            UPDATE public.source_resources
+                            SET status = 'POLICY_REVIEW_REQUIRED'
+                            WHERE workspace_id = %s::uuid AND id = %s::uuid
+                            """,
+                            (old_ws_id, algo_sr_id),
+                        )
+                        cur.execute(
+                            """
+                            INSERT INTO public.sync_runs (
+                                id, workspace_id, source_resource_id, mode, status,
+                                processing_status, failure_reason_code, plan_spec, is_abandoned,
+                                started_at, last_terminal_transition_at
+                            )
+                            VALUES (
+                                %s::uuid, %s::uuid, %s::uuid, 'INITIAL_BACKFILL', 'FAILED',
+                                'NOT_STARTED', 'AUTH_REVOKED', '{}'::jsonb, false,
+                                now() - interval '10 minutes', now() - interval '9 minutes'
+                            )
+                            """,
+                            (failed_run_id, old_ws_id, algo_sr_id),
+                        )
+
+            with TestClient(api_app) as client:
+                # 1. Pillar 2: Abandon AUTH_REVOKED sync_run -> restores POLICY_REVIEW_REQUIRED public repo to ACTIVE!
+                abandon_path = f"/v1/sync-runs/{failed_run_id}/abandon"
+                r_abandon = client.post(
+                    abandon_path,
+                    headers=_hdr("POST", abandon_path, ws_id=old_ws_id),
+                )
+                assert r_abandon.status_code == 200, r_abandon.text
+                assert r_abandon.json()["is_abandoned"] is True
+                assert r_abandon.json()["resource_policy_restored"] is True
+
+                with psycopg.connect(admin_dsn, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT status FROM public.source_resources WHERE id = %s::uuid",
+                            (algo_sr_id,),
+                        )
+                        assert cur.fetchone()[0] == "ACTIVE"
+
+                # 2. Pillar 3: Discover public repos + add new public repo + reject private repo
+                r_disc = client.get(
+                    "/v1/sources/github/public-repos",
+                    headers=_hdr("GET", "/v1/sources/github/public-repos", ws_id=old_ws_id),
+                )
+                assert r_disc.status_code == 200, r_disc.text
+                disc_items = {it["full_name"]: it for it in r_disc.json()["items"]}
+                assert disc_items["seoyeon-dev/algo-repo"]["already_added"] is True
+                assert disc_items["seoyeon-dev/extra-public"]["already_added"] is False
+                assert "seoyeon-dev/secret-private" not in disc_items
+
+                r_add_priv = client.post(
+                    "/v1/sources/github/public-repos",
+                    headers=_hdr("POST", "/v1/sources/github/public-repos", ws_id=old_ws_id),
+                    json={"repository_full_name": "seoyeon-dev/secret-private"},
+                )
+                assert r_add_priv.status_code == 403
+                assert r_add_priv.json()["error"]["code"] == "REPOSITORY_NOT_PUBLIC"
+
+                r_add_pub = client.post(
+                    "/v1/sources/github/public-repos",
+                    headers=_hdr("POST", "/v1/sources/github/public-repos", ws_id=old_ws_id),
+                    json={"repository_full_name": "seoyeon-dev/extra-public"},
+                )
+                assert r_add_pub.status_code == 201, r_add_pub.text
+                extra_sr_id = r_add_pub.json()["resource"]["source_resource_id"]
+                assert r_add_pub.json()["readded_after_purge"] is False
+
+                # Simulate deletion job PENDING -> immediately hidden from /v1/session AND re-add blocked with 409!
+                dj_id = str(uuid.uuid4())
+                with psycopg.connect(admin_dsn, autocommit=False) as conn:
+                    with conn.transaction():
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                """
+                                INSERT INTO public.deletion_jobs (
+                                    id, workspace_id, source_resource_id, status, requested_by
+                                )
+                                VALUES (%s::uuid, %s::uuid, %s::uuid, 'PENDING', %s::uuid)
+                                """,
+                                (dj_id, old_ws_id, extra_sr_id, enrolled.user_id),
+                            )
+
+                r_sess_del = client.get(
+                    "/v1/session?enrich_github=none",
+                    headers=_hdr("GET", "/v1/session"),
+                )
+                assert r_sess_del.status_code == 200
+                sess_sr_ids = [r["source_resource_id"] for r in r_sess_del.json()["resources"]]
+                assert extra_sr_id not in sess_sr_ids
+
+                r_readd_inflight = client.post(
+                    "/v1/sources/github/public-repos",
+                    headers=_hdr("POST", "/v1/sources/github/public-repos", ws_id=old_ws_id),
+                    json={"repository_full_name": "seoyeon-dev/extra-public"},
+                )
+                assert r_readd_inflight.status_code == 409
+                assert r_readd_inflight.json()["error"]["code"] == "RESOURCE_DELETION_IN_PROGRESS"
+
+                # Mark deletion SUCCEEDED + resource DELETED -> re-add succeeds with a brand-new UUID!
+                with psycopg.connect(admin_dsn, autocommit=False) as conn:
+                    with conn.transaction():
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "UPDATE public.deletion_jobs SET status = 'SUCCEEDED', completed_at = now() WHERE id = %s::uuid",
+                                (dj_id,),
+                            )
+                            cur.execute(
+                                "UPDATE public.source_resources SET status = 'DELETED' WHERE id = %s::uuid",
+                                (extra_sr_id,),
+                            )
+
+                r_readd_ok = client.post(
+                    "/v1/sources/github/public-repos",
+                    headers=_hdr("POST", "/v1/sources/github/public-repos", ws_id=old_ws_id),
+                    json={"repository_full_name": "seoyeon-dev/extra-public"},
+                )
+                assert r_readd_ok.status_code == 201, r_readd_ok.text
+                readded_sr_id = r_readd_ok.json()["resource"]["source_resource_id"]
+                assert readded_sr_id != extra_sr_id
+                assert r_readd_ok.json()["readded_after_purge"] is True
+
+                # 3. Pillar 4: Account Withdrawal -> wipes workspace data, revokes membership, blocks old ws,
+                #    keeps unenrolled stranger 403, deploy enroll_pilot_user does NOT reactivate,
+                #    and fresh GET /v1/session provisions a brand-new empty workspace!
+                r_withdraw = client.post(
+                    "/v1/me/withdraw",
+                    headers=_hdr("POST", "/v1/me/withdraw", ws_id=old_ws_id),
+                    json={"reason": "Testing clean-slate withdrawal"},
+                )
+                assert r_withdraw.status_code == 200, r_withdraw.text
+                w_body = r_withdraw.json()
+                assert w_body["withdrawn"] is True
+                assert old_ws_id in w_body["purged_workspace_ids"]
+
+                # All data tables in old_ws_id are completely wiped; audit_events has ACCOUNT_WITHDRAWN
+                with psycopg.connect(admin_dsn, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        for tbl in (
+                            "source_resources",
+                            "source_accounts",
+                            "sync_runs",
+                            "deletion_jobs",
+                            "work_events",
+                            "identities",
+                            "external_identity_mappings",
+                        ):
+                            cur.execute(
+                                f"SELECT COUNT(*) FROM public.{tbl} WHERE workspace_id = %s::uuid",
+                                (old_ws_id,),
+                            )
+                            assert cur.fetchone()[0] == 0, f"{tbl} not wiped!"
+                        cur.execute(
+                            "SELECT revoked_at IS NOT NULL FROM public.workspace_memberships WHERE workspace_id = %s::uuid AND user_id = %s::uuid",
+                            (old_ws_id, enrolled.user_id),
+                        )
+                        assert cur.fetchone()[0] is True
+                        cur.execute(
+                            "SELECT COUNT(*) FROM public.audit_events WHERE workspace_id = %s::uuid AND action = 'ACCOUNT_WITHDRAWN'",
+                            (old_ws_id,),
+                        )
+                        assert cur.fetchone()[0] == 1
+
+                # Stale requests targeting old_ws_id fail closed with 403
+                r_old_ws = client.get(
+                    "/v1/session?enrich_github=none",
+                    headers=_hdr("GET", "/v1/session", ws_id=old_ws_id),
+                )
+                assert r_old_ws.status_code == 403
+                assert r_old_ws.json()["error"]["code"] == "WORKSPACE_SCOPE_VIOLATION"
+
+                # Unenrolled stranger STILL fails closed with 403 (never auto-provisioned!)
+                auth_server.user_subject_id = "sub-never-enrolled"
+                r_stranger = client.get(
+                    "/v1/session?enrich_github=none",
+                    headers=_hdr("GET", "/v1/session", jwt_tok=stranger_jwt),
+                )
+                assert r_stranger.status_code == 403
+                assert r_stranger.json()["error"]["code"] == "WORKSPACE_SCOPE_VIOLATION"
+
+                # Subsequent deploy enroll_pilot_user MUST NOT silently reactivate withdrawn user
+                enroll_while_withdrawn = enroll_pilot_user(
+                    admin_dsn,
+                    auth_issuer=issuer,
+                    auth_subject="sub-pillar-user",
+                    workspace_name="Pillar Test Workspace",
+                    email="pillar@example.test",
+                    display_name="Pillar Owner",
+                    github_login="seoyeon-dev",
+                    github_external_id="990011",
+                    public_repositories=(("991001", "seoyeon-dev/algo-repo"),),
+                    allow_insecure_local_test=True,
+                )
+                assert enroll_while_withdrawn.source_resource_ids == ()
+
+                # Re-login via GET /v1/session (no X-Workspace-ID) -> provisions brand-new empty workspace!
+                auth_server.user_subject_id = "sub-pillar-user"
+                r_rejoin = client.get(
+                    "/v1/session?enrich_github=none",
+                    headers=_hdr("GET", "/v1/session"),
+                )
+                assert r_rejoin.status_code == 200, r_rejoin.text
+                rejoin_body = r_rejoin.json()
+                new_ws_id = rejoin_body["workspace_id"]
+                assert new_ws_id != old_ws_id
+                assert rejoin_body["user_id"] == enrolled.user_id
+                assert rejoin_body["github_login"] == "seoyeon-dev"
+                assert rejoin_body["connected_account_id"] is not None
+                assert rejoin_body["resources"] == []
+
+                # User can immediately discover and add any public repo in the fresh workspace!
+                r_fresh_add = client.post(
+                    "/v1/sources/github/public-repos",
+                    headers=_hdr("POST", "/v1/sources/github/public-repos", ws_id=new_ws_id),
+                    json={"repository_full_name": "seoyeon-dev/algo-repo"},
+                )
+                assert r_fresh_add.status_code == 201, r_fresh_add.text
+                assert r_fresh_add.json()["resource"]["repository_full_name"] == "seoyeon-dev/algo-repo"
+    finally:
+        auth_server.close()

@@ -443,6 +443,7 @@ class WorkEventSummaryItem(BaseModel):
     direct_commit_badge: DirectCommitSummary | None = None
     composite_summary: CompositeSummary | None = None
     activity_summary: WorkEventActivitySummary | None = None
+    split_parent_event_id: str | None = None
     policy_state: WorkEventPolicyState
 
 
@@ -828,6 +829,28 @@ class SplitWorkEventResponse(BaseModel):
     superseded_parent: WorkEventDetailResponse
     created_segments: list[WorkEventDetailResponse]
     pairwise_constraints_created: list[SplitPairwiseConstraintItem] = Field(default_factory=list)
+
+
+class UnsplitWorkEventRequest(BaseModel):
+    """POST /v1/work-events/{id}/actions/unsplit request payload (restore split parent)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int = Field(..., ge=1)
+    reason: str | None = Field(default=None, max_length=500)
+    idempotency_key: str | None = None
+
+
+class UnsplitWorkEventResponse(BaseModel):
+    """POST /v1/work-events/{id}/actions/unsplit response payload (restore split parent)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    restored_parent: WorkEventDetailResponse
+    superseded_segment_ids: list[str]
+    revoked_constraint_ids: list[str] = Field(default_factory=list)
+    invalidated_downstream_count: int = Field(..., ge=0)
+    stale_downstream_impact: StaleDownstreamImpact
 
 
 class MergeMemberInput(BaseModel):

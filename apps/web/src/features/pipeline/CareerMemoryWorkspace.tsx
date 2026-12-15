@@ -59,6 +59,7 @@ import {
   type ExportPolicyMode,
   type ExportReceipt,
   type PendingMutationState,
+  type PipelineProject,
   type PipelineRuntimeMode,
   type ProposalItem,
   type RepositoryCandidate,
@@ -405,6 +406,180 @@ export function CareerMemoryWorkspace({
     }
   };
 
+  const handleWithdrawAccount = async (): Promise<{
+    ok: boolean;
+    error?: string;
+  }> => {
+    if (!adapter.withdrawAccount) {
+      return { ok: false, error: "회원 탈퇴 기능이 지원되지 않습니다." };
+    }
+    markMutated();
+    hydrateAbortRef.current?.abort();
+    analysisAbortRef.current?.abort();
+    pipelineHydratedRef.current = false;
+    evidenceReqIdRef.current += 1;
+    factReqIdRef.current += 1;
+    setEvidenceModal({
+      open: false,
+      proposal: null,
+      eventEvidenceInput: null,
+      evidence: null,
+      loading: false,
+    });
+    setFactDrawer({
+      open: false,
+      proposal: null,
+      facts: [],
+      loading: false,
+      error: null,
+    });
+    setPendingMutation({
+      kind: "auth:withdraw",
+      label: "회원 탈퇴 및 기록 삭제를 진행하는 중...",
+    });
+    try {
+      const res = await adapter.withdrawAccount(state.csrfToken);
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: res.error ?? "회원 탈퇴 처리에 실패했습니다.",
+        };
+      }
+      setSettingsModal({ open: false, tab: "profile" });
+      dispatch({
+        type: "SIGN_OUT",
+        bannerNotice: {
+          tone: "success",
+          message:
+            "회원 탈퇴가 완료되었습니다. 다시 GitHub 로그인하면 처음부터 새로 시작할 수 있습니다.",
+        },
+      });
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "회원 탈퇴 처리 중 오류가 발생했습니다.",
+      };
+    } finally {
+      setPendingMutation(null);
+    }
+  };
+
+  const handlePreviewDeleteProject = useCallback(
+    async (repoId: string) => {
+      if (!adapter.previewDeleteProjectRepository) {
+        return { ok: false };
+      }
+      return adapter.previewDeleteProjectRepository(repoId);
+    },
+    [adapter]
+  );
+
+  const handleDeleteProject = async (
+    project: PipelineProject
+  ): Promise<{ ok: boolean; error?: string }> => {
+    markMutated();
+    const repo = project.lockedRepository;
+    if (
+      project.id === state.activeProjectId ||
+      (repo && activeProject?.lockedRepository?.repoId === repo.repoId)
+    ) {
+      analysisAbortRef.current?.abort();
+    }
+
+    if (repo && adapter.deleteProjectRepository) {
+      setPendingMutation({
+        kind: "project:delete",
+        targetId: project.id,
+        label: `${repo.fullName} 프로젝트 및 기록을 삭제하는 중...`,
+      });
+      try {
+        const res = await adapter.deleteProjectRepository(repo.repoId);
+        if (!res.ok) {
+          return {
+            ok: false,
+            error: res.error ?? "프로젝트 삭제에 실패했습니다.",
+          };
+        }
+        dispatch({
+          type: "REMOVE_REPOSITORY_AND_PROJECTS",
+          repoId: repo.repoId,
+          bannerNotice: {
+            tone: "success",
+            message: `${repo.fullName} 프로젝트가 삭제되었습니다. 필요하면 Step 1에서 언제든 공개 저장소를 다시 찾아 추가할 수 있습니다.`,
+          },
+        });
+        return { ok: true };
+      } finally {
+        setPendingMutation(null);
+      }
+    }
+
+    dispatch({ type: "DELETE_PROJECT", projectId: project.id });
+    dispatch({
+      type: "SET_BANNER",
+      notice: {
+        tone: "info",
+        message: `${project.title} 프로젝트가 삭제되었습니다.`,
+      },
+    });
+    return { ok: true };
+  };
+
+  const handleDiscoverPublicRepos = useCallback(
+    async (options?: { owner?: string; query?: string }) => {
+      if (!adapter.discoverPublicGitHubRepos) {
+        return {
+          ok: false,
+          error: "GitHub 공개 저장소 조회 기능이 지원되지 않습니다.",
+        };
+      }
+      return adapter.discoverPublicGitHubRepos(options);
+    },
+    [adapter]
+  );
+
+  const handleAddPublicRepo = async (repositoryFullName: string) => {
+    if (!adapter.addPublicGitHubRepo) {
+      return {
+        ok: false,
+        error: "공개 저장소 추가 기능이 지원되지 않습니다.",
+      };
+    }
+    markMutated();
+    setPendingMutation({
+      kind: "repos:add",
+      label: `${repositoryFullName.trim()} 공개 저장소를 확인·추가하는 중...`,
+    });
+    try {
+      const res = await adapter.addPublicGitHubRepo(repositoryFullName);
+      if (!res.ok || !res.repository) {
+        return res;
+      }
+      const nextRepos =
+        res.repositories ??
+        (state.repositories.some((r) => r.repoId === res.repository!.repoId)
+          ? state.repositories
+          : [res.repository, ...state.repositories]);
+      dispatch({ type: "SET_REPOSITORIES", repositories: nextRepos });
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "success",
+          message: res.readdedAfterPurge
+            ? `${res.repository.fullName} 공개 저장소를 새로 다시 추가했습니다. 아래에서 바로 분석을 시작할 수 있습니다.`
+            : `${res.repository.fullName} 공개 저장소를 목록에 추가했습니다.`,
+        },
+      });
+      return res;
+    } finally {
+      setPendingMutation(null);
+    }
+  };
+
   const handleSaveLlm = async (input: {
     provider: AiProviderId;
     model: string;
@@ -712,20 +887,33 @@ export function CareerMemoryWorkspace({
       dispatch({ type: "LOCK_REPOSITORY", repository: repo });
       return;
     }
+    const existingForRepo =
+      activeProject?.lockedRepository === null
+        ? state.projects.find(
+            (p) =>
+              p.id !== activeProject.id &&
+              p.lockedRepository?.repoId === repo.repoId
+          ) ?? null
+        : null;
     const now = new Date().toISOString();
     dispatch({ type: "LOCK_REPOSITORY", repository: repo, nowIso: now });
+    if (existingForRepo && existingForRepo.currentStep >= 2) {
+      return;
+    }
+    const targetProjectId = existingForRepo?.id ?? activeProject?.id;
     await executeImport(
-      activeProject?.lockedRepository ?? {
-        repoId: repo.repoId,
-        fullName: repo.fullName,
-        owner: repo.owner,
-        name: repo.name,
-        defaultBranch: repo.defaultBranch,
-        primaryLanguage: repo.primaryLanguage,
-        canonicalUrl: repo.canonicalUrl,
-        lockedAt: now,
-      },
-      { ...options, projectId: activeProject?.id }
+      existingForRepo?.lockedRepository ??
+        activeProject?.lockedRepository ?? {
+          repoId: repo.repoId,
+          fullName: repo.fullName,
+          owner: repo.owner,
+          name: repo.name,
+          defaultBranch: repo.defaultBranch,
+          primaryLanguage: repo.primaryLanguage,
+          canonicalUrl: repo.canonicalUrl,
+          lockedAt: now,
+        },
+      { ...options, projectId: targetProjectId }
     );
   };
 
@@ -1265,6 +1453,55 @@ export function CareerMemoryWorkspace({
         dispatch({
           type: "SET_BANNER",
           notice: { tone: "danger", message: errMsg },
+        });
+      }
+      return { ok: false, error: errMsg };
+    } finally {
+      setPendingMutation(null);
+    }
+  };
+
+  const handleUnsplitWorkEvent = async (
+    event: WorkEventSummaryItem
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!adapter.unsplitWorkEvent) {
+      return { ok: false, error: "분할 취소 기능이 지원되지 않습니다." };
+    }
+    markMutated();
+    const targetProjectId = activeProject?.id;
+    setPendingMutation({
+      kind: "events:unsplit",
+      targetId: event.event_id,
+      label: "분할을 취소하고 원본 작업 단위로 복원하는 중...",
+    });
+    try {
+      const res = await adapter.unsplitWorkEvent({ event });
+      if (res.ok && res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
+          workEvents: res.workEvents,
+          clearSelection: true,
+          bannerNotice: {
+            tone: "success",
+            message:
+              "분할을 취소하고 원본 작업 단위로 복원했습니다. 이제 원하는 기준으로 다시 분할하거나 그대로 확정할 수 있습니다.",
+          },
+        });
+        return { ok: true };
+      }
+      const errMsg = res.error ?? "분할 취소에 실패했습니다.";
+      if (res.workEvents) {
+        dispatch({
+          type: "SET_WORK_EVENTS",
+          projectId: targetProjectId,
+          workEvents: res.workEvents,
+          bannerNotice: { tone: "warning", message: errMsg },
+        });
+      } else {
+        dispatch({
+          type: "SET_BANNER",
+          notice: { tone: "warning", message: errMsg },
         });
       }
       return { ok: false, error: errMsg };
@@ -2780,6 +3017,7 @@ export function CareerMemoryWorkspace({
           routePath={routePath}
           authStatus={state.authStatus}
           authError={state.authError}
+          notice={state.bannerNotice}
           busy={busyAction}
           onDemoSignIn={handleDemoSignIn}
           onRetrySessionCheck={() => void runHydrate()}
@@ -3064,13 +3302,8 @@ export function CareerMemoryWorkspace({
                 analysisAbortRef.current?.abort();
                 dispatch({ type: "CREATE_NEW_PROJECT" });
               }}
-              onDeleteProject={(projectId) => {
-                markMutated();
-                if (projectId === state.activeProjectId) {
-                  analysisAbortRef.current?.abort();
-                }
-                dispatch({ type: "DELETE_PROJECT", projectId });
-              }}
+              onDeleteProject={handleDeleteProject}
+              onPreviewDeleteProject={handlePreviewDeleteProject}
               onOpenMemoryOps={() =>
                 dispatch({ type: "SET_VIEW", view: "memory-ops" })
               }
@@ -3088,17 +3321,9 @@ export function CareerMemoryWorkspace({
                   });
                 }
                 dispatch({
-                  type: "SET_REPOSITORIES",
-                  repositories: state.repositories.filter(
-                    (r) => r.repoId !== deletedRepoId
-                  ),
+                  type: "REMOVE_REPOSITORY_AND_PROJECTS",
+                  repoId: deletedRepoId,
                 });
-                const affected = state.projects.filter(
-                  (p) => p.lockedRepository?.repoId === deletedRepoId
-                );
-                for (const proj of affected) {
-                  dispatch({ type: "DELETE_PROJECT", projectId: proj.id });
-                }
               }}
             />
           ) : !activeProject ? null : showProgressView &&
@@ -3125,6 +3350,7 @@ export function CareerMemoryWorkspace({
               workEventCount={activeProject.workEvents.length}
               proposalCount={activeProject.proposals.length}
               llm={state.llm}
+              githubAccountHandle={state.github.accountHandle}
               onOpenLlmSettings={() =>
                 setSettingsModal({ open: true, tab: "llm" })
               }
@@ -3145,6 +3371,14 @@ export function CareerMemoryWorkspace({
                 analysisAbortRef.current?.abort();
                 dispatch({ type: "CREATE_NEW_PROJECT" });
               }}
+              onDiscoverPublicRepos={
+                adapter.discoverPublicGitHubRepos
+                  ? handleDiscoverPublicRepos
+                  : undefined
+              }
+              onAddPublicRepo={
+                adapter.addPublicGitHubRepo ? handleAddPublicRepo : undefined
+              }
               onRefreshRepos={async () => {
                 if (adapter.refreshRepositoriesSafe) {
                   const res = await adapter.refreshRepositoriesSafe();
@@ -3198,6 +3432,7 @@ export function CareerMemoryWorkspace({
               onMergeEvents={handleMergeWorkEvents}
               onDissolveEvent={handleDissolveWorkEvent}
               onSplitEvent={handleSplitWorkEvent}
+              onUnsplitEvent={handleUnsplitWorkEvent}
               onLoadEventDetail={(eventId) => adapter.getWorkEventDetail(eventId)}
               onOpenEventEvidence={handleOpenEventEvidence}
               onRefreshEvents={handleRefreshWorkEvents}
@@ -3316,6 +3551,9 @@ export function CareerMemoryWorkspace({
         onListAiModels={handleListAiModels}
         onDisconnectLlm={handleDisconnectLlm}
         onSignOut={handleSignOut}
+        onWithdrawAccount={
+          adapter.withdrawAccount ? handleWithdrawAccount : undefined
+        }
       />
 
       {/* Explicit Re-Run Confirmation Modal (Only on explicit "다시 실행" click) */}

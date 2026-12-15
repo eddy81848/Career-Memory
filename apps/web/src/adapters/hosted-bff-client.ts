@@ -145,6 +145,56 @@ export async function logoutHostedSession(
   }
 }
 
+export async function withdrawHostedAccount(
+  csrfToken: string,
+  options?: {
+    workspaceId?: string | null;
+    reason?: string;
+    fetchImpl?: typeof fetch;
+  }
+): Promise<{ ok: boolean; error?: string }> {
+  const fetchFn = options?.fetchImpl ?? fetch;
+  try {
+    const res = await fetchFn("/auth/withdraw", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "X-CSRF-Token": csrfToken,
+      },
+      body: JSON.stringify({
+        ...(options?.workspaceId ? { workspace_id: options.workspaceId } : {}),
+        reason: options?.reason ?? "User requested account withdrawal",
+      }),
+    });
+    if (!res.ok) {
+      let msg = `회원 탈퇴 처리에 실패했습니다 (HTTP ${res.status}).`;
+      try {
+        const parsed = (await res.json()) as {
+          error?: { message?: string };
+          message?: string;
+        };
+        if (parsed?.error?.message) msg = parsed.error.message;
+        else if (parsed?.message) msg = parsed.message;
+      } catch {
+        // ignore JSON parse error
+      }
+      return { ok: false, error: msg };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : "회원 탈퇴 요청 중 네트워크 오류가 발생했습니다.",
+    };
+  }
+}
+
 /**
  * Wraps `fetch` for all `/bff/v1/*` requests:
  * - Always sends `credentials: "same-origin"` and `cache: "no-store"`.
@@ -721,6 +771,46 @@ export class HostedImportServiceAdapter implements ImportServiceAdapter {
         pendingRetry: res.data.pendingRetry,
       },
     };
+  }
+
+  public async abandonImportRun(
+    runId: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const res = await this.bffFetch(
+        `/bff/v1/sync-runs/${encodeURIComponent(runId)}/abandon`,
+        {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        }
+      );
+      if (!res.ok) {
+        let msg = `이전 실패 실행 해제에 실패했습니다 (HTTP ${res.status}).`;
+        try {
+          const parsed = (await res.json()) as {
+            error?: { message?: string };
+          };
+          if (parsed?.error?.message) msg = parsed.error.message;
+        } catch {
+          // ignore parse errors
+        }
+        return { ok: false, error: msg };
+      }
+      this.syncClient.clearPendingKeys();
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "이전 실패 실행 해제 요청 중 네트워크 오류가 발생했습니다.",
+      };
+    }
   }
 
   public async resetActiveRun(): Promise<

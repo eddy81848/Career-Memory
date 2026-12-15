@@ -86,6 +86,8 @@ from career_memory_api.work_events.models import (
     SplitWorkEventRequest,
     SplitWorkEventResponse,
     StaleDownstreamImpact,
+    UnsplitWorkEventRequest,
+    UnsplitWorkEventResponse,
     WorkEventDetailResponse,
     WorkEventError,
     WorkEventPolicyState,
@@ -1783,6 +1785,385 @@ class PostgresWorkEventMutationService:
                     superseded_parent=superseded_parent,
                     created_segments=created_segments,
                     pairwise_constraints_created=pairwise_items,
+                )
+
+    # =========================================================================
+    # 4B. UNSPLIT (POST /v1/work-events/{id}/actions/unsplit)
+    # =========================================================================
+    def unsplit_work_event(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        event_id: str,
+        request: UnsplitWorkEventRequest,
+        idempotency_key_header: str | None = None,
+        if_match_header: str | None = None,
+    ) -> UnsplitWorkEventResponse:
+        """Atomically collapse split sibling segments and restore the original parent WorkEvent."""
+        idem_key = resolve_idempotency_key(
+            header_key=idempotency_key_header,
+            body_key=request.idempotency_key,
+        )
+        self._assert_if_match_matches(if_match_header, request.expected_version)
+
+        seg_uuid = _parse_uuid_or_none(event_id)
+        if seg_uuid is None:
+            raise WorkspaceResourceNotFoundError()
+
+        fingerprint = _compute_request_fingerprint(
+            {
+                "action": "UNSPLIT",
+                "event_id": seg_uuid,
+                "expected_version": request.expected_version,
+                "reason": request.reason,
+            }
+        )
+
+        with self._api_connection_factory() as conn:
+            with workspace_scoped_transaction(conn, access) as cur:
+                # 1. Check idempotency replay first before lock-order expansion
+                replay = self._check_idempotency_replay(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    action=ReviewActionType.REOPEN,
+                    idempotency_key=idem_key,
+                    fingerprint=fingerprint,
+                    expected_target_id=seg_uuid,
+                )
+                if replay is not None:
+                    return self._hydrate_unsplit_response_from_metadata(
+                        cur,
+                        workspace_id=access.workspace_id,
+                        action_metadata=replay,
+                    )
+
+                # 2. Discover parent_event_id and active/non-superseded sibling segments
+                cur.execute(
+                    """
+                    SELECT
+                        id::text,
+                        anchor_mode,
+                        anchor_scope,
+                        summary_metadata
+                    FROM public.work_events
+                    WHERE workspace_id = %s::uuid
+                      AND id = %s::uuid
+                    """,
+                    (access.workspace_id, seg_uuid),
+                )
+                probe_row = cur.fetchone()
+                if probe_row is None:
+                    raise WorkspaceResourceNotFoundError()
+
+                probe_mode = WorkEventAnchorMode(str(probe_row[1]))
+                probe_scope = dict(probe_row[2]) if isinstance(probe_row[2], dict) else None
+                probe_meta = dict(probe_row[3] or {})
+                raw_parent_id = probe_meta.get("parent_event_id")
+                parent_uuid = (
+                    _parse_uuid_or_none(str(raw_parent_id))
+                    if isinstance(raw_parent_id, str)
+                    else None
+                )
+                is_split_child = (
+                    probe_mode is WorkEventAnchorMode.PR_SEGMENT
+                    or (
+                        probe_mode is WorkEventAnchorMode.DIRECT_COMMIT
+                        and has_non_empty_anchor_scope(probe_scope)
+                    )
+                )
+                if not is_split_child or parent_uuid is None:
+                    raise WorkEventError(
+                        status_code=409,
+                        code="UNSPLIT_NOT_ALLOWED",
+                        message="Only a split segment with a recorded parent WorkEvent can be unsplit.",
+                    )
+
+                cur.execute(
+                    """
+                    SELECT id::text
+                    FROM public.work_events
+                    WHERE workspace_id = %s::uuid
+                      AND status <> 'SUPERSEDED'
+                      AND summary_metadata->>'parent_event_id' = %s
+                    ORDER BY id ASC
+                    """,
+                    (access.workspace_id, parent_uuid),
+                )
+                sibling_ids = [str(r[0]) for r in cur.fetchall()]
+                if seg_uuid not in sibling_ids:
+                    sibling_ids.append(seg_uuid)
+                sibling_ids = sorted(set(sibling_ids))
+
+                lock_ids = sorted({parent_uuid, *sibling_ids})
+                locked = self._lock_events_ordered(
+                    cur, workspace_id=access.workspace_id, event_ids=lock_ids
+                )
+                target = locked.get(seg_uuid)
+                parent = locked.get(parent_uuid)
+                if target is None or parent is None:
+                    raise WorkspaceResourceNotFoundError()
+
+                # Re-query non-superseded siblings after lock to prevent concurrent drift
+                cur.execute(
+                    """
+                    SELECT id::text
+                    FROM public.work_events
+                    WHERE workspace_id = %s::uuid
+                      AND status <> 'SUPERSEDED'
+                      AND summary_metadata->>'parent_event_id' = %s
+                    ORDER BY id ASC
+                    """,
+                    (access.workspace_id, parent_uuid),
+                )
+                live_sibling_ids = sorted({str(r[0]) for r in cur.fetchall()} | {seg_uuid})
+                extra_missing = [sid for sid in live_sibling_ids if sid not in locked]
+                if extra_missing:
+                    locked.update(
+                        self._lock_events_ordered(
+                            cur, workspace_id=access.workspace_id, event_ids=extra_missing
+                        )
+                    )
+
+                sibling_events = [locked[sid] for sid in live_sibling_ids if sid in locked]
+                self._enforce_live_policy_and_deletion_fence(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    events=[parent, *sibling_events],
+                )
+
+                is_active_top = self._is_active_top_level(
+                    cur, workspace_id=access.workspace_id, event=target
+                )
+                self._assert_expected_version(
+                    target,
+                    expected_version=request.expected_version,
+                    is_active_top_level=is_active_top,
+                )
+
+                if target.status is WorkEventStatus.SUPERSEDED:
+                    raise WorkEventError(
+                        status_code=409,
+                        code="EVENT_NOT_ACTIVE",
+                        message="Superseded split segment cannot be unsplit.",
+                    )
+
+                if parent.status is not WorkEventStatus.SUPERSEDED:
+                    raise WorkEventError(
+                        status_code=409,
+                        code="UNSPLIT_NOT_ALLOWED",
+                        message="Original parent WorkEvent is already active.",
+                    )
+
+                # Reject if ANY sibling segment of this parent (even SUPERSEDED by an active merge)
+                # is currently inside an active USER_COMPOSITE.
+                cur.execute(
+                    """
+                    SELECT ecm.member_event_id::text, ecm.composite_event_id::text
+                    FROM public.event_composite_memberships ecm
+                    JOIN public.work_events member_ev
+                      ON member_ev.workspace_id = ecm.workspace_id
+                     AND member_ev.id = ecm.member_event_id
+                    WHERE ecm.workspace_id = %s::uuid
+                      AND ecm.status = 'ACTIVE'
+                      AND (
+                          ecm.member_event_id = ANY(%s::uuid[])
+                          OR member_ev.summary_metadata->>'parent_event_id' = %s
+                      )
+                    ORDER BY ecm.member_event_id ASC
+                    LIMIT 1
+                    """,
+                    (access.workspace_id, live_sibling_ids, parent_uuid),
+                )
+                composed_row = cur.fetchone()
+                if composed_row is not None:
+                    raise WorkEventError(
+                        status_code=409,
+                        code="SEGMENT_IN_ACTIVE_COMPOSITE",
+                        message=(
+                            "분할된 파트 중 하나 이상이 현재 병합된 작업(USER_COMPOSITE)에 포함되어 있습니다. "
+                            "먼저 '병합 해제'를 실행한 뒤 분할 취소를 진행해 주세요."
+                        ),
+                        details={
+                            "member_event_id": str(composed_row[0]),
+                            "composite_event_id": str(composed_row[1]),
+                        },
+                    )
+
+                now = self._now_fn()
+                self._ensure_version_snapshot_exists(
+                    cur, workspace_id=access.workspace_id, event=parent, created_at=now
+                )
+                for seg_ev in sibling_events:
+                    self._ensure_version_snapshot_exists(
+                        cur, workspace_id=access.workspace_id, event=seg_ev, created_at=now
+                    )
+
+                stale_facts, stale_claims, stale_exports = self._mark_downstream_stale(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    event_ids=live_sibling_ids,
+                    now=now,
+                )
+                invalidated_total = stale_facts + stale_claims + stale_exports
+
+                # Revoke active SPLIT-origin pairwise CANNOT_LINK constraints among these siblings
+                revoked_constraint_ids: list[str] = []
+                if len(live_sibling_ids) >= 2:
+                    cur.execute(
+                        """
+                        UPDATE public.event_constraints
+                        SET status = 'REVOKED',
+                            revoked_at = %s
+                        WHERE workspace_id = %s::uuid
+                          AND status = 'ACTIVE'
+                          AND origin = 'SPLIT'
+                          AND left_event_id = ANY(%s::uuid[])
+                          AND right_event_id = ANY(%s::uuid[])
+                        RETURNING id::text
+                        """,
+                        (now, access.workspace_id, live_sibling_ids, live_sibling_ids),
+                    )
+                    revoked_constraint_ids = sorted(str(r[0]) for r in cur.fetchall())
+
+                next_target_version = target.version + 1
+                next_parent_version = parent.version + 1
+                action_meta = {
+                    "origin": "USER",
+                    "sub_action": "UNSPLIT",
+                    "request_fingerprint": fingerprint,
+                    "expected_version": request.expected_version,
+                    "restored_parent_event_id": parent_uuid,
+                    "restored_parent_version": next_parent_version,
+                    "superseded_segment_ids": live_sibling_ids,
+                    "revoked_constraint_ids": revoked_constraint_ids,
+                    "invalidated_downstream_count": invalidated_total,
+                    "stale_downstream_impact": {
+                        "stale_fact_count": stale_facts,
+                        "stale_claim_count": stale_claims,
+                        "stale_export_count": stale_exports,
+                    },
+                }
+                unsplit_action = record_work_event_review_action(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    target_event_id=seg_uuid,
+                    action=ReviewActionType.REOPEN,
+                    actor_user_id=access.user.user_id,
+                    from_version=target.version,
+                    to_version=next_target_version,
+                    idempotency_key=idem_key,
+                    reason=request.reason or "User restored original WorkEvent from split segments",
+                    origin="USER",
+                    action_metadata=action_meta,
+                    created_at=now,
+                )
+
+                # Supersede all sibling segments + append snapshots
+                for seg_ev in sibling_events:
+                    next_seg_ver = seg_ev.version + 1
+                    cur.execute(
+                        """
+                        UPDATE public.work_events
+                        SET status = 'SUPERSEDED',
+                            version = %s,
+                            reviewed_at = %s,
+                            updated_at = %s
+                        WHERE workspace_id = %s::uuid
+                          AND id = %s::uuid
+                        """,
+                        (next_seg_ver, now, now, access.workspace_id, seg_ev.event_id),
+                    )
+                    append_event_version_snapshot(
+                        cur,
+                        workspace_id=access.workspace_id,
+                        event_id=seg_ev.event_id,
+                        version=next_seg_ver,
+                        created_by_review_action_id=unsplit_action.review_action_id,
+                        created_at=now,
+                    )
+
+                # Restore original parent WorkEvent to CANDIDATE + append snapshot
+                cur.execute(
+                    """
+                    UPDATE public.work_events
+                    SET status = 'CANDIDATE',
+                        version = %s,
+                        reviewed_at = %s,
+                        updated_at = %s
+                    WHERE workspace_id = %s::uuid
+                      AND id = %s::uuid
+                    """,
+                    (next_parent_version, now, now, access.workspace_id, parent_uuid),
+                )
+                append_event_version_snapshot(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    event_id=parent_uuid,
+                    version=next_parent_version,
+                    created_by_review_action_id=unsplit_action.review_action_id,
+                    created_at=now,
+                )
+
+                self._record_outbox_event(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    event_type="WORK_EVENT_UNSPLIT",
+                    aggregate_id=parent_uuid,
+                    dedupe_key=f"work_event:unsplit:{parent_uuid}:v{next_parent_version}",
+                    payload={
+                        "parent_event_id": parent_uuid,
+                        "parent_version": next_parent_version,
+                        "superseded_segment_ids": live_sibling_ids,
+                        "revoked_constraint_ids": revoked_constraint_ids,
+                        "stale_fact_count": stale_facts,
+                        "stale_claim_count": stale_claims,
+                    },
+                    created_at=now,
+                )
+
+                self._record_audit_event(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    actor_user_id=access.user.user_id,
+                    action="WORK_EVENT_UNSPLIT",
+                    target_id=parent_uuid,
+                    metadata={
+                        "from_version": parent.version,
+                        "to_version": next_parent_version,
+                        "triggered_by_segment_id": seg_uuid,
+                        "superseded_segment_ids": live_sibling_ids,
+                        "revoked_constraint_ids": revoked_constraint_ids,
+                        "invalidated_downstream_count": invalidated_total,
+                        "review_action_id": unsplit_action.review_action_id,
+                    },
+                    created_at=now,
+                )
+
+                self._sync_search_events_if_configured(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    event_ids=[parent_uuid, *live_sibling_ids],
+                    now=now,
+                )
+                restored_parent = PostgresWorkEventsReadService.hydrate_work_event_detail_in_tx(
+                    cur, workspace_id=access.workspace_id, event_id=parent_uuid
+                )
+                _invoke_before_commit_hook(self._before_commit_hook, action="UNSPLIT", cur=cur)
+                self._enforce_live_policy_and_deletion_fence(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    events=[parent, *sibling_events],
+                )
+                return UnsplitWorkEventResponse(
+                    restored_parent=restored_parent,
+                    superseded_segment_ids=live_sibling_ids,
+                    revoked_constraint_ids=revoked_constraint_ids,
+                    invalidated_downstream_count=invalidated_total,
+                    stale_downstream_impact=StaleDownstreamImpact(
+                        stale_fact_count=stale_facts,
+                        stale_claim_count=stale_claims,
+                        stale_export_count=stale_exports,
+                    ),
                 )
 
     # =========================================================================
@@ -4299,6 +4680,43 @@ class PostgresWorkEventMutationService:
             superseded_parent=superseded_parent,
             created_segments=created_segments,
             pairwise_constraints_created=pairwise_items,
+        )
+
+    @staticmethod
+    def _hydrate_unsplit_response_from_metadata(
+        cur: psycopg.Cursor,
+        *,
+        workspace_id: str,
+        action_metadata: dict[str, Any],
+    ) -> UnsplitWorkEventResponse:
+        parent_id = str(action_metadata.get("restored_parent_event_id") or "")
+        restored_parent = PostgresWorkEventsReadService.hydrate_work_event_detail_in_tx(
+            cur, workspace_id=workspace_id, event_id=parent_id
+        )
+        superseded_segment_ids = [
+            str(s) for s in (action_metadata.get("superseded_segment_ids") or [])
+        ]
+        revoked_constraint_ids = [
+            str(c) for c in (action_metadata.get("revoked_constraint_ids") or [])
+        ]
+        raw_impact = dict(action_metadata.get("stale_downstream_impact") or {})
+        impact = StaleDownstreamImpact(
+            stale_fact_count=int(raw_impact.get("stale_fact_count", 0)),
+            stale_claim_count=int(raw_impact.get("stale_claim_count", 0)),
+            stale_export_count=int(raw_impact.get("stale_export_count", 0)),
+        )
+        invalidated_total = int(
+            action_metadata.get(
+                "invalidated_downstream_count",
+                impact.stale_fact_count + impact.stale_claim_count + impact.stale_export_count,
+            )
+        )
+        return UnsplitWorkEventResponse(
+            restored_parent=restored_parent,
+            superseded_segment_ids=superseded_segment_ids,
+            revoked_constraint_ids=revoked_constraint_ids,
+            invalidated_downstream_count=invalidated_total,
+            stale_downstream_impact=impact,
         )
 
     @staticmethod

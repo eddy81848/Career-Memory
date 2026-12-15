@@ -1716,6 +1716,13 @@ class PostgresGitHubConnectService:
                         WHERE sr.workspace_id = %s::uuid
                           AND sr.source_account_id = %s::uuid
                           AND sr.status <> 'DELETED'
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.deletion_jobs dj
+                              WHERE dj.workspace_id = sr.workspace_id
+                                AND dj.source_resource_id = sr.id
+                                AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+                          )
                         ORDER BY sr.created_at DESC, sr.id ASC
                         """,
                         (access.workspace_id, account_uuid),
@@ -1730,6 +1737,13 @@ class PostgresGitHubConnectService:
                          AND sa.id = sr.source_account_id
                         WHERE sr.workspace_id = %s::uuid
                           AND sr.status <> 'DELETED'
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.deletion_jobs dj
+                              WHERE dj.workspace_id = sr.workspace_id
+                                AND dj.source_resource_id = sr.id
+                                AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+                          )
                         ORDER BY sr.created_at DESC, sr.id ASC
                         """,
                         (access.workspace_id,),

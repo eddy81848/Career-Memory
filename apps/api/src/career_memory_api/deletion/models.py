@@ -133,6 +133,16 @@ class EphemeralCacheRegistry:
             bucket = self._store.pop((workspace_id, source_resource_id), None)
             return len(bucket) if bucket is not None else 0
 
+    def purge_for_workspace(self, workspace_id: str) -> int:
+        with self._lock:
+            keys = [k for k in self._store if k[0] == workspace_id]
+            removed = 0
+            for key in keys:
+                bucket = self._store.pop(key, None)
+                if bucket is not None:
+                    removed += len(bucket)
+            return removed
+
     def clear(self) -> None:
         with self._lock:
             self._store.clear()

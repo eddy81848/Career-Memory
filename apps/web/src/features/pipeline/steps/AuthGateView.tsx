@@ -14,13 +14,18 @@ import {
 } from "lucide-react";
 import { Button, Card, CardContent } from "@/components/ui";
 import { BrandMark } from "@/components/ui/brand-mark";
-import type { AuthStatus, PipelineRuntimeMode } from "../types";
+import type {
+  AuthStatus,
+  PipelineRuntimeMode,
+  WorkspaceBannerNotice,
+} from "../types";
 
 export interface AuthGateViewProps {
   mode: PipelineRuntimeMode;
   routePath: string;
   authStatus: AuthStatus;
   authError: string | null;
+  notice?: WorkspaceBannerNotice | null;
   busy: boolean;
   onDemoSignIn: () => void;
   onRetrySessionCheck: () => void;
@@ -41,6 +46,7 @@ export function AuthGateView({
   routePath,
   authStatus,
   authError,
+  notice = null,
   busy,
   onDemoSignIn,
   onRetrySessionCheck,
@@ -101,6 +107,20 @@ export function AuthGateView({
           레포지토리 수집 → 작업 단위 정리(병합·분할) → 사실·AI 제안 검토 →
           이력서·포트폴리오 내보내기까지 4단계로 정리합니다.
         </p>
+
+        {notice ? (
+          <div
+            className={`cm-banner cm-banner--${notice.tone}`}
+            role="status"
+            data-testid="auth-gate-notice"
+            style={{ width: "100%", marginBottom: "14px" }}
+          >
+            <div className="cm-banner__left">
+              <CheckCircle2 className="ui-icon-sm" aria-hidden="true" />
+              <span>{notice.message}</span>
+            </div>
+          </div>
+        ) : null}
 
         <Card className="cm-auth-card">
           <CardContent>

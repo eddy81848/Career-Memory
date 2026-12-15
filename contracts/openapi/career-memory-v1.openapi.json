@@ -6179,6 +6179,45 @@
         ],
         "type": "string"
       },
+      "UnsplitWorkEventResponse": {
+        "additionalProperties": false,
+        "description": "POST /v1/work-events/{id}/actions/unsplit response payload (restore split parent).",
+        "properties": {
+          "invalidated_downstream_count": {
+            "minimum": 0.0,
+            "title": "Invalidated Downstream Count",
+            "type": "integer"
+          },
+          "restored_parent": {
+            "$ref": "#/components/schemas/WorkEventDetailResponse"
+          },
+          "revoked_constraint_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Revoked Constraint Ids",
+            "type": "array"
+          },
+          "stale_downstream_impact": {
+            "$ref": "#/components/schemas/StaleDownstreamImpact"
+          },
+          "superseded_segment_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Superseded Segment Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "restored_parent",
+          "superseded_segment_ids",
+          "invalidated_downstream_count",
+          "stale_downstream_impact"
+        ],
+        "title": "UnsplitWorkEventResponse",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -6768,6 +6807,18 @@
             "default": null,
             "title": "Source Resource Id"
           },
+          "split_parent_event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Split Parent Event Id"
+          },
           "status": {
             "$ref": "#/components/schemas/WorkEventStatus"
           },
@@ -7088,6 +7139,18 @@
             ],
             "default": null,
             "title": "Source Resource Id"
+          },
+          "split_parent_event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Split Parent Event Id"
           },
           "status": {
             "$ref": "#/components/schemas/WorkEventStatus"
@@ -11812,6 +11875,140 @@
           }
         },
         "summary": "Atomically split a PR or unsplit DIRECT_COMMIT into disjoint scoped segments with pairwise CANNOT_LINK (T-304A)",
+        "tags": [
+          "work-events"
+        ]
+      }
+    },
+    "/v1/work-events/{id}/actions/unsplit": {
+      "post": {
+        "operationId": "unsplitWorkEvent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "title": "Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnsplitWorkEventRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnsplitWorkEventResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthenticated or session terminated."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Workspace scope violation or SOURCE_POLICY_BLOCKED."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "RESOURCE_NOT_FOUND."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "EVENT_VERSION_CONFLICT, UNSPLIT_NOT_ALLOWED, EVENT_NOT_ACTIVE, SEGMENT_IN_ACTIVE_COMPOSITE, DELETION_PENDING, or IDEMPOTENCY_CONFLICT."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error, PROHIBITED_RAW_TEXT_PERSISTENCE, or PROHIBITED_PROJECT_ID_SCOPE."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "AUTH_VERIFICATION_UNAVAILABLE."
+          }
+        },
+        "summary": "Atomically collapse split sibling segments, revoke SPLIT CANNOT_LINK constraints, and restore the original parent WorkEvent",
         "tags": [
           "work-events"
         ]

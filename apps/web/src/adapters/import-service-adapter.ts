@@ -115,6 +115,9 @@ export interface ImportServiceAdapter {
     options?: RetryImportRunOptions
   ): Promise<AdapterResult<RunSyncPayload>>;
 
+  /** Mark a terminal unretryable SyncRun (e.g. AUTH_REVOKED / PLAN_DRIFT) abandoned so a fresh run can start. */
+  abandonImportRun?(runId: string): Promise<{ ok: boolean; error?: string }>;
+
   resetActiveRun(): Promise<AdapterResult<ConnectionSyncPayload>>;
 }
 

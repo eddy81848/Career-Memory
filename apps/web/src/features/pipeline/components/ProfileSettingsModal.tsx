@@ -20,6 +20,7 @@ import {
   Sparkles,
   Unlink,
   User,
+  UserX,
 } from "lucide-react";
 import {
   AI_PROVIDER_KEY_PORTALS,
@@ -70,6 +71,7 @@ export interface ProfileSettingsModalProps {
   }) => Promise<FetchAiModelsResult>;
   onDisconnectLlm: () => Promise<{ ok: boolean; error?: string } | void>;
   onSignOut: () => Promise<void>;
+  onWithdrawAccount?: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 interface ProviderLiveCatalog {
@@ -103,6 +105,7 @@ export function ProfileSettingsModal({
   onListAiModels,
   onDisconnectLlm,
   onSignOut,
+  onWithdrawAccount,
 }: ProfileSettingsModalProps) {
   const presets =
     llm.presets.length > 0 ? llm.presets : DEFAULT_AI_PROVIDER_PRESETS;
@@ -137,6 +140,10 @@ export function ProfileSettingsModal({
   );
   const [submitting, setSubmitting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [withdrawConfirmOpen, setWithdrawConfirmOpen] = useState(false);
+  const [withdrawAck, setWithdrawAck] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
+  const [withdrawError, setWithdrawError] = useState<string | null>(null);
   const [showEditForm, setShowEditForm] = useState(!llm.configured);
   const [errorState, setErrorState] = useState<{
     code: string;
@@ -371,6 +378,10 @@ export function ProfileSettingsModal({
       setErrorState(null);
       setModelSyncNote(null);
       setLoadingModels(false);
+      setWithdrawConfirmOpen(false);
+      setWithdrawAck(false);
+      setWithdrawing(false);
+      setWithdrawError(null);
       return;
     }
     const nextProvider = llm.provider ?? "gemini";
@@ -789,7 +800,7 @@ export function ProfileSettingsModal({
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={busySignOut}
+                  disabled={busySignOut || withdrawing}
                   onClick={onSignOut}
                   data-testid="settings-signout-btn"
                 >
@@ -806,6 +817,166 @@ export function ProfileSettingsModal({
                   )}
                 </Button>
               </div>
+
+              {onWithdrawAccount ? (
+                <div
+                  className="cm-settings-card"
+                  style={{
+                    borderColor: "var(--cm-danger-border, #fecaca)",
+                    background: "var(--cm-danger-surface, #fef2f2)",
+                  }}
+                >
+                  <div className="cm-settings-card__row">
+                    <div className="cm-settings-card__icon-title">
+                      <UserX
+                        className="ui-icon-sm"
+                        style={{ color: "var(--cm-danger, #dc2626)" }}
+                        aria-hidden="true"
+                      />
+                      <span className="cm-settings-card__title">
+                        회원 탈퇴 (계정 초기화)
+                      </span>
+                    </div>
+                    {!withdrawConfirmOpen ? (
+                      <Button
+                        type="button"
+                        variant="danger"
+                        size="sm"
+                        disabled={busySignOut || withdrawing}
+                        onClick={() => {
+                          setWithdrawConfirmOpen(true);
+                          setWithdrawAck(false);
+                          setWithdrawError(null);
+                        }}
+                        data-testid="settings-withdraw-btn"
+                      >
+                        회원 탈퇴
+                      </Button>
+                    ) : null}
+                  </div>
+                  <p className="cm-settings-card__sub">
+                    탈퇴하면 워크스페이스의 모든 저장소 연결, 작업 단위, 사실,
+                    성과 문장, 내보내기 이력과 LLM API 키 설정이 삭제되며 즉시
+                    로그아웃됩니다. 이후 같은 GitHub 계정으로 다시 로그인하면
+                    처음부터 새로 시작할 수 있습니다.
+                  </p>
+
+                  {withdrawConfirmOpen ? (
+                    <div
+                      data-testid="settings-withdraw-modal"
+                      style={{
+                        marginTop: "10px",
+                        paddingTop: "10px",
+                        borderTop: "1px solid var(--cm-danger-border, #fecaca)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "10px",
+                      }}
+                    >
+                      <label
+                        style={{
+                          display: "flex",
+                          alignItems: "flex-start",
+                          gap: "8px",
+                          fontSize: "0.84rem",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={withdrawAck}
+                          disabled={withdrawing}
+                          onChange={(e) => setWithdrawAck(e.target.checked)}
+                          data-testid="settings-withdraw-ack-checkbox"
+                          style={{ marginTop: "2px" }}
+                        />
+                        <span>
+                          모든 프로젝트·작업 단위·성과 문장 기록이 삭제됨을
+                          이해했으며 회원 탈퇴를 진행합니다.
+                        </span>
+                      </label>
+
+                      {withdrawError ? (
+                        <div
+                          className="cm-banner cm-banner--danger"
+                          role="alert"
+                          data-testid="settings-withdraw-error"
+                        >
+                          <div className="cm-banner__left">
+                            <AlertCircle
+                              className="ui-icon-xs"
+                              aria-hidden="true"
+                            />
+                            <span>{withdrawError}</span>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "flex-end",
+                          gap: "8px",
+                        }}
+                      >
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={withdrawing}
+                          onClick={() => {
+                            setWithdrawConfirmOpen(false);
+                            setWithdrawAck(false);
+                            setWithdrawError(null);
+                          }}
+                        >
+                          취소
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="danger"
+                          size="sm"
+                          disabled={!withdrawAck || withdrawing}
+                          data-testid="settings-withdraw-confirm-btn"
+                          onClick={async () => {
+                            if (!withdrawAck || withdrawing) return;
+                            setWithdrawing(true);
+                            setWithdrawError(null);
+                            try {
+                              const res = await onWithdrawAccount();
+                              if (!res.ok) {
+                                setWithdrawError(
+                                  res.error ?? "회원 탈퇴 처리에 실패했습니다."
+                                );
+                              }
+                            } catch (err) {
+                              setWithdrawError(
+                                err instanceof Error
+                                  ? err.message
+                                  : "회원 탈퇴 처리 중 오류가 발생했습니다."
+                              );
+                            } finally {
+                              setWithdrawing(false);
+                            }
+                          }}
+                        >
+                          {withdrawing ? (
+                            <>
+                              <Loader2
+                                className="ui-icon-xs ui-spin"
+                                aria-hidden="true"
+                              />
+                              탈퇴 처리 중...
+                            </>
+                          ) : (
+                            "영구 탈퇴 및 로그아웃"
+                          )}
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           </TabsContent>
 

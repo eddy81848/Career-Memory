@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
@@ -85,6 +85,10 @@ from career_memory_api.fullstack_runtime.sample_github_provider import (
 from career_memory_api.github_connect import (
     PostgresGitHubConnectService,
     create_github_connect_router,
+)
+from career_memory_api.github_connect.models import (
+    GitHubConnectError,
+    parse_repository_full_name,
 )
 from career_memory_api.github_connect.ports import GitHubCredentialProviderPort
 from career_memory_api.github_provider.import_client import HttpGitHubImportClient
@@ -806,6 +810,13 @@ class HostedApiRuntime:
             ) obj_counts ON true
             WHERE sr.workspace_id = %s::uuid
               AND sr.status <> 'DELETED'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM public.deletion_jobs dj
+                  WHERE dj.workspace_id = sr.workspace_id
+                    AND dj.source_resource_id = sr.id
+                    AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+              )
             ORDER BY sr.created_at DESC, sr.id ASC
             """,
             (access.workspace_id,),
@@ -1124,7 +1135,7 @@ class HostedApiRuntime:
                                   AND revoked_at IS NULL
                                 ORDER BY
                                     CASE WHEN role = 'OWNER' THEN 0 ELSE 1 END ASC,
-                                    created_at ASC
+                                    created_at DESC
                                 LIMIT 1
                                 """,
                                 (user_uuid,),
@@ -1185,6 +1196,120 @@ class HostedApiRuntime:
         )
         return "OK", payload
 
+    def try_rejoin_withdrawn_account(
+        self,
+        *,
+        claims: VerifiedJwtClaims,
+        github_login: str | None = None,
+    ) -> str | None:
+        """Provision a brand-new empty workspace ONLY for a self-withdrawn enrolled user."""
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT
+                            set_config('app.current_auth_issuer', %s, true),
+                            set_config('app.current_auth_subject', %s, true)
+                        """,
+                        (claims.auth_subject.issuer, claims.auth_subject.subject),
+                    )
+                    cur.execute(
+                        """
+                        SELECT auth_ctx.rejoin_withdrawn_account(%s, %s, %s, %s, %s)
+                        """,
+                        (
+                            None,
+                            claims.email,
+                            claims.name,
+                            github_login.strip() if github_login and github_login.strip() else None,
+                            None,
+                        ),
+                    )
+                    row = cur.fetchone()
+                    if row is None or not isinstance(row[0], dict):
+                        return None
+                    ws_id = row[0].get("workspace_id")
+                    return str(ws_id) if ws_id else None
+
+    def withdraw_current_account(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Wipe all owned workspace records, revoke memberships, and mark self-withdrawal."""
+        if access.role != "OWNER":
+            raise WorkspaceMembershipDeniedError(
+                "Only the workspace OWNER can withdraw this account."
+            )
+        cleaned_reason = reason.strip()[:240] if isinstance(reason, str) and reason.strip() else None
+        try:
+            with self.pool.connection() as conn:
+                with workspace_scoped_transaction(conn, access) as cur:
+                    cur.execute(
+                        "SELECT auth_ctx.withdraw_current_account(%s)",
+                        (cleaned_reason,),
+                    )
+                    row = cur.fetchone()
+                    if row is None or not isinstance(row[0], dict):
+                        raise WorkspaceMembershipDeniedError(
+                            "Account withdrawal could not be completed."
+                        )
+                    result = dict(row[0])
+        except psycopg.errors.InsufficientPrivilege as exc:
+            raise WorkspaceMembershipDeniedError(
+                "Active workspace OWNER membership is required for account withdrawal."
+            ) from exc
+
+        purged_ids = result.get("purged_workspace_ids")
+        if isinstance(purged_ids, list):
+            for ws_id in purged_ids:
+                if isinstance(ws_id, str) and ws_id:
+                    self.cache_registry.purge_for_workspace(ws_id)
+        self.cache_registry.purge_for_workspace(access.workspace_id)
+        return result
+
+    def _verify_live_github_repo_public(self, full_name: str) -> dict[str, Any] | None:
+        """Live read-only GitHub check verifying a repo is strictly PUBLIC (0 DB conns held)."""
+        cleaned = full_name.strip().strip("/")
+        if not _GITHUB_OWNER_REPO_RE.match(cleaned):
+            return None
+        owner, repo = cleaned.split("/", 1)
+        has_token = bool(self._resolve_github_token(HOSTED_GITHUB_PUBLIC_SECRET_REF))
+        token_ref: str | None = HOSTED_GITHUB_PUBLIC_SECRET_REF if has_token else None
+        url = f"https://api.github.com/repos/{owner}/{repo}"
+        try:
+            payload, _ = self.github_transport.get_json(
+                url,
+                token_secret_ref=token_ref,
+                timeout_seconds=4.0,
+                max_bytes=256 * 1024,
+                require_credentials=False,
+            )
+        except GitHubProviderError as exc:
+            if token_ref is not None and exc.code is GitHubErrorCode.AUTH_REVOKED:
+                try:
+                    payload, _ = self.github_transport.get_json(
+                        url,
+                        token_secret_ref=None,
+                        timeout_seconds=4.0,
+                        max_bytes=256 * 1024,
+                        require_credentials=False,
+                    )
+                except GitHubProviderError:
+                    return None
+            else:
+                return None
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("private") is not False:
+            return None
+        vis = str(payload.get("visibility") or "public").strip().lower()
+        if vis != "public":
+            return None
+        return payload
+
     def abandon_unretryable_sync_run(
         self,
         access: WorkspaceAccessContext,
@@ -1192,13 +1317,57 @@ class HostedApiRuntime:
         run_id: str,
         request_id: str | None = None,
     ) -> dict[str, Any]:
-        """Mark a terminal unretryable SyncRun (e.g. ``PLAN_DRIFT``) ``is_abandoned=true``."""
+        """Mark a terminal unretryable SyncRun (e.g. ``PLAN_DRIFT``, ``AUTH_REVOKED``) ``is_abandoned=true``.
+
+        When a public repository was previously marked ``POLICY_REVIEW_REQUIRED`` due to a stale
+        ephemeral OAuth token (``AUTH_REVOKED`` / ``REAUTH_REQUIRED``), re-verifies live public
+        visibility outside any DB transaction and restores the resource to ``ACTIVE`` so a fresh
+        SyncRun can succeed immediately.
+        """
         import json
 
         try:
             run_uuid = str(uuid.UUID((run_id or "").strip()))
         except ValueError:
             raise SyncRunApiError(status_code=404, code="RESOURCE_NOT_FOUND") from None
+
+        # Pre-check outside write tx whether a live GitHub public check is needed (0 DB conns during HTTP I/O).
+        probe_repo_name: str | None = None
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    bind_postgres_workspace_context(cur, access)
+                    cur.execute(
+                        """
+                        SELECT sr.failure_reason_code, res.name, res.status, res.visibility
+                        FROM public.sync_runs sr
+                        JOIN public.source_resources res
+                          ON res.workspace_id = sr.workspace_id
+                         AND res.id = sr.source_resource_id
+                        WHERE sr.workspace_id = %s::uuid
+                          AND sr.id = %s::uuid
+                        """,
+                        (access.workspace_id, run_uuid),
+                    )
+                    probe_row = cur.fetchone()
+                    if probe_row is not None:
+                        p_reason = str(probe_row[0] or "")
+                        p_res_name = str(probe_row[1] or "")
+                        p_res_status = str(probe_row[2] or "")
+                        p_res_vis = str(probe_row[3] or "")
+                        if (
+                            p_reason in ("AUTH_REVOKED", "REAUTH_REQUIRED")
+                            and p_res_status == "POLICY_REVIEW_REQUIRED"
+                            and p_res_vis == "PUBLIC"
+                            and p_res_name
+                        ):
+                            probe_repo_name = p_res_name
+
+        live_public_verified = (
+            self._verify_live_github_repo_public(probe_repo_name) is not None
+            if probe_repo_name is not None
+            else False
+        )
 
         with self.pool.connection() as conn:
             with conn.transaction():
@@ -1243,11 +1412,11 @@ class HostedApiRuntime:
                     resource_id = str(row[1])
                     cur.execute(
                         """
-                        SELECT status
+                        SELECT status, visibility, source_account_id::text
                         FROM public.source_resources
                         WHERE workspace_id = %s::uuid
                           AND id = %s::uuid
-                        FOR SHARE
+                        FOR UPDATE
                         """,
                         (access.workspace_id, resource_id),
                     )
@@ -1259,18 +1428,83 @@ class HostedApiRuntime:
                     ):
                         raise SyncRunApiError(status_code=404, code="RESOURCE_NOT_FOUND")
 
+                    res_status = str(res_row[0])
+                    res_visibility = str(res_row[1])
+                    res_account_id = str(res_row[2])
                     current_version = int(row[2])
                     current_status = SyncRunStatus(str(row[3]))
                     retry_allowed = bool(row[4])
                     failure_reason_code = str(row[5]) if row[5] is not None else None
                     is_abandoned = bool(row[6])
 
+                    def _restore_public_resource_if_verified() -> bool:
+                        if not (
+                            live_public_verified
+                            and failure_reason_code in ("AUTH_REVOKED", "REAUTH_REQUIRED")
+                            and res_status == "POLICY_REVIEW_REQUIRED"
+                            and res_visibility == "PUBLIC"
+                        ):
+                            return False
+                        cur.execute(
+                            """
+                            UPDATE public.source_resources
+                            SET status = 'ACTIVE',
+                                last_visibility_checked_at = now()
+                            WHERE workspace_id = %s::uuid
+                              AND id = %s::uuid
+                              AND status = 'POLICY_REVIEW_REQUIRED'
+                              AND visibility = 'PUBLIC'
+                            """,
+                            (access.workspace_id, resource_id),
+                        )
+                        cur.execute(
+                            """
+                            UPDATE public.source_objects
+                            SET lifecycle_state = 'ACTIVE'
+                            WHERE workspace_id = %s::uuid
+                              AND source_resource_id = %s::uuid
+                              AND lifecycle_state = 'POLICY_REVIEW_REQUIRED'
+                            """,
+                            (access.workspace_id, resource_id),
+                        )
+                        cur.execute(
+                            """
+                            UPDATE public.content_units cu
+                            SET policy_state = 'ACTIVE'
+                            FROM public.source_object_revisions rev
+                            JOIN public.source_objects so
+                              ON so.workspace_id = rev.workspace_id
+                             AND so.id = rev.source_object_id
+                            WHERE cu.workspace_id = %s::uuid
+                              AND rev.workspace_id = cu.workspace_id
+                              AND rev.id = cu.source_object_revision_id
+                              AND so.source_resource_id = %s::uuid
+                              AND cu.policy_state = 'BLOCKED'
+                            """,
+                            (access.workspace_id, resource_id),
+                        )
+                        cur.execute(
+                            """
+                            UPDATE public.source_accounts
+                            SET status = 'ACTIVE',
+                                revoked_at = NULL
+                            WHERE workspace_id = %s::uuid
+                              AND id = %s::uuid
+                              AND token_secret_ref = %s
+                              AND status = 'REVOKED'
+                            """,
+                            (access.workspace_id, res_account_id, HOSTED_GITHUB_PUBLIC_SECRET_REF),
+                        )
+                        return True
+
                     if is_abandoned:
+                        restored = _restore_public_resource_if_verified()
                         return {
                             "id": run_uuid,
                             "status": current_status.value,
                             "is_abandoned": True,
                             "run_version": current_version,
+                            "resource_policy_restored": restored,
                         }
 
                     if current_status in ACTIVE_SYNC_RUN_STATUSES:
@@ -1322,11 +1556,13 @@ class HostedApiRuntime:
                         """,
                         (access.workspace_id, run_uuid),
                     )
+                    restored = _restore_public_resource_if_verified()
 
                     audit_meta: dict[str, Any] = {
                         "previous_run_version": current_version,
                         "new_run_version": next_version,
                         "source_resource_id": resource_id,
+                        "resource_policy_restored": restored,
                     }
                     if failure_reason_code:
                         audit_meta["failure_reason_code"] = failure_reason_code
@@ -1358,7 +1594,595 @@ class HostedApiRuntime:
                         "status": current_status.value,
                         "is_abandoned": True,
                         "run_version": next_version,
+                        "resource_policy_restored": restored,
                     }
+
+    def _inspect_live_github_repo_for_add(
+        self, owner: str, repo: str
+    ) -> tuple[dict[str, Any] | None, tuple[int, str, str] | None]:
+        """Inspect a GitHub repo outside DB transactions with 401 anonymous public fallback."""
+        safe_owner = quote(owner.strip(), safe="")
+        safe_repo = quote(repo.strip(), safe="")
+        url = f"https://api.github.com/repos/{safe_owner}/{safe_repo}"
+        has_token = bool(self._resolve_github_token(HOSTED_GITHUB_PUBLIC_SECRET_REF))
+        token_ref: str | None = HOSTED_GITHUB_PUBLIC_SECRET_REF if has_token else None
+        try:
+            payload, _ = self.github_transport.get_json(
+                url,
+                token_secret_ref=token_ref,
+                timeout_seconds=6.0,
+                max_bytes=256 * 1024,
+                require_credentials=False,
+            )
+        except GitHubProviderError as exc:
+            if token_ref is not None and exc.code is GitHubErrorCode.AUTH_REVOKED:
+                try:
+                    payload, _ = self.github_transport.get_json(
+                        url,
+                        token_secret_ref=None,
+                        timeout_seconds=6.0,
+                        max_bytes=256 * 1024,
+                        require_credentials=False,
+                    )
+                except GitHubProviderError as retry_exc:
+                    exc = retry_exc
+                    payload = None
+            else:
+                payload = None
+            if payload is None:
+                if exc.code is GitHubErrorCode.RATE_LIMITED:
+                    return None, (
+                        429,
+                        "GITHUB_RATE_LIMITED",
+                        "GitHub API 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.",
+                    )
+                if exc.code is GitHubErrorCode.NOT_FOUND_OR_INACCESSIBLE:
+                    return None, (
+                        404,
+                        "REPOSITORY_NOT_FOUND",
+                        f"공개 저장소({owner}/{repo})를 찾을 수 없거나 비공개 저장소입니다.",
+                    )
+                return None, (
+                    503,
+                    "GITHUB_PROVIDER_UNAVAILABLE",
+                    "GitHub 저장소 정보를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+                )
+
+        if not isinstance(payload, dict):
+            return None, (
+                503,
+                "GITHUB_PROVIDER_UNAVAILABLE",
+                "GitHub 응답 형식이 올바르지 않습니다.",
+            )
+        if payload.get("private") is not False or str(
+            payload.get("visibility") or "public"
+        ).strip().lower() != "public":
+            return None, (
+                403,
+                "REPOSITORY_NOT_PUBLIC",
+                "비공개(Private) 저장소는 보안 정책상 추가할 수 없습니다. 공개(Public) 저장소만 추가해 주세요.",
+            )
+        return payload, None
+
+    def list_discoverable_public_github_repos(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        owner: str | None = None,
+        query: str | None = None,
+        ephemeral_github_token: str | None = None,
+    ) -> dict[str, Any]:
+        """List public GitHub repos for the signed-in GitHub user (or explicit owner/repo query)."""
+        from career_memory_api.auth.postgres_guard import _normalize_uuid
+
+        ws_uuid = _normalize_uuid(access.workspace_id, "workspace_id")
+        usr_uuid = _normalize_uuid(access.user_id, "user_id")
+        github_login = ""
+        active_by_prov_id: dict[str, str] = {}
+        active_by_full_name: dict[str, str] = {}
+
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT
+                            set_config('transaction_read_only', 'on', true),
+                            set_config('app.current_workspace_id', %s, true),
+                            set_config('app.current_user_id', %s, true)
+                        """,
+                        (ws_uuid, usr_uuid),
+                    )
+                    cur.execute(
+                        """
+                        SELECT eim.username
+                        FROM public.external_identity_mappings eim
+                        WHERE eim.workspace_id = %s::uuid
+                          AND eim.provider = 'GITHUB'
+                          AND eim.username IS NOT NULL
+                        ORDER BY eim.verified_at DESC NULLS LAST, eim.created_at DESC
+                        LIMIT 1
+                        """,
+                        (ws_uuid,),
+                    )
+                    login_row = cur.fetchone()
+                    if login_row and login_row[0]:
+                        github_login = str(login_row[0]).strip()
+                    cur.execute(
+                        """
+                        SELECT sr.id::text, sr.provider_resource_id, sr.name
+                        FROM public.source_resources sr
+                        WHERE sr.workspace_id = %s::uuid
+                          AND sr.status <> 'DELETED'
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.deletion_jobs dj
+                              WHERE dj.workspace_id = sr.workspace_id
+                                AND dj.source_resource_id = sr.id
+                                AND dj.status IN ('PENDING', 'RUNNING', 'PARTIAL', 'SUCCEEDED')
+                          )
+                        """,
+                        (ws_uuid,),
+                    )
+                    for sr_id, prov_id, sr_name in cur.fetchall():
+                        active_by_prov_id[str(prov_id).strip()] = str(sr_id)
+                        active_by_full_name[str(sr_name).strip().lower()] = str(sr_id)
+
+        cleaned_q = (query or "").strip()
+        explicit_owner = (owner or "").strip().lstrip("@")
+        target_owner = explicit_owner or github_login
+        if cleaned_q and "/" in cleaned_q and _GITHUB_OWNER_REPO_RE.match(cleaned_q):
+            q_owner = cleaned_q.split("/", 1)[0]
+            if not target_owner:
+                target_owner = q_owner
+
+        sanitized_tok = _sanitize_ephemeral_github_token(ephemeral_github_token)
+        tok_reset = _REQUEST_EPHEMERAL_GITHUB_TOKEN.set(sanitized_tok)
+        try:
+            raw_items: list[dict[str, Any]] = []
+            seen_full_names: set[str] = set()
+
+            # 1. If user typed exact "owner/repo", inspect that public repo directly first
+            if cleaned_q and _GITHUB_OWNER_REPO_RE.match(cleaned_q):
+                q_owner, q_repo = cleaned_q.split("/", 1)
+                direct_repo, _err = self._inspect_live_github_repo_for_add(q_owner, q_repo)
+                if direct_repo is not None:
+                    fn = str(direct_repo.get("full_name") or cleaned_q).strip()
+                    if fn.lower() not in seen_full_names:
+                        seen_full_names.add(fn.lower())
+                        raw_items.append(direct_repo)
+
+            # 2. Fetch target_owner's public repos
+            if target_owner and re.match(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$", target_owner):
+                has_token = bool(self._resolve_github_token(HOSTED_GITHUB_PUBLIC_SECRET_REF))
+                token_ref: str | None = HOSTED_GITHUB_PUBLIC_SECRET_REF if has_token else None
+                list_url = (
+                    f"https://api.github.com/users/{quote(target_owner, safe='')}/repos"
+                    "?type=public&sort=pushed&direction=desc&per_page=100"
+                )
+                list_payload: Any = None
+                try:
+                    list_payload, _ = self.github_transport.get_json(
+                        list_url,
+                        token_secret_ref=token_ref,
+                        timeout_seconds=6.0,
+                        max_bytes=1024 * 1024,
+                        require_credentials=False,
+                    )
+                except GitHubProviderError as exc:
+                    if token_ref is not None and exc.code is GitHubErrorCode.AUTH_REVOKED:
+                        try:
+                            list_payload, _ = self.github_transport.get_json(
+                                list_url,
+                                token_secret_ref=None,
+                                timeout_seconds=6.0,
+                                max_bytes=1024 * 1024,
+                                require_credentials=False,
+                            )
+                        except GitHubProviderError as retry_exc:
+                            if retry_exc.code is GitHubErrorCode.RATE_LIMITED and not raw_items:
+                                raise GitHubConnectError(
+                                    status_code=429,
+                                    code="GITHUB_RATE_LIMITED",
+                                    message="GitHub API 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.",
+                                    retryable=True,
+                                ) from retry_exc
+                    elif exc.code is GitHubErrorCode.RATE_LIMITED and not raw_items:
+                        raise GitHubConnectError(
+                            status_code=429,
+                            code="GITHUB_RATE_LIMITED",
+                            message="GitHub API 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.",
+                            retryable=True,
+                        ) from exc
+
+                if isinstance(list_payload, list):
+                    for item in list_payload:
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("private") is not False:
+                            continue
+                        vis = str(item.get("visibility") or "public").strip().lower()
+                        if vis != "public":
+                            continue
+                        fn = str(item.get("full_name") or "").strip()
+                        if not fn or fn.lower() in seen_full_names:
+                            continue
+                        seen_full_names.add(fn.lower())
+                        raw_items.append(item)
+        finally:
+            _REQUEST_EPHEMERAL_GITHUB_TOKEN.reset(tok_reset)
+
+        q_lower = cleaned_q.lower()
+        results: list[dict[str, Any]] = []
+        for item in raw_items:
+            full_name = str(item.get("full_name") or "").strip()
+            if not full_name:
+                continue
+            desc = str(item.get("description") or "").strip()[:240]
+            lang = str(item.get("language") or "").strip()[:60]
+            if q_lower and "/" not in q_lower:
+                if (
+                    q_lower not in full_name.lower()
+                    and q_lower not in desc.lower()
+                    and q_lower not in lang.lower()
+                ):
+                    continue
+            prov_id = str(item.get("id") or "").strip()
+            default_branch = str(item.get("default_branch") or "main").strip()[:120]
+            html_url = str(item.get("html_url") or f"https://github.com/{full_name}").strip()
+            pushed_at = (
+                str(item.get("pushed_at")).strip()[:64]
+                if isinstance(item.get("pushed_at"), str) and item.get("pushed_at").strip()
+                else None
+            )
+            existing_sr_id = active_by_prov_id.get(prov_id) or active_by_full_name.get(
+                full_name.lower()
+            )
+            results.append(
+                {
+                    "provider_resource_id": prov_id,
+                    "full_name": full_name,
+                    "description": desc,
+                    "primary_language": lang,
+                    "default_branch": default_branch,
+                    "html_url": html_url,
+                    "pushed_at": pushed_at,
+                    "already_added": existing_sr_id is not None,
+                    "source_resource_id": existing_sr_id,
+                }
+            )
+
+        return {
+            "github_login": github_login,
+            "target_owner": target_owner,
+            "items": results[:100],
+        }
+
+    def add_or_readd_public_github_repo(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        repository_full_name: str,
+        ephemeral_github_token: str | None = None,
+    ) -> dict[str, Any]:
+        """Verify a public GitHub repo live and add/re-add it to the workspace allowlist."""
+        import json
+
+        if access.role not in ("OWNER", "MEMBER"):
+            raise WorkspaceMembershipDeniedError(
+                "Workspace role does not permit registering repositories."
+            )
+        owner, repo_name = parse_repository_full_name(repository_full_name)
+
+        sanitized_tok = _sanitize_ephemeral_github_token(ephemeral_github_token)
+        tok_reset = _REQUEST_EPHEMERAL_GITHUB_TOKEN.set(sanitized_tok)
+        try:
+            repo_data, err_info = self._inspect_live_github_repo_for_add(owner, repo_name)
+        finally:
+            _REQUEST_EPHEMERAL_GITHUB_TOKEN.reset(tok_reset)
+
+        if err_info is not None or repo_data is None:
+            status_code, code, message = err_info or (
+                503,
+                "GITHUB_PROVIDER_UNAVAILABLE",
+                "GitHub 저장소 정보를 확인하지 못했습니다.",
+            )
+            raise GitHubConnectError(
+                status_code=status_code,
+                code=code,
+                message=message,
+                retryable=status_code in (429, 503),
+            )
+
+        raw_id = repo_data.get("id")
+        if raw_id is None or isinstance(raw_id, bool):
+            raise GitHubConnectError(
+                status_code=503,
+                code="GITHUB_PROVIDER_UNAVAILABLE",
+                message="GitHub 저장소 식별자를 확인할 수 없습니다.",
+            )
+        prov_res_id = str(raw_id).strip()
+        full_name = str(repo_data.get("full_name") or f"{owner}/{repo_name}").strip()
+        canonical_url = str(
+            repo_data.get("html_url") or f"https://github.com/{full_name}"
+        ).strip()
+        default_branch = str(repo_data.get("default_branch") or "main").strip()[:120]
+        description = str(repo_data.get("description") or "").strip()[:240]
+        primary_language = str(repo_data.get("language") or "").strip()[:60]
+        pushed_at = (
+            str(repo_data.get("pushed_at")).strip()[:64]
+            if isinstance(repo_data.get("pushed_at"), str) and repo_data.get("pushed_at").strip()
+            else None
+        )
+        now = self._utc_now()
+
+        with self.pool.connection() as conn:
+            with workspace_scoped_transaction(conn, access) as cur:
+                cur.execute(
+                    """
+                    SELECT role
+                    FROM public.workspace_memberships
+                    WHERE workspace_id = %s::uuid
+                      AND user_id = %s::uuid
+                      AND revoked_at IS NULL
+                    """,
+                    (access.workspace_id, access.user_id),
+                )
+                m_row = cur.fetchone()
+                if m_row is None or str(m_row[0]) not in ("OWNER", "MEMBER"):
+                    raise WorkspaceMembershipDeniedError(
+                        "Workspace membership does not permit registering repositories."
+                    )
+
+                # Ensure active GITHUB source_account exists in workspace
+                cur.execute(
+                    """
+                    SELECT id::text, status, token_secret_ref
+                    FROM public.source_accounts
+                    WHERE workspace_id = %s::uuid
+                      AND provider = 'GITHUB'
+                    ORDER BY
+                        CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END ASC,
+                        created_at DESC
+                    LIMIT 1
+                    FOR UPDATE
+                    """,
+                    (access.workspace_id,),
+                )
+                sa_row = cur.fetchone()
+                if sa_row is not None:
+                    source_account_id = str(sa_row[0])
+                    if (
+                        str(sa_row[1]) != "ACTIVE"
+                        and str(sa_row[2]) == HOSTED_GITHUB_PUBLIC_SECRET_REF
+                    ):
+                        cur.execute(
+                            """
+                            UPDATE public.source_accounts
+                            SET status = 'ACTIVE', revoked_at = NULL
+                            WHERE workspace_id = %s::uuid
+                              AND id = %s::uuid
+                            """,
+                            (access.workspace_id, source_account_id),
+                        )
+                else:
+                    cur.execute(
+                        """
+                        SELECT external_user_id
+                        FROM public.external_identity_mappings
+                        WHERE workspace_id = %s::uuid
+                          AND provider = 'GITHUB'
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        """,
+                        (access.workspace_id,),
+                    )
+                    ext_row = cur.fetchone()
+                    ext_id = (
+                        str(ext_row[0]).strip()
+                        if ext_row and ext_row[0]
+                        else f"gh-{access.user_id[:12]}"
+                    )
+                    source_account_id = str(uuid.uuid4())
+                    cur.execute(
+                        """
+                        INSERT INTO public.source_accounts (
+                            id, workspace_id, provider, external_account_id,
+                            token_secret_ref, scopes, status, revoked_at
+                        )
+                        VALUES (
+                            %s::uuid, %s::uuid, 'GITHUB', %s,
+                            %s, ARRAY['read:user']::text[], 'ACTIVE', NULL
+                        )
+                        """,
+                        (
+                            source_account_id,
+                            access.workspace_id,
+                            ext_id,
+                            HOSTED_GITHUB_PUBLIC_SECRET_REF,
+                        ),
+                    )
+
+                cur.execute(
+                    """
+                    SELECT id::text, status
+                    FROM public.source_resources
+                    WHERE workspace_id = %s::uuid
+                      AND source_account_id = %s::uuid
+                      AND provider_resource_id = %s
+                    FOR UPDATE
+                    """,
+                    (access.workspace_id, source_account_id, prov_res_id),
+                )
+                existing = cur.fetchone()
+                resource_id: str | None = None
+                recreated = False
+
+                if existing is not None:
+                    old_sr_id, old_status = str(existing[0]), str(existing[1])
+                    cur.execute(
+                        """
+                        SELECT status
+                        FROM public.deletion_jobs
+                        WHERE workspace_id = %s::uuid
+                          AND source_resource_id = %s::uuid
+                        ORDER BY requested_at DESC
+                        LIMIT 1
+                        """,
+                        (access.workspace_id, old_sr_id),
+                    )
+                    dj_row = cur.fetchone()
+                    dj_status = str(dj_row[0]) if dj_row is not None else None
+
+                    if dj_status in ("PENDING", "RUNNING", "PARTIAL"):
+                        if isinstance(self.wake_notifier, HttpCloudRunWakeNotifier):
+                            self.wake_notifier.notify_deletion_job_async(
+                                workspace_id=access.workspace_id
+                            )
+                        raise GitHubConnectError(
+                            status_code=409,
+                            code="RESOURCE_DELETION_IN_PROGRESS",
+                            message="이전 삭제 작업이 마무리 중입니다. 잠시 후 다시 추가해 주세요.",
+                            retryable=True,
+                        )
+
+                    if old_status == "DELETED" or dj_status == "SUCCEEDED":
+                        # Retire the fully purged old resource's provider_resource_id while preserving
+                        # its DELETED status + SUCCEEDED deletion fence forever, then insert a fresh row.
+                        cur.execute(
+                            """
+                            UPDATE public.source_resources
+                            SET provider_resource_id = %s
+                            WHERE workspace_id = %s::uuid
+                              AND id = %s::uuid
+                            """,
+                            (
+                                f"{prov_res_id}:deleted:{old_sr_id}",
+                                access.workspace_id,
+                                old_sr_id,
+                            ),
+                        )
+                        recreated = True
+                    else:
+                        # Active (or previously POLICY_REVIEW_REQUIRED but now live-confirmed PUBLIC)
+                        cur.execute(
+                            """
+                            UPDATE public.source_resources
+                            SET name = %s,
+                                canonical_url = %s,
+                                visibility = 'PUBLIC',
+                                status = 'ACTIVE',
+                                last_visibility_checked_at = %s
+                            WHERE workspace_id = %s::uuid
+                              AND id = %s::uuid
+                            """,
+                            (
+                                full_name,
+                                canonical_url,
+                                now,
+                                access.workspace_id,
+                                old_sr_id,
+                            ),
+                        )
+                        resource_id = old_sr_id
+
+                if resource_id is None:
+                    resource_id = str(uuid.uuid4())
+                    cur.execute(
+                        """
+                        INSERT INTO public.source_resources (
+                            id, workspace_id, source_account_id, provider_resource_id,
+                            resource_type, name, canonical_url, visibility,
+                            processing_mode, raw_storage_mode, raw_retention_seconds,
+                            status, policy_version, consent_version, last_visibility_checked_at,
+                            created_at
+                        )
+                        VALUES (
+                            %s::uuid, %s::uuid, %s::uuid, %s,
+                            'GITHUB_REPOSITORY', %s, %s, 'PUBLIC',
+                            'PUBLIC_CLOUD', 'NONE', NULL,
+                            'ACTIVE', 'plan-c-v1', NULL, %s, %s
+                        )
+                        """,
+                        (
+                            resource_id,
+                            access.workspace_id,
+                            source_account_id,
+                            prov_res_id,
+                            full_name,
+                            canonical_url,
+                            now,
+                            now,
+                        ),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO public.audit_events (
+                            id, workspace_id, actor_type, actor_id,
+                            action, target_type, target_id, redacted_metadata, created_at
+                        )
+                        VALUES (
+                            %s::uuid, %s::uuid, %s, %s::uuid,
+                            'SOURCE_RESOURCE_REGISTERED', 'SOURCE_RESOURCE', %s::uuid, %s::jsonb, %s
+                        )
+                        """,
+                        (
+                            str(uuid.uuid4()),
+                            access.workspace_id,
+                            AuditActorType.USER.value,
+                            access.user_id,
+                            resource_id,
+                            json.dumps(
+                                {
+                                    "source_account_id": source_account_id,
+                                    "provider_resource_id": prov_res_id,
+                                    "repository": full_name,
+                                    "visibility": "PUBLIC",
+                                    "readded_after_purge": recreated,
+                                },
+                                sort_keys=True,
+                            ),
+                            now,
+                        ),
+                    )
+
+        # Warm summary cache with fresh live metadata
+        with self._repo_summary_cache_lock:
+            self._repo_summary_cache[full_name.lower()] = _CachedRepoGitHubSummary(
+                fetched_at_monotonic=self._monotonic_clock(),
+                default_branch=default_branch,
+                description=description,
+                primary_language=primary_language,
+                last_pushed_at=pushed_at,
+                has_estimates=False,
+                estimated_commits=None,
+                estimated_pull_requests=None,
+            )
+
+        summary = BootstrapResourceSummary(
+            source_resource_id=resource_id,
+            source_account_id=source_account_id,
+            provider_resource_id=prov_res_id,
+            repository_full_name=full_name,
+            canonical_url=canonical_url,
+            visibility="PUBLIC",
+            status="ACTIVE",
+            default_branch=default_branch,
+            description=description,
+            primary_language=primary_language,
+            estimated_commits=None,
+            estimated_pull_requests=None,
+            count_source="UNKNOWN",
+            last_pushed_at=pushed_at,
+            latest_sync_run_id=None,
+            latest_sync_run_status=None,
+            latest_processing_status=None,
+            latest_import_ready=False,
+        )
+        return {
+            "resource": summary.to_dict(),
+            "readded_after_purge": recreated,
+        }
 
     def set_ephemeral_public_github_token(self, token: str) -> None:
         cleaned = token.strip()
@@ -1583,6 +2407,29 @@ def create_hosted_api_app(
                 retryable=True,
             )
 
+        if outcome == "NO_WORKSPACE" and requested_ws is None:
+            rejoined_ws_id: str | None = None
+            try:
+                rejoined_ws_id = runtime.try_rejoin_withdrawn_account(claims=claims)
+            except Exception:  # noqa: BLE001
+                rejoined_ws_id = None
+            if rejoined_ws_id is not None:
+                try:
+                    outcome, payload = runtime.resolve_and_build_session_payload(
+                        claims=claims,
+                        requested_workspace_id=rejoined_ws_id,
+                        ephemeral_github_token=ephemeral_gh_token,
+                        enrich_github_mode=enrich_mode,
+                    )
+                except AccessVerificationUnavailableError:
+                    return _session_error_response(
+                        request=request,
+                        status_code=503,
+                        code="AUTH_VERIFICATION_UNAVAILABLE",
+                        message="Authentication verification service is temporarily unavailable.",
+                        retryable=True,
+                    )
+
         if outcome == "USER_NOT_ENROLLED":
             return _session_error_response(
                 request=request,
@@ -1603,6 +2450,77 @@ def create_hosted_api_app(
         response.headers["Cache-Control"] = PRIVATE_NO_STORE_HEADER
         response.headers["CDN-Cache-Control"] = "no-store"
         return payload.to_dict()
+
+    @app.post("/v1/me/withdraw", include_in_schema=False)
+    async def withdraw_account_route(
+        request: Request, response: Response
+    ) -> dict[str, Any]:
+        access = _guard_access_resolver(request)
+        reason: str | None = None
+        try:
+            body = await request.json()
+            if isinstance(body, dict) and isinstance(body.get("reason"), str):
+                reason = body["reason"]
+        except ValueError:
+            reason = None
+        result = runtime.withdraw_current_account(access, reason=reason)
+        response.headers["Cache-Control"] = PRIVATE_NO_STORE_HEADER
+        response.headers["CDN-Cache-Control"] = "no-store"
+        return result
+
+    @app.get("/v1/sources/github/public-repos", include_in_schema=False)
+    def list_public_github_repos_route(
+        request: Request, response: Response
+    ) -> dict[str, Any]:
+        access = _guard_access_resolver(request)
+        owner = (request.query_params.get("owner") or "").strip() or None
+        query = (request.query_params.get("q") or "").strip() or None
+        ephemeral_gh_token = _sanitize_ephemeral_github_token(
+            request.headers.get(EPHEMERAL_GITHUB_PUBLIC_TOKEN_HEADER)
+        )
+        result = runtime.list_discoverable_public_github_repos(
+            access,
+            owner=owner,
+            query=query,
+            ephemeral_github_token=ephemeral_gh_token,
+        )
+        response.headers["Cache-Control"] = PRIVATE_NO_STORE_HEADER
+        response.headers["CDN-Cache-Control"] = "no-store"
+        return result
+
+    @app.post("/v1/sources/github/public-repos", status_code=201, include_in_schema=False)
+    async def add_public_github_repo_route(
+        request: Request, response: Response
+    ) -> dict[str, Any]:
+        access = _guard_access_resolver(request)
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise GitHubConnectError(
+                status_code=422,
+                code="INVALID_REQUEST_BODY",
+                message="Request body must be valid JSON.",
+            ) from exc
+        repo_full_name = (
+            body.get("repository_full_name") if isinstance(body, dict) else None
+        )
+        if not isinstance(repo_full_name, str) or not repo_full_name.strip():
+            raise GitHubConnectError(
+                status_code=422,
+                code="INVALID_REQUEST_BODY",
+                message="repository_full_name (owner/repo) is required.",
+            )
+        ephemeral_gh_token = _sanitize_ephemeral_github_token(
+            request.headers.get(EPHEMERAL_GITHUB_PUBLIC_TOKEN_HEADER)
+        )
+        result = runtime.add_or_readd_public_github_repo(
+            access,
+            repository_full_name=repo_full_name.strip(),
+            ephemeral_github_token=ephemeral_gh_token,
+        )
+        response.headers["Cache-Control"] = PRIVATE_NO_STORE_HEADER
+        response.headers["CDN-Cache-Control"] = "no-store"
+        return result
 
     @app.post("/v1/sync-runs/{run_id}/abandon", include_in_schema=False)
     def abandon_sync_run_route(

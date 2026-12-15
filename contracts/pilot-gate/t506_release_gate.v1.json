@@ -1,5 +1,5 @@
 {
-  "deterministic_gate_sha256": "sha256:72433f8cae78c80d91e9e7bdc8165e0e334ef4a18ec3e6e83556b5b1b4f5ec27",
+  "deterministic_gate_sha256": "sha256:39761f9fcdaae8859721d2d9fd5f11f74b8edf55aebaa55a0da2dbc83e386249",
   "evidence_bundles": [
     {
       "bundle_id": "B-004",
@@ -85,7 +85,7 @@
       "bundle_id": "T-505/INF-10",
       "checks_passed": 7,
       "checks_total": 7,
-      "file_sha256": "sha256:2bd31b89c363d4e23a3296be16fcbe0b0581170ccfa60337e038b039ca8686c8",
+      "file_sha256": "sha256:2b1a3bf45b5adca555375b36138312e9fef71913327b7bf0d5c8c701a627c812",
       "findings": [],
       "metrics": {
         "paid_pitr_assumed": false,
@@ -101,7 +101,7 @@
       "bundle_id": "T-504A",
       "checks_passed": 7,
       "checks_total": 7,
-      "file_sha256": "sha256:39093c9b6ee13ec819036592bd5b8025b8e4eba5932edb37cb3b2569693e85e9",
+      "file_sha256": "sha256:0f40e8a07c6eff585123f4246ee62edd5000130a349a3ee6f1342f65f6127a77",
       "findings": [],
       "metrics": {
         "barrier_synchronized_scenarios": 4,

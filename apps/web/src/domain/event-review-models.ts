@@ -122,6 +122,7 @@ export interface WorkEventSummaryItem {
   direct_commit_badge: DirectCommitBadgeDto | null;
   composite_summary: CompositeSummaryDto | null;
   activity_summary?: ActivitySummaryDto | null;
+  split_parent_event_id?: string | null;
   policy_state: EventPolicyState;
 }
 
@@ -289,6 +290,18 @@ export interface SplitPartitionInput {
 export interface SplitWorkEventResponse {
   superseded_parent: WorkEventDetailResponse;
   created_segments: WorkEventDetailResponse[];
+}
+
+export interface UnsplitWorkEventResponse {
+  restored_parent: WorkEventDetailResponse;
+  superseded_segment_ids: string[];
+  revoked_constraint_ids: string[];
+  invalidated_downstream_count: number;
+  stale_downstream_impact: {
+    stale_fact_count: number;
+    stale_claim_count: number;
+    stale_export_count: number;
+  };
 }
 
 export interface MergeWorkEventsResponse {

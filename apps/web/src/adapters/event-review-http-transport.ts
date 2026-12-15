@@ -14,6 +14,7 @@ import type {
   RewindPipelineInput,
   RewindPipelineResponse,
   SplitWorkEventInput,
+  UnsplitWorkEventInput,
 } from "@/adapters/event-review-adapter";
 import {
   generateUuidV4,
@@ -45,6 +46,7 @@ import type {
   ReviewActionRecord,
   ReviewFlagCode,
   SplitWorkEventResponse,
+  UnsplitWorkEventResponse,
   VersionHistoryEntry,
   WorkEventDetailResponse,
   WorkEventListResponse,
@@ -762,6 +764,7 @@ export function normalizeWorkEventSummary(
     direct_commit_badge: normalizeDirectCommitBadge(obj.direct_commit_badge),
     composite_summary: normalizeCompositeSummary(obj.composite_summary),
     activity_summary: normalizeActivitySummary(obj.activity_summary),
+    split_parent_event_id: asOptionalString(obj.split_parent_event_id),
     policy_state: normalizePolicyState(obj.policy_state),
   };
 }
@@ -860,6 +863,36 @@ export function normalizeSplitWorkEventResponse(
   return {
     superseded_parent: normalizeWorkEventDetail(obj.superseded_parent),
     created_segments: rawSegments.map((s) => normalizeWorkEventDetail(s)),
+  };
+}
+
+export function normalizeUnsplitWorkEventResponse(
+  raw: unknown
+): UnsplitWorkEventResponse {
+  const obj = asRecord(raw) ?? {};
+  const rawImpact = asRecord(obj.stale_downstream_impact) ?? {};
+  return {
+    restored_parent: normalizeWorkEventDetail(obj.restored_parent),
+    superseded_segment_ids: asStringArray(obj.superseded_segment_ids),
+    revoked_constraint_ids: asStringArray(obj.revoked_constraint_ids),
+    invalidated_downstream_count:
+      typeof obj.invalidated_downstream_count === "number"
+        ? obj.invalidated_downstream_count
+        : 0,
+    stale_downstream_impact: {
+      stale_fact_count:
+        typeof rawImpact.stale_fact_count === "number"
+          ? rawImpact.stale_fact_count
+          : 0,
+      stale_claim_count:
+        typeof rawImpact.stale_claim_count === "number"
+          ? rawImpact.stale_claim_count
+          : 0,
+      stale_export_count:
+        typeof rawImpact.stale_export_count === "number"
+          ? rawImpact.stale_export_count
+          : 0,
+    },
   };
 }
 
@@ -1511,6 +1544,26 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
         partitions: input.partitions,
       },
       normalize: (raw) => normalizeSplitWorkEventResponse(raw),
+    });
+  }
+
+  public async unsplitWorkEvent(
+    input: UnsplitWorkEventInput
+  ): Promise<EventReviewResult<UnsplitWorkEventResponse>> {
+    const idempotencyKey = input.idempotency_key ?? this.keyGenerator();
+    return this.requestJson<UnsplitWorkEventResponse>({
+      method: "POST",
+      path: `/v1/work-events/${encodeURIComponent(input.event_id)}/actions/unsplit`,
+      headers: {
+        "If-Match": buildVersionEtag(input.expected_version),
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: {
+        expected_version: input.expected_version,
+        reason: input.reason ?? "User restored original WorkEvent from split segments",
+        idempotency_key: idempotencyKey,
+      },
+      normalize: (raw) => normalizeUnsplitWorkEventResponse(raw),
     });
   }
 

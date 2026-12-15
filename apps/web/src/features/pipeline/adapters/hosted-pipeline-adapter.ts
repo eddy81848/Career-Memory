@@ -12,6 +12,7 @@ import {
 import type { ClaimReviewAdapter } from "@/adapters/claim-review-adapter";
 import type { EventReviewAdapter } from "@/adapters/event-review-adapter";
 import {
+  createHostedBffFetch,
   createHostedClaimReviewTransport,
   createHostedEventReviewTransport,
   createHostedMemoryOpsTransport,
@@ -19,6 +20,7 @@ import {
   HostedAuthUnavailableError,
   HostedImportServiceAdapter,
   logoutHostedSession,
+  withdrawHostedAccount,
   type HostedBackendSession,
 } from "@/adapters/hosted-bff-client";
 import type { ImportServiceAdapter } from "@/adapters/import-service-adapter";
@@ -29,6 +31,7 @@ import {
   fetchLocalDevBootstrap,
   LiveImportServiceAdapter,
   mapBootstrapResourceToPublicOption,
+  type BootstrapResourceItem,
   type LocalDevBootstrapResponse,
 } from "@/adapters/live-runtime-client";
 import type { MemoryOpsAdapter } from "@/adapters/memory-ops-adapter";
@@ -51,6 +54,7 @@ import type {
   MergeWorkEventsResponse,
   SplitPartitionInput,
   SplitWorkEventResponse,
+  UnsplitWorkEventResponse,
   WorkEventDetailResponse,
   WorkEventSummaryItem,
 } from "@/domain/event-review-models";
@@ -86,23 +90,29 @@ import {
   type RepositoryCandidate,
 } from "../types";
 import type {
+  AddPublicRepoResult,
   AnalysisExecutionOptions,
   AnalysisExecutionResult,
   BatchProgressCallback,
   BulkProposalMutationResult,
   ClaimGenerationExecutionOptions,
+  DeleteProjectRepositoryResult,
   DisconnectLlmResult,
+  DiscoverableGitHubRepo,
+  DiscoverPublicReposResult,
   EditProposalOptions,
   EditProposalResult,
   ImportExecutionOptions,
   ImportExecutionResult,
   PipelineAdapter,
+  PreviewDeleteProjectResult,
   ProposalMutationPatch,
   RefreshRepositoriesResult,
   RefreshWorkEventsResult,
   RewindPipelineResult,
   RuntimeHydrationResult,
   Step1AuthResult,
+  WithdrawAccountResult,
 } from "./pipeline-adapter";
 
 /**
@@ -576,6 +586,61 @@ export class HostedPipelineAdapter implements PipelineAdapter {
   private maxExportTsByRepo = new Map<string, string>();
   private maxClaimTsGlobal: string | null = null;
   private maxExportTsGlobal: string | null = null;
+  private deletedRepoIds = new Set<string>();
+
+  private clearLocalSessionState(): void {
+    this.csrfToken = null;
+    this.workspaceId = null;
+    this.hostedSession = null;
+    this.liveBootstrap = null;
+    this.importAdapter = null;
+    this.eventAdapter = null;
+    this.claimAdapter = null;
+    this.memoryOpsAdapter = null;
+    this.activeEventsByRepo.clear();
+    this.rejectedEventsByRepo.clear();
+    this.eventIdToRepoId.clear();
+    this.pipelineState = null;
+    this.maxClaimTsByRepo.clear();
+    this.maxExportTsByRepo.clear();
+    this.maxClaimTsGlobal = null;
+    this.maxExportTsGlobal = null;
+    this.deletedRepoIds.clear();
+  }
+
+  private createRuntimeApiRequest(): {
+    basePrefix: string;
+    fetchApi: typeof fetch;
+  } | null {
+    if (this.mode === "hosted") {
+      if (!this.workspaceId || !this.csrfToken) return null;
+      return {
+        basePrefix: "/bff",
+        fetchApi: createHostedBffFetch({
+          workspaceId: this.workspaceId,
+          csrfToken: this.csrfToken,
+          fetchImpl: this.fetchImpl,
+        }),
+      };
+    }
+    if (!this.liveBootstrap) return null;
+    const boot = this.liveBootstrap;
+    const baseFetch = this.fetchImpl;
+    const liveFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      headers.set("Authorization", `Bearer ${boot.access_token}`);
+      headers.set("X-Workspace-ID", boot.workspace_id);
+      return baseFetch(input, {
+        ...init,
+        cache: "no-store",
+        headers,
+      });
+    }) as typeof fetch;
+    return {
+      basePrefix: "",
+      fetchApi: liveFetch,
+    };
+  }
 
   private toSummaryItem(
     detail: WorkEventDetailResponse,
@@ -610,6 +675,8 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         detail.composite_summary ?? fallback?.composite_summary ?? null,
       activity_summary:
         detail.activity_summary ?? fallback?.activity_summary ?? null,
+      split_parent_event_id:
+        detail.split_parent_event_id ?? fallback?.split_parent_event_id ?? null,
       policy_state: detail.policy_state,
     };
   }
@@ -1441,22 +1508,68 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     if (this.mode === "hosted" && (csrfToken ?? this.csrfToken)) {
       await logoutHostedSession((csrfToken ?? this.csrfToken)!, this.fetchImpl);
     }
-    this.csrfToken = null;
-    this.workspaceId = null;
-    this.hostedSession = null;
-    this.liveBootstrap = null;
-    this.importAdapter = null;
-    this.eventAdapter = null;
-    this.claimAdapter = null;
-    this.memoryOpsAdapter = null;
-    this.activeEventsByRepo.clear();
-    this.rejectedEventsByRepo.clear();
-    this.eventIdToRepoId.clear();
-    this.pipelineState = null;
-    this.maxClaimTsByRepo.clear();
-    this.maxExportTsByRepo.clear();
-    this.maxClaimTsGlobal = null;
-    this.maxExportTsGlobal = null;
+    this.clearLocalSessionState();
+  }
+
+  public async withdrawAccount(
+    csrfToken: string | null
+  ): Promise<WithdrawAccountResult> {
+    if (this.mode === "hosted") {
+      const token = csrfToken ?? this.csrfToken;
+      if (!token) {
+        return {
+          ok: false,
+          error: "인증 세션이 만료되었습니다. 새로고침 후 다시 시도해 주세요.",
+        };
+      }
+      const res = await withdrawHostedAccount(token, {
+        workspaceId: this.workspaceId,
+        fetchImpl: this.fetchImpl,
+      });
+      if (!res.ok) return res;
+      this.clearLocalSessionState();
+      return { ok: true };
+    }
+
+    const runtimeReq = this.createRuntimeApiRequest();
+    if (!runtimeReq) {
+      return { ok: false, error: "활성 세션 정보를 찾을 수 없습니다." };
+    }
+    try {
+      const res = await runtimeReq.fetchApi(
+        `${runtimeReq.basePrefix}/v1/me/withdraw`,
+        {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ reason: "User requested account withdrawal" }),
+        }
+      );
+      if (!res.ok) {
+        let msg = `회원 탈퇴 처리에 실패했습니다 (HTTP ${res.status}).`;
+        try {
+          const parsed = (await res.json()) as {
+            error?: { message?: string };
+          };
+          if (parsed?.error?.message) msg = parsed.error.message;
+        } catch {
+          // ignore
+        }
+        return { ok: false, error: msg };
+      }
+      this.clearLocalSessionState();
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "회원 탈퇴 요청 중 오류가 발생했습니다.",
+      };
+    }
   }
 
   public async saveLlmConfig(input: {
@@ -1557,8 +1670,242 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     }
     return {
       ok: true,
-      repositories: boot.data.repositories.map(mapRepoOptionToCandidate),
+      repositories: boot.data.repositories
+        .filter((repo) => !this.deletedRepoIds.has(repo.repoId))
+        .map(mapRepoOptionToCandidate),
     };
+  }
+
+  public async discoverPublicGitHubRepos(options?: {
+    owner?: string;
+    query?: string;
+  }): Promise<DiscoverPublicReposResult> {
+    const runtimeReq = this.createRuntimeApiRequest();
+    if (!runtimeReq) {
+      return { ok: false, error: "저장소 검색 서비스에 연결되지 않았습니다." };
+    }
+    const params = new URLSearchParams();
+    if (options?.owner?.trim()) params.set("owner", options.owner.trim());
+    if (options?.query?.trim()) params.set("q", options.query.trim());
+    const qs = params.toString();
+    const url = `${runtimeReq.basePrefix}/v1/sources/github/public-repos${qs ? `?${qs}` : ""}`;
+    try {
+      const res = await runtimeReq.fetchApi(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) {
+        let msg = `GitHub 공개 저장소를 불러오지 못했습니다 (HTTP ${res.status}).`;
+        try {
+          const parsed = (await res.json()) as {
+            error?: { message?: string };
+          };
+          if (parsed?.error?.message) msg = parsed.error.message;
+        } catch {
+          // ignore
+        }
+        return { ok: false, error: msg };
+      }
+      const data = (await res.json()) as {
+        github_login?: string;
+        target_owner?: string;
+        items?: Array<{
+          provider_resource_id?: string;
+          full_name?: string;
+          description?: string;
+          primary_language?: string;
+          default_branch?: string;
+          html_url?: string;
+          pushed_at?: string | null;
+          already_added?: boolean;
+          source_resource_id?: string | null;
+        }>;
+      };
+      const items: DiscoverableGitHubRepo[] = Array.isArray(data.items)
+        ? data.items
+            .filter((item) => Boolean(item.full_name))
+            .map((item) => ({
+              providerResourceId: String(item.provider_resource_id ?? ""),
+              fullName: String(item.full_name ?? ""),
+              description: String(item.description ?? ""),
+              primaryLanguage: String(item.primary_language ?? ""),
+              defaultBranch: String(item.default_branch ?? "main"),
+              htmlUrl:
+                String(item.html_url ?? "") ||
+                `https://github.com/${String(item.full_name ?? "")}`,
+              pushedAt: item.pushed_at ?? null,
+              alreadyAdded: Boolean(item.already_added),
+              sourceResourceId: item.source_resource_id ?? null,
+            }))
+        : [];
+      return {
+        ok: true,
+        githubLogin: data.github_login ?? "",
+        targetOwner: data.target_owner ?? "",
+        items,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "GitHub 공개 저장소 조회 중 오류가 발생했습니다.",
+      };
+    }
+  }
+
+  public async addPublicGitHubRepo(
+    repositoryFullName: string
+  ): Promise<AddPublicRepoResult> {
+    const trimmed = repositoryFullName.trim();
+    if (!trimmed) {
+      return { ok: false, error: "owner/repo 형식의 저장소 이름을 입력해 주세요." };
+    }
+    const runtimeReq = this.createRuntimeApiRequest();
+    if (!runtimeReq) {
+      return { ok: false, error: "저장소 추가 서비스에 연결되지 않았습니다." };
+    }
+    try {
+      const res = await runtimeReq.fetchApi(
+        `${runtimeReq.basePrefix}/v1/sources/github/public-repos`,
+        {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ repository_full_name: trimmed }),
+        }
+      );
+      if (!res.ok) {
+        let msg = `공개 저장소 추가에 실패했습니다 (HTTP ${res.status}).`;
+        try {
+          const parsed = (await res.json()) as {
+            error?: { message?: string };
+          };
+          if (parsed?.error?.message) msg = parsed.error.message;
+        } catch {
+          // ignore
+        }
+        return { ok: false, error: msg };
+      }
+      const data = (await res.json()) as {
+        resource?: BootstrapResourceItem;
+        readded_after_purge?: boolean;
+      };
+      if (!data.resource?.source_resource_id) {
+        return {
+          ok: false,
+          error: "서버에서 추가된 저장소 정보를 반환하지 않았습니다.",
+        };
+      }
+      const addedCandidate = mapRepoOptionToCandidate(
+        mapBootstrapResourceToPublicOption(data.resource)
+      );
+      this.deletedRepoIds.delete(addedCandidate.repoId);
+
+      // Sync importAdapter's internal allowlist so Step 1 import recognizes the new repo immediately
+      let refreshedRepos: RepositoryCandidate[] | undefined;
+      const refreshed = await this.refreshRepositoriesSafe();
+      if (refreshed.ok && refreshed.repositories) {
+        const hasAdded = refreshed.repositories.some(
+          (r) => r.repoId === addedCandidate.repoId
+        );
+        refreshedRepos = hasAdded
+          ? refreshed.repositories.map((r) =>
+              r.repoId === addedCandidate.repoId
+                ? {
+                    ...r,
+                    description: r.description || addedCandidate.description,
+                    primaryLanguage:
+                      r.primaryLanguage || addedCandidate.primaryLanguage,
+                    defaultBranch:
+                      r.defaultBranch || addedCandidate.defaultBranch,
+                    lastPushedAt: r.lastPushedAt || addedCandidate.lastPushedAt,
+                  }
+                : r
+            )
+          : [addedCandidate, ...refreshed.repositories];
+      }
+
+      return {
+        ok: true,
+        repository: addedCandidate,
+        repositories: refreshedRepos,
+        readdedAfterPurge: Boolean(data.readded_after_purge),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : "공개 저장소 추가 중 네트워크 오류가 발생했습니다.",
+      };
+    }
+  }
+
+  public async previewDeleteProjectRepository(
+    repoId: string
+  ): Promise<PreviewDeleteProjectResult> {
+    if (!this.memoryOpsAdapter) {
+      return { ok: false, error: "삭제 서비스에 연결되지 않았습니다." };
+    }
+    const res = await this.memoryOpsAdapter.previewSourceDeletion(repoId);
+    if (!res.ok) {
+      return { ok: false, error: res.error.message };
+    }
+    const c = res.data.impact_counts;
+    return {
+      ok: true,
+      impact: {
+        workEvents: c.work_events,
+        facts: c.facts,
+        claims: c.claims_draft + c.claims_edited + c.claims_approved,
+        exports: c.server_exports,
+        sourceObjects: c.contributions + c.search_index_entries,
+      },
+    };
+  }
+
+  public async deleteProjectRepository(
+    repoId: string
+  ): Promise<DeleteProjectRepositoryResult> {
+    if (!this.memoryOpsAdapter) {
+      return { ok: false, error: "삭제 서비스에 연결되지 않았습니다." };
+    }
+    const preview = await this.memoryOpsAdapter.previewSourceDeletion(repoId);
+    if (!preview.ok) {
+      return { ok: false, error: preview.error.message };
+    }
+    const confirm = await this.memoryOpsAdapter.confirmSourceDeletion({
+      source_resource_id: repoId,
+      preview_token: preview.data.preview_token,
+      expected_resource_version: preview.data.resource_version,
+      expected_impact_scope_version: preview.data.impact_scope_version,
+      acknowledge_irreversible_purge: true,
+      idempotency_key: `hub-delete-${repoId}-${Date.now()}`,
+    });
+    if (!confirm.ok) {
+      return { ok: false, error: confirm.error.message };
+    }
+
+    this.deletedRepoIds.add(repoId);
+    this.activeEventsByRepo.delete(repoId);
+    this.rejectedEventsByRepo.delete(repoId);
+    this.maxClaimTsByRepo.delete(repoId);
+    this.maxExportTsByRepo.delete(repoId);
+
+    await this.syncPipelineState({ deleteRepoId: repoId });
+    void this.memoryOpsAdapter
+      .getDeletionJobStatus(confirm.data.deletion_job_id)
+      .catch(() => undefined);
+    void this.importAdapter
+      ?.bootstrapSession({ skipRecoverLatestRun: true })
+      .catch(() => undefined);
+
+    return { ok: true, jobId: confirm.data.deletion_job_id };
   }
 
   public getMemoryOpsAdapter(): MemoryOpsAdapter | null {
@@ -1988,6 +2335,75 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     };
   }
 
+  public async unsplitWorkEvent(input: {
+    event: WorkEventSummaryItem;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    result?: UnsplitWorkEventResponse;
+    workEvents?: WorkEventSummaryItem[];
+    error?: string;
+  }> {
+    if (!this.eventAdapter?.unsplitWorkEvent) {
+      return { ok: false, error: "분할 취소 기능이 지원되지 않습니다." };
+    }
+    const repoId = input.event.source_resource_id;
+    const res = await this.eventAdapter.unsplitWorkEvent({
+      event_id: input.event.event_id,
+      expected_version: input.event.version,
+      reason:
+        input.reason ?? "User restored original WorkEvent from split segments",
+    });
+    if (!res.ok) {
+      const refreshRes = await this.refreshWorkEventsSafe(repoId, {
+        includeRejected: false,
+      });
+      return {
+        ok: false,
+        workEvents: refreshRes.ok ? refreshRes.workEvents : undefined,
+        error: res.error.message,
+      };
+    }
+    if (this.activeEventsByRepo.has(repoId)) {
+      const supersededIds = new Set(res.data.superseded_segment_ids);
+      supersededIds.add(input.event.event_id);
+      const restored = this.toSummaryItem(res.data.restored_parent);
+      const prevActive = this.activeEventsByRepo.get(repoId) ?? [];
+      const nextActive: WorkEventSummaryItem[] = [];
+      let inserted = false;
+      for (const ev of prevActive) {
+        if (supersededIds.has(ev.event_id)) {
+          if (!inserted) {
+            nextActive.push(restored);
+            inserted = true;
+          }
+        } else if (ev.event_id !== restored.event_id) {
+          nextActive.push(ev);
+        }
+      }
+      if (!inserted) {
+        nextActive.unshift(restored);
+      }
+      this.activeEventsByRepo.set(repoId, nextActive);
+      const prevRejected = this.rejectedEventsByRepo.get(repoId) ?? [];
+      this.rejectedEventsByRepo.set(
+        repoId,
+        prevRejected.filter((ev) => !supersededIds.has(ev.event_id))
+      );
+      return {
+        ok: true,
+        result: res.data,
+        workEvents: this.mergeCachedRepoEvents(repoId),
+      };
+    }
+    const refreshRes = await this.refreshWorkEventsSafe(repoId);
+    return {
+      ok: true,
+      result: res.data,
+      workEvents: refreshRes.ok ? refreshRes.workEvents : undefined,
+    };
+  }
+
   public async mergeWorkEvents(input: {
     members: WorkEventSummaryItem[];
     title: string;
@@ -2402,6 +2818,34 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       });
       if (retryRes.ok) {
         activeRun = retryRes.data.run;
+      }
+    } else if (
+      (activeRun.status === "failed" ||
+        activeRun.contractStatus === "FAILED" ||
+        activeRun.contractStatus === "PARTIAL" ||
+        activeRun.contractStatus === "PARTIAL_WITH_LIMIT") &&
+      !activeRun.retryPolicy.allowed &&
+      this.importAdapter.abandonImportRun
+    ) {
+      // Previously stuck non-retryable terminal run (e.g. legacy AUTH_REVOKED / PLAN_DRIFT):
+      // abandon it cleanly (restoring live-verified public repo policy if needed) and start a fresh run.
+      options.onProgress({
+        stageMode: "import",
+        percent: 18,
+        currentMessage:
+          "이전 실패 실행 기록을 정리하고 새 공개 스냅샷 수집을 시작하는 중입니다...",
+        logs: markLog(0, "running"),
+      });
+      const abandonRes = await this.importAdapter.abandonImportRun(
+        activeRun.runId
+      );
+      if (abandonRes.ok) {
+        const freshStart = await this.importAdapter.startInitialImport({
+          repoId: options.repository.repoId,
+        });
+        if (freshStart.ok) {
+          activeRun = freshStart.data.run;
+        }
       }
     }
 

@@ -2,13 +2,16 @@
 
 import React, { useMemo, useState } from "react";
 import {
+  AlertCircle,
   ArrowRight,
+  Check,
   CheckCircle2,
   Eye,
   GitBranch,
   Globe,
   Info,
   KeyRound,
+  Loader2,
   Lock,
   Plus,
   RefreshCw,
@@ -17,6 +20,11 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { Badge, Button, Card, CardContent } from "@/components/ui";
+import type {
+  AddPublicRepoResult,
+  DiscoverableGitHubRepo,
+  DiscoverPublicReposResult,
+} from "../adapters/pipeline-adapter";
 import type {
   AnalysisRunState,
   LlmConnectionConfig,
@@ -35,6 +43,7 @@ export interface Step1RepoSelectProps {
   workEventCount?: number;
   proposalCount: number;
   llm: LlmConnectionConfig;
+  githubAccountHandle?: string | null;
   onOpenLlmSettings: () => void;
   onConfirmAndAnalyze: (
     repository: RepositoryCandidate,
@@ -45,6 +54,13 @@ export interface Step1RepoSelectProps {
   onReturnToCurrentStep: () => void;
   onCreateNewProject: () => void;
   onRefreshRepos: () => Promise<void>;
+  onDiscoverPublicRepos?: (options?: {
+    owner?: string;
+    query?: string;
+  }) => Promise<DiscoverPublicReposResult>;
+  onAddPublicRepo?: (
+    repositoryFullName: string
+  ) => Promise<AddPublicRepoResult>;
 }
 
 export function Step1RepoSelect({
@@ -56,6 +72,7 @@ export function Step1RepoSelect({
   workEventCount = 0,
   proposalCount,
   llm,
+  githubAccountHandle = null,
   onOpenLlmSettings,
   onConfirmAndAnalyze,
   onReanalyzeLockedRepo,
@@ -63,6 +80,8 @@ export function Step1RepoSelect({
   onReturnToCurrentStep,
   onCreateNewProject,
   onRefreshRepos,
+  onDiscoverPublicRepos,
+  onAddPublicRepo,
 }: Step1RepoSelectProps) {
   const [query, setQuery] = useState("");
   const [selectedLang, setSelectedLang] = useState<string>("ALL");
@@ -72,6 +91,103 @@ export function Step1RepoSelect({
     return repositories.find((r) => r.visibility === "public")?.repoId ?? null;
   });
   const [refreshing, setRefreshing] = useState(false);
+
+  // Public GitHub repository discovery & direct add/re-add state
+  const [addRepoInput, setAddRepoInput] = useState("");
+  const [addingRepoName, setAddingRepoName] = useState<string | null>(null);
+  const [addRepoError, setAddRepoError] = useState<string | null>(null);
+  const [discoverOpen, setDiscoverOpen] = useState(false);
+  const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [discoverFilter, setDiscoverFilter] = useState("");
+  const [discoverOwnerLabel, setDiscoverOwnerLabel] = useState<string>("");
+  const [discoveredRepos, setDiscoveredRepos] = useState<
+    DiscoverableGitHubRepo[]
+  >([]);
+
+  const existingFullNameSet = useMemo(
+    () => new Set(repositories.map((r) => r.fullName.toLowerCase())),
+    [repositories]
+  );
+
+  const filteredDiscoveredRepos = useMemo(() => {
+    const q = discoverFilter.trim().toLowerCase();
+    if (!q) return discoveredRepos;
+    return discoveredRepos.filter(
+      (item) =>
+        item.fullName.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.primaryLanguage.toLowerCase().includes(q)
+    );
+  }, [discoveredRepos, discoverFilter]);
+
+  const handleLoadDiscoverableRepos = async (overrideQuery?: string) => {
+    if (!onDiscoverPublicRepos || discoverLoading) return;
+    setDiscoverOpen(true);
+    setDiscoverLoading(true);
+    setDiscoverError(null);
+    try {
+      const res = await onDiscoverPublicRepos({
+        query: overrideQuery?.trim() || undefined,
+      });
+      if (!res.ok) {
+        setDiscoverError(
+          res.error ?? "GitHub 공개 저장소 목록을 불러오지 못했습니다."
+        );
+        return;
+      }
+      setDiscoverOwnerLabel(res.targetOwner || res.githubLogin || "");
+      setDiscoveredRepos(res.items ?? []);
+    } catch (err) {
+      setDiscoverError(
+        err instanceof Error
+          ? err.message
+          : "GitHub 공개 저장소 목록을 불러오지 못했습니다."
+      );
+    } finally {
+      setDiscoverLoading(false);
+    }
+  };
+
+  const handleAddPublicRepoSubmit = async (rawFullName: string) => {
+    const trimmed = rawFullName.trim();
+    if (!trimmed || !onAddPublicRepo || addingRepoName) return;
+    setAddingRepoName(trimmed);
+    setAddRepoError(null);
+    try {
+      const res = await onAddPublicRepo(trimmed);
+      if (!res.ok || !res.repository) {
+        setAddRepoError(res.error ?? "공개 저장소 추가에 실패했습니다.");
+        return;
+      }
+      setSelectedRepoId(res.repository.repoId);
+      setQuery("");
+      setSelectedLang("ALL");
+      setPublicOnly(false);
+      if (trimmed === addRepoInput.trim()) {
+        setAddRepoInput("");
+      }
+      setDiscoveredRepos((prev) =>
+        prev.map((item) =>
+          item.fullName.toLowerCase() === res.repository!.fullName.toLowerCase()
+            ? {
+                ...item,
+                alreadyAdded: true,
+                sourceResourceId: res.repository!.repoId,
+              }
+            : item
+        )
+      );
+    } catch (err) {
+      setAddRepoError(
+        err instanceof Error
+          ? err.message
+          : "공개 저장소 추가 중 오류가 발생했습니다."
+      );
+    } finally {
+      setAddingRepoName(null);
+    }
+  };
 
   const languages = useMemo(() => {
     const set = new Set<string>();
@@ -368,6 +484,343 @@ export function Step1RepoSelect({
         </div>
       ) : null}
 
+      {/* Public GitHub Repository Discovery & Direct Add / Re-Add */}
+      {onAddPublicRepo ? (
+        <Card className="cm-repo-add-card" data-testid="step1-public-repo-discovery">
+          <CardContent>
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: "12px",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                }}
+              >
+                <div>
+                  <strong style={{ fontSize: "0.95rem" }}>
+                    GitHub 공개 저장소 찾아서 추가
+                  </strong>
+                  <p
+                    style={{
+                      margin: "2px 0 0",
+                      fontSize: "0.84rem",
+                      color: "var(--cm-text-muted, #64748b)",
+                    }}
+                  >
+                    {githubAccountHandle
+                      ? `${githubAccountHandle} 계정의 공개 저장소를 불러오거나 `
+                      : "내 GitHub 공개 저장소를 불러오거나 "}
+                    <span className="mono">owner/repo</span> 주소로 삭제했던
+                    공개 저장소도 다시 추가할 수 있습니다.
+                  </p>
+                </div>
+                {onDiscoverPublicRepos ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={discoverLoading}
+                    onClick={() => void handleLoadDiscoverableRepos()}
+                    data-testid="step1-discover-repos-btn"
+                  >
+                    {discoverLoading ? (
+                      <>
+                        <Loader2
+                          className="ui-icon-xs ui-spin"
+                          aria-hidden="true"
+                        />
+                        공개 저장소 불러오는 중...
+                      </>
+                    ) : (
+                      <>
+                        <Globe className="ui-icon-xs" aria-hidden="true" />
+                        내 GitHub 공개 저장소 불러오기
+                      </>
+                    )}
+                  </Button>
+                ) : null}
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleAddPublicRepoSubmit(addRepoInput);
+                }}
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: "8px",
+                  alignItems: "center",
+                }}
+              >
+                <input
+                  type="text"
+                  className="cm-input mono"
+                  style={{ flex: "1 1 260px" }}
+                  placeholder="예: eddy81848/Career-Memory 또는 https://github.com/owner/repo"
+                  value={addRepoInput}
+                  onChange={(e) => {
+                    setAddRepoInput(e.target.value);
+                    if (addRepoError) setAddRepoError(null);
+                  }}
+                  aria-label="추가할 GitHub 공개 저장소"
+                  data-testid="step1-add-repo-input"
+                />
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  disabled={
+                    !addRepoInput.trim() || addingRepoName !== null
+                  }
+                  data-testid="step1-add-repo-btn"
+                >
+                  {addingRepoName === addRepoInput.trim() && addingRepoName ? (
+                    <>
+                      <Loader2
+                        className="ui-icon-xs ui-spin"
+                        aria-hidden="true"
+                      />
+                      추가 중...
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="ui-icon-xs" aria-hidden="true" />
+                      공개 저장소 추가
+                    </>
+                  )}
+                </Button>
+              </form>
+
+              {addRepoError ? (
+                <div
+                  className="cm-banner cm-banner--danger"
+                  role="alert"
+                  data-testid="step1-add-repo-error"
+                >
+                  <div className="cm-banner__left">
+                    <AlertCircle className="ui-icon-xs" aria-hidden="true" />
+                    <span>{addRepoError}</span>
+                  </div>
+                </div>
+              ) : null}
+
+              {discoverOpen ? (
+                <div
+                  style={{
+                    borderTop: "1px solid var(--cm-border, #e2e8f0)",
+                    paddingTop: "12px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "10px",
+                  }}
+                  data-testid="step1-discover-results"
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "8px",
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontSize: "0.85rem",
+                        fontWeight: 600,
+                      }}
+                    >
+                      {discoverOwnerLabel
+                        ? `@${discoverOwnerLabel} 공개 저장소 (${discoveredRepos.length}개)`
+                        : `조회된 GitHub 공개 저장소 (${discoveredRepos.length}개)`}
+                    </span>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "8px",
+                        flex: "1 1 200px",
+                        maxWidth: "320px",
+                      }}
+                    >
+                      <input
+                        type="search"
+                        className="cm-input"
+                        placeholder="불러온 공개 저장소 필터..."
+                        value={discoverFilter}
+                        onChange={(e) => setDiscoverFilter(e.target.value)}
+                        aria-label="불러온 GitHub 공개 저장소 필터"
+                        data-testid="step1-discover-filter-input"
+                      />
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setDiscoverOpen(false)}
+                      >
+                        접기
+                      </Button>
+                    </div>
+                  </div>
+
+                  {discoverError ? (
+                    <div className="cm-banner cm-banner--warning" role="alert">
+                      <div className="cm-banner__left">
+                        <AlertCircle className="ui-icon-xs" aria-hidden="true" />
+                        <span>{discoverError}</span>
+                      </div>
+                    </div>
+                  ) : discoverLoading ? (
+                    <p
+                      style={{
+                        margin: 0,
+                        fontSize: "0.85rem",
+                        color: "var(--cm-text-muted, #64748b)",
+                      }}
+                    >
+                      GitHub에서 공개 저장소 목록을 가져오는 중입니다...
+                    </p>
+                  ) : filteredDiscoveredRepos.length === 0 ? (
+                    <p
+                      style={{
+                        margin: 0,
+                        fontSize: "0.85rem",
+                        color: "var(--cm-text-muted, #64748b)",
+                      }}
+                    >
+                      표시할 공개 저장소가 없습니다. 위 입력란에{" "}
+                      <span className="mono">owner/repo</span>를 직접 입력해
+                      추가할 수 있습니다.
+                    </p>
+                  ) : (
+                    <div
+                      style={{
+                        display: "grid",
+                        gap: "8px",
+                        maxHeight: "260px",
+                        overflowY: "auto",
+                        paddingRight: "2px",
+                      }}
+                    >
+                      {filteredDiscoveredRepos.map((item) => {
+                        const isAdded =
+                          item.alreadyAdded ||
+                          existingFullNameSet.has(item.fullName.toLowerCase());
+                        const isAddingThis = addingRepoName === item.fullName;
+                        return (
+                          <div
+                            key={item.fullName}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: "12px",
+                              padding: "10px 12px",
+                              borderRadius: "8px",
+                              border: "1px solid var(--cm-border, #e2e8f0)",
+                              background: "var(--cm-surface-subtle, #f8fafc)",
+                            }}
+                            data-testid={`step1-discover-item-${item.fullName}`}
+                          >
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: "6px",
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <span
+                                  className="mono"
+                                  style={{
+                                    fontWeight: 600,
+                                    fontSize: "0.88rem",
+                                  }}
+                                >
+                                  {item.fullName}
+                                </span>
+                                {item.primaryLanguage ? (
+                                  <Badge tone="neutral">
+                                    {item.primaryLanguage}
+                                  </Badge>
+                                ) : null}
+                              </div>
+                              {item.description ? (
+                                <p
+                                  style={{
+                                    margin: "3px 0 0",
+                                    fontSize: "0.8rem",
+                                    color: "var(--cm-text-muted, #64748b)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {item.description}
+                                </p>
+                              ) : null}
+                            </div>
+
+                            {isAdded ? (
+                              <Badge tone="success">
+                                <Check
+                                  className="ui-icon-xs"
+                                  aria-hidden="true"
+                                />
+                                등록됨
+                              </Badge>
+                            ) : (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                disabled={addingRepoName !== null}
+                                onClick={() =>
+                                  void handleAddPublicRepoSubmit(item.fullName)
+                                }
+                                data-testid={`step1-discover-add-${item.fullName}`}
+                              >
+                                {isAddingThis ? (
+                                  <>
+                                    <Loader2
+                                      className="ui-icon-xs ui-spin"
+                                      aria-hidden="true"
+                                    />
+                                    추가 중...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Plus
+                                      className="ui-icon-xs"
+                                      aria-hidden="true"
+                                    />
+                                    추가
+                                  </>
+                                )}
+                              </Button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          </CardContent>
+        </Card>
+      ) : null}
+
       {/* Search & Filter Toolbar */}
       <div className="cm-filter-bar">
         <div className="cm-search-box">
@@ -416,27 +869,45 @@ export function Step1RepoSelect({
         <Card>
           <CardContent>
             <div className="cm-empty-state">
-              <p>연결된 GitHub 저장소가 없습니다. 목록을 새로고침해 주세요.</p>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={refreshing}
-                onClick={async () => {
-                  setRefreshing(true);
-                  try {
-                    await onRefreshRepos();
-                  } finally {
-                    setRefreshing(false);
-                  }
-                }}
-              >
-                <RefreshCw
-                  className={`ui-icon-xs ${refreshing ? "ui-spin" : ""}`}
-                  aria-hidden="true"
-                />
-                {refreshing ? "새로고침 중..." : "목록 새로고침"}
-              </Button>
+              <p>
+                등록된 GitHub 저장소가 없습니다. 위에서 내 공개 저장소를
+                불러오거나 <span className="mono">owner/repo</span>를 입력해
+                바로 추가하세요.
+              </p>
+              <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                {onDiscoverPublicRepos ? (
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={discoverLoading}
+                    onClick={() => void handleLoadDiscoverableRepos()}
+                  >
+                    <Globe className="ui-icon-xs" aria-hidden="true" />
+                    내 GitHub 공개 저장소 불러오기
+                  </Button>
+                ) : null}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={refreshing}
+                  onClick={async () => {
+                    setRefreshing(true);
+                    try {
+                      await onRefreshRepos();
+                    } finally {
+                      setRefreshing(false);
+                    }
+                  }}
+                >
+                  <RefreshCw
+                    className={`ui-icon-xs ${refreshing ? "ui-spin" : ""}`}
+                    aria-hidden="true"
+                  />
+                  {refreshing ? "새로고침 중..." : "목록 새로고침"}
+                </Button>
+              </div>
             </div>
           </CardContent>
         </Card>

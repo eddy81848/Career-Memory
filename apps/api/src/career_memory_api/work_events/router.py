@@ -44,6 +44,8 @@ from career_memory_api.work_events.models import (
     RewindPipelineResponse,
     SplitWorkEventRequest,
     SplitWorkEventResponse,
+    UnsplitWorkEventRequest,
+    UnsplitWorkEventResponse,
     WorkEventCounts,
     WorkEventDetailResponse,
     WorkEventError,
@@ -142,6 +144,16 @@ class WorkEventsMutationPort(Protocol):
         idempotency_key_header: str | None = None,
         if_match_header: str | None = None,
     ) -> SplitWorkEventResponse: ...
+
+    def unsplit_work_event(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        event_id: str,
+        request: UnsplitWorkEventRequest,
+        idempotency_key_header: str | None = None,
+        if_match_header: str | None = None,
+    ) -> UnsplitWorkEventResponse: ...
 
     def merge_work_events(
         self,
@@ -347,6 +359,28 @@ class InMemoryWorkEventsMutationService:
         idempotency_key_header: str | None = None,
         if_match_header: str | None = None,
     ) -> SplitWorkEventResponse:
+        del access, event_id
+        resolve_idempotency_key(
+            header_key=idempotency_key_header, body_key=request.idempotency_key
+        )
+        if_match_ver = parse_if_match_version(if_match_header)
+        if if_match_ver is not None and if_match_ver != request.expected_version:
+            raise WorkEventError(
+                status_code=422,
+                code="VERSION_EXPECTATION_MISMATCH",
+                message="If-Match version does not match expected_version.",
+            )
+        raise WorkspaceResourceNotFoundError()
+
+    def unsplit_work_event(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        event_id: str,
+        request: UnsplitWorkEventRequest,
+        idempotency_key_header: str | None = None,
+        if_match_header: str | None = None,
+    ) -> UnsplitWorkEventResponse:
         del access, event_id
         resolve_idempotency_key(
             header_key=idempotency_key_header, body_key=request.idempotency_key
@@ -1120,6 +1154,73 @@ def create_work_events_router(
         response.headers["Cache-Control"] = WORK_EVENTS_NO_STORE_HEADER
         response.headers["X-Request-ID"] = request_id
         response.headers["ETag"] = result.superseded_parent.etag
+        return result
+
+    @router.post(
+        "/v1/work-events/{id}/actions/unsplit",
+        status_code=200,
+        response_model=UnsplitWorkEventResponse,
+        operation_id="unsplitWorkEvent",
+        summary="Atomically collapse split sibling segments, revoke SPLIT CANNOT_LINK constraints, and restore the original parent WorkEvent",
+        responses={
+            401: {"model": ErrorEnvelope, "description": "Unauthenticated or session terminated."},
+            403: {"model": ErrorEnvelope, "description": "Workspace scope violation or SOURCE_POLICY_BLOCKED."},
+            404: {"model": ErrorEnvelope, "description": "RESOURCE_NOT_FOUND."},
+            409: {
+                "model": ErrorEnvelope,
+                "description": (
+                    "EVENT_VERSION_CONFLICT, UNSPLIT_NOT_ALLOWED, EVENT_NOT_ACTIVE, "
+                    "SEGMENT_IN_ACTIVE_COMPOSITE, DELETION_PENDING, or IDEMPOTENCY_CONFLICT."
+                ),
+            },
+            422: {
+                "model": ErrorEnvelope,
+                "description": "Validation error, PROHIBITED_RAW_TEXT_PERSISTENCE, or PROHIBITED_PROJECT_ID_SCOPE.",
+            },
+            503: {"model": ErrorEnvelope, "description": "AUTH_VERIFICATION_UNAVAILABLE."},
+        },
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {"$ref": "#/components/schemas/UnsplitWorkEventRequest"}
+                    }
+                },
+            }
+        },
+    )
+    async def unsplit_work_event_route(
+        id: str,
+        request: Request,
+        response: Response,
+        idempotency_key: Annotated[
+            str | None,
+            Header(alias="Idempotency-Key"),
+        ] = None,
+        if_match: Annotated[
+            str | None,
+            Header(alias="If-Match"),
+        ] = None,
+        access: WorkspaceAccessContext = Depends(_get_access),
+    ) -> UnsplitWorkEventResponse:
+        assert_no_prohibited_project_id(dict(request.query_params))
+        raw = await _parse_json_object(request)
+        parsed: UnsplitWorkEventRequest = _validate_mutation_body(
+            raw, UnsplitWorkEventRequest, error_code="INVALID_UNSPLIT_REQUEST"
+        )
+        request_id = _resolve_request_id(request)
+        result = await run_in_threadpool(
+            bound_mutation_service.unsplit_work_event,
+            access,
+            event_id=id,
+            request=parsed,
+            idempotency_key_header=idempotency_key,
+            if_match_header=if_match,
+        )
+        response.headers["Cache-Control"] = WORK_EVENTS_NO_STORE_HEADER
+        response.headers["X-Request-ID"] = request_id
+        response.headers["ETag"] = result.restored_parent.etag
         return result
 
     @router.post(

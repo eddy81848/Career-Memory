@@ -48,6 +48,7 @@ FULL_M1_MIGRATIONS: tuple[str, ...] = (
     "0070_m4_fact_versions_and_exports.sql",
     "0080_m5_search_deletion_and_budgets.sql",
     "0090_rls_initplan_and_query_indexes.sql",
+    "0100_account_withdrawal.sql",
 )
 
 EXPECTED_ROLES: tuple[str, ...] = (

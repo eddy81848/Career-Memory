@@ -18,6 +18,7 @@ from career_memory_api.authz import (
 )
 from career_memory_api.conformance.checks import default_repo_root
 from career_memory_api.conformance.db_catalog import (
+    FULL_M1_MIGRATIONS,
     EphemeralConformancePg18Cluster,
     diff_db_catalog_snapshots,
     introspect_postgres_catalog,
@@ -170,7 +171,7 @@ def test_pooler_zero_prepared_statements_cross_workspace_rollback_and_role_guard
             migrations_dir=MIGRATIONS_DIR,
             allow_insecure_local_test=True,
         )
-        assert len(first_report.applied_migrations) == 9
+        assert len(first_report.applied_migrations) == len(FULL_M1_MIGRATIONS)
         assert first_report.skipped_already_applied == ()
         assert set(first_report.revoked_supabase_data_api_roles) == {"anon", "authenticated"}
         assert first_report.audit.passed is True
@@ -184,7 +185,7 @@ def test_pooler_zero_prepared_statements_cross_workspace_rollback_and_role_guard
             allow_insecure_local_test=True,
         )
         assert second_report.applied_migrations == ()
-        assert len(second_report.skipped_already_applied) == 9
+        assert len(second_report.skipped_already_applied) == len(FULL_M1_MIGRATIONS)
         assert second_report.audit.passed is True
 
         expected_catalog = json.loads(EXPECTED_CATALOG_PATH.read_text(encoding="utf-8"))

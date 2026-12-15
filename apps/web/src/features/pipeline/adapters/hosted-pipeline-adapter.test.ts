@@ -952,4 +952,88 @@ describe("HostedPipelineAdapter rollback + hard-reload persistence via /auth/pip
     expect(progressLog[progressLog.length - 1]).toEqual([2, 2]);
     expect(progressLog.length).toBeGreaterThanOrEqual(3);
   });
+
+  it("fetchContentUnitEvidence stitches multi-section PR body via stride-3 context in 1 request", async () => {
+    const makeJson = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    const contentCalls: string[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/auth/session")) {
+        return makeJson({
+          authenticated: true,
+          csrf_token: "csrf-cu-1",
+          session: {
+            workspace_id: "ws-1",
+            user_id: "usr-1",
+            user_display_name: "Eddy",
+            user_email: "eddy@example.com",
+            github_login: "eddy81848",
+            connected_account_id: "acc-1",
+            default_source_resource_id: null,
+            default_confirmed_event_id: null,
+            sample_repositories: [],
+            resources: [],
+          },
+        });
+      }
+      if (url.includes("/auth/ai-config")) {
+        return makeJson({ configured: false });
+      }
+      if (url.includes("/auth/pipeline-state")) {
+        return makeJson({ active_repo_id: null, repos: {}, updated_at: null });
+      }
+      if (url.includes("/bff/v1/content-units/cu-sec-0/content")) {
+        contentCalls.push(url);
+        return makeJson({
+          content_unit_id: "cu-sec-0",
+          unit_type: "PR_BODY_SECTION",
+          content: "Closes #85",
+          context: {
+            section: "preamble",
+            file_path: null,
+            previous_file_path: null,
+            hunk_header: null,
+            preceding_text: null,
+            following_text:
+              "### Summary\n- Sets MAX_ARTIFACT_REGISTRY_MB = 450.0\n- Updates prune script",
+          },
+          source_resolution: {
+            status: "MATCHED",
+            checked_at: "2026-12-15T03:50:00Z",
+            expected_revision_hash: "sha256:dfd33be61",
+            observed_revision_hash: "sha256:dfd33be61",
+            retryable: false,
+            reason_code: null,
+          },
+        });
+      }
+      return makeJson({ items: [], page: { next_cursor: null, has_more: false } });
+    }) as typeof fetch;
+
+    const adapter = new HostedPipelineAdapter({ mode: "hosted", fetchImpl });
+    await adapter.hydrate();
+    const res = await adapter.fetchContentUnitEvidence({
+      contentUnitId: "cu-sec-0",
+      contentUnitIds: ["cu-sec-0", "cu-sec-1"],
+      title: "PR #86 · fix(od015): align Artifact Registry cap",
+      anchorRef: "PR #86",
+      sourceUrl: "https://github.com/eddy81848/Career-Memory/pull/86",
+    });
+
+    expect(contentCalls).toHaveLength(1);
+    expect(res.resolutionStatus).toBe("MATCHED");
+    expect(res.proposalTitle).toBe(
+      "PR #86 · fix(od015): align Artifact Registry cap"
+    );
+    expect(res.excerptLines.join("\n")).toContain("Closes #85");
+    expect(res.excerptLines.join("\n")).toContain("### Summary");
+    expect(res.excerptLines.join("\n")).toContain(
+      "Sets MAX_ARTIFACT_REGISTRY_MB = 450.0"
+    );
+    expect(res.lineRange).toBe("전체 2개 섹션 (방안 C 검증)");
+  });
 });

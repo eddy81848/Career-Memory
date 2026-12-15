@@ -166,6 +166,7 @@ export interface EvidenceMembershipItem {
   file_paths?: string[];
   hunk_range?: string | null;
   content_unit_id?: string | null;
+  content_unit_ids?: string[] | null;
   occurred_at?: string | null;
 }
 
@@ -181,6 +182,7 @@ export interface ContextRelationItem {
   subtitle?: string | null;
   html_url?: string | null;
   content_unit_id?: string | null;
+  content_unit_ids?: string[] | null;
   rationale: string;
 }
 

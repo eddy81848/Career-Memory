@@ -3888,16 +3888,29 @@ export class HostedPipelineAdapter implements PipelineAdapter {
 
   public async fetchContentUnitEvidence(input: {
     contentUnitId: string;
+    contentUnitIds?: string[];
     title: string;
     anchorRef?: string | null;
     sourceUrl?: string | null;
   }): Promise<EphemeralEvidenceView> {
     const now = new Date().toISOString();
-    if (!this.claimAdapter || !this.workspaceId || !input.contentUnitId) {
+    const orderedIds = Array.from(
+      new Set(
+        (input.contentUnitIds && input.contentUnitIds.length > 0
+          ? input.contentUnitIds
+          : [input.contentUnitId]
+        )
+          .map((id) => id.trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 9);
+
+    const primaryId = orderedIds[0] ?? input.contentUnitId;
+    if (!this.claimAdapter || !this.workspaceId || !primaryId) {
       return {
-        proposalId: `event_cu_${input.contentUnitId}`,
+        proposalId: `event_cu_${primaryId || "unavailable"}`,
         proposalTitle: input.title,
-        contentUnitId: input.contentUnitId || "unavailable",
+        contentUnitId: primaryId || "unavailable",
         resolutionStatus: "UNAVAILABLE",
         filePath: input.anchorRef ?? null,
         hunkHeader: null,
@@ -3913,19 +3926,42 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       };
     }
 
-    const contentRes = await this.claimAdapter.getContentUnitContent({
-      content_unit_id: input.contentUnitId,
-      workspace_id: this.workspaceId,
-      include_context: true,
-    });
+    // Use stride-3 center sampling with include_context=true so each request resolves
+    // [idx - 1, idx, idx + 1] via preceding_text/content/following_text (1 call for <=3 sections!).
+    const k = orderedIds.length;
+    const centerIndices: number[] = [];
+    if (k <= 2) {
+      centerIndices.push(0);
+    } else {
+      for (let c = 1; c < k; c += 3) {
+        centerIndices.push(c);
+      }
+      const lastCenter = centerIndices[centerIndices.length - 1] ?? 0;
+      if (lastCenter + 1 < k - 1) {
+        centerIndices.push(k - 1);
+      }
+    }
 
-    if (!contentRes.ok) {
-      const status: string =
-        contentRes.error.sourceResolution?.status ?? "UNAVAILABLE";
+    const responses = await Promise.all(
+      centerIndices.map(async (idx) => ({
+        idx,
+        res: await this.claimAdapter!.getContentUnitContent({
+          content_unit_id: orderedIds[idx],
+          workspace_id: this.workspaceId!,
+          include_context: true,
+        }),
+      }))
+    );
+
+    const firstSuccess = responses.find((entry) => entry.res.ok);
+    if (!firstSuccess || !firstSuccess.res.ok) {
+      const firstErr = responses[0]?.res;
+      const errObj = firstErr && !firstErr.ok ? firstErr.error : null;
+      const status: string = errObj?.sourceResolution?.status ?? "UNAVAILABLE";
       return {
-        proposalId: `event_cu_${input.contentUnitId}`,
+        proposalId: `event_cu_${primaryId}`,
         proposalTitle: input.title,
-        contentUnitId: input.contentUnitId,
+        contentUnitId: primaryId,
         resolutionStatus:
           status === "REVISION_MISMATCH" ||
           status === "INVALID_LOCATOR" ||
@@ -3943,25 +3979,98 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         observedAt: null,
         checkedAt: now,
         excerptLines: [],
-        notice: contentRes.error.message,
-        retryable: Boolean(contentRes.error.retryable),
+        notice: errObj?.message ?? "원문 근거를 조회하지 못했습니다.",
+        retryable: Boolean(errObj?.retryable),
       };
     }
 
+    let combinedSections: string[] = [];
+    if (k === 1) {
+      const data = firstSuccess.res.data;
+      const parts = [
+        data.context?.preceding_text,
+        data.content,
+        data.context?.following_text,
+      ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+      combinedSections = parts.map((p) => p.trimEnd());
+    } else {
+      const slots: Array<string | null> = new Array(k).fill(null);
+      for (const entry of responses) {
+        if (!entry.res.ok) continue;
+        const { idx } = entry;
+        const { content, context } = entry.res.data;
+        if (content.trim().length > 0) {
+          slots[idx] = content.trimEnd();
+        }
+        if (
+          idx > 0 &&
+          slots[idx - 1] === null &&
+          typeof context?.preceding_text === "string" &&
+          context.preceding_text.trim().length > 0
+        ) {
+          slots[idx - 1] = context.preceding_text.trimEnd();
+        }
+        if (
+          idx + 1 < k &&
+          slots[idx + 1] === null &&
+          typeof context?.following_text === "string" &&
+          context.following_text.trim().length > 0
+        ) {
+          slots[idx + 1] = context.following_text.trimEnd();
+        }
+      }
+
+      // If any slot was not populated via adjacent context (e.g. mixed/isolated unit), fetch it once.
+      const missingIndices = slots
+        .map((val, idx) => (val === null ? idx : -1))
+        .filter((idx) => idx >= 0)
+        .slice(0, 4);
+      if (missingIndices.length > 0) {
+        const extras = await Promise.all(
+          missingIndices.map(async (idx) => ({
+            idx,
+            res: await this.claimAdapter!.getContentUnitContent({
+              content_unit_id: orderedIds[idx],
+              workspace_id: this.workspaceId!,
+              include_context: false,
+            }),
+          }))
+        );
+        for (const extra of extras) {
+          if (extra.res.ok && extra.res.data.content.trim().length > 0) {
+            slots[extra.idx] = extra.res.data.content.trimEnd();
+          }
+        }
+      }
+
+      combinedSections = slots.filter(
+        (s): s is string => typeof s === "string" && s.trim().length > 0
+      );
+    }
+
+    const firstData = firstSuccess.res.data;
+    const combinedText =
+      combinedSections.length > 0
+        ? combinedSections.join("\n\n")
+        : firstData.content;
+
     return {
-      proposalId: `event_cu_${input.contentUnitId}`,
+      proposalId: `event_cu_${primaryId}`,
       proposalTitle: input.title,
-      contentUnitId: contentRes.data.content_unit_id,
+      contentUnitId: firstData.content_unit_id,
       resolutionStatus: "MATCHED",
-      filePath: contentRes.data.context?.file_path ?? input.anchorRef ?? null,
-      hunkHeader: contentRes.data.context?.hunk_header ?? null,
-      lineRange: null,
+      filePath: firstData.context?.file_path ?? input.anchorRef ?? null,
+      hunkHeader: firstData.context?.hunk_header ?? null,
+      lineRange:
+        combinedSections.length > 1
+          ? `전체 ${combinedSections.length}개 섹션 (방안 C 검증)`
+          : null,
       sourceUrl: input.sourceUrl ?? null,
       revisionHash:
-        contentRes.data.source_resolution.observed_revision_hash ?? null,
+        firstData.source_resolution.observed_revision_hash ?? null,
       observedAt: null,
-      checkedAt: contentRes.data.source_resolution.checked_at || now,
-      excerptLines: contentRes.data.content.split("\n"),
+      checkedAt: firstData.source_resolution.checked_at || now,
+      excerptLines: combinedText.split("\n"),
       notice:
         "실시간 리비전 해시 검증에 성공했습니다. 원문은 DB나 브라우저에 저장되지 않으며 창을 닫으면 즉시 폐기됩니다.",
       retryable: false,

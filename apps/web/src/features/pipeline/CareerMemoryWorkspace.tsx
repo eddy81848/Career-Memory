@@ -131,6 +131,7 @@ export function CareerMemoryWorkspace({
     proposal: ProposalItem | null;
     eventEvidenceInput: {
       contentUnitId: string;
+      contentUnitIds?: string[];
       title: string;
       anchorRef?: string | null;
       sourceUrl?: string | null;
@@ -2535,6 +2536,7 @@ export function CareerMemoryWorkspace({
 
   const handleOpenEventEvidence = async (input: {
     contentUnitId: string;
+    contentUnitIds?: string[];
     title: string;
     anchorRef?: string | null;
     sourceUrl?: string | null;

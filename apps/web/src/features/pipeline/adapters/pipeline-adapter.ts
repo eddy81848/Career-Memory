@@ -403,6 +403,7 @@ export interface PipelineAdapter {
 
   fetchContentUnitEvidence?(input: {
     contentUnitId: string;
+    contentUnitIds?: string[];
     title: string;
     anchorRef?: string | null;
     sourceUrl?: string | null;

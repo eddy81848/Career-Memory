@@ -100,6 +100,7 @@ export interface Step2EventCurationProps {
   ) => Promise<{ ok: boolean; detail?: WorkEventDetailResponse; error?: string }>;
   onOpenEventEvidence?: (input: {
     contentUnitId: string;
+    contentUnitIds?: string[];
     title: string;
     anchorRef?: string | null;
     sourceUrl?: string | null;
@@ -1519,6 +1520,11 @@ export function Step2EventCuration({
                                                 onClick={() =>
                                                   onOpenEventEvidence({
                                                     contentUnitId: em.content_unit_id!,
+                                                    contentUnitIds:
+                                                      em.content_unit_ids &&
+                                                      em.content_unit_ids.length > 0
+                                                        ? em.content_unit_ids
+                                                        : [em.content_unit_id!],
                                                     title: formatEvidenceItemLabel(em),
                                                     anchorRef:
                                                       em.top_paths?.[0] ??

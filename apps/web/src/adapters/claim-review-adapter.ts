@@ -66,6 +66,13 @@ export interface RejectFactInput {
   idempotency_key?: string;
 }
 
+export interface ReopenFactInput {
+  fact_id: string;
+  expected_version: number;
+  reason?: string;
+  idempotency_key?: string;
+}
+
 export interface EditFactInput {
   fact_id: string;
   expected_version: number;
@@ -169,6 +176,7 @@ export interface ClaimReviewAdapter {
   getFactSupports(factId: string): Promise<ClaimReviewResult<FactSupportsResponse>>;
   approveFact(input: ApproveFactInput): Promise<ClaimReviewResult<FactMutationResponse>>;
   rejectFact(input: RejectFactInput): Promise<ClaimReviewResult<FactMutationResponse>>;
+  reopenFact?(input: ReopenFactInput): Promise<ClaimReviewResult<FactMutationResponse>>;
   editFact(input: EditFactInput): Promise<ClaimReviewResult<FactMutationResponse>>;
   extractEventFacts?(
     input: ExtractEventFactsInput

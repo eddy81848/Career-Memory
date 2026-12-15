@@ -67,6 +67,8 @@ from career_memory_api.work_events.models import (
     MergeWorkEventsResponse,
     RejectWorkEventRequest,
     ReopenWorkEventRequest,
+    RevokeEventConstraintsRequest,
+    RevokeEventConstraintsResponse,
     SplitPairwiseConstraintItem,
     SplitWorkEventRequest,
     SplitWorkEventResponse,
@@ -2554,6 +2556,113 @@ class PostgresWorkEventMutationService:
                         stale_export_count=stale_exports,
                     ),
                     cleanup_job_status="PENDING",
+                )
+
+    # =========================================================================
+    # 7B. REVOKE PAIRWISE CANNOT_LINK CONSTRAINTS (OD-007 Explicit User Revoke)
+    # =========================================================================
+    def revoke_event_constraints(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        request: RevokeEventConstraintsRequest,
+        idempotency_key_header: str | None = None,
+    ) -> RevokeEventConstraintsResponse:
+        """Explicitly revoke SPLIT/USER pairwise CANNOT_LINK constraints (never POLICY)."""
+        idem_key = resolve_idempotency_key(
+            header_key=idempotency_key_header, body_key=request.idempotency_key
+        )
+        normalized_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for raw_cid in request.constraint_ids:
+            cid = _parse_uuid_or_none(raw_cid)
+            if cid is None:
+                raise WorkEventError(
+                    status_code=422,
+                    code="INVALID_CONSTRAINT_ID",
+                    message=f"Invalid constraint UUID: {raw_cid!r}.",
+                )
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                normalized_ids.append(cid)
+        normalized_ids.sort()
+        reason = (request.reason or "User explicitly revoked SPLIT/USER CANNOT_LINK constraint").strip()[:500]
+
+        with self._api_connection_factory() as conn:
+            with workspace_scoped_transaction(conn, access) as cur:
+                cur.execute(
+                    """
+                    SELECT id::text, left_event_id::text, right_event_id::text, origin, status
+                    FROM public.event_constraints
+                    WHERE workspace_id = %s::uuid
+                      AND id = ANY(%s::uuid[])
+                    ORDER BY id ASC
+                    FOR UPDATE
+                    """,
+                    (access.workspace_id, normalized_ids),
+                )
+                rows = cur.fetchall()
+                if len(rows) != len(normalized_ids):
+                    raise WorkspaceResourceNotFoundError()
+
+                referenced_event_ids = sorted(
+                    {str(r[1]) for r in rows} | {str(r[2]) for r in rows}
+                )
+                locked_events = self._lock_events_ordered(
+                    cur, workspace_id=access.workspace_id, event_ids=referenced_event_ids
+                )
+                self._enforce_live_policy_and_deletion_fence(
+                    cur, workspace_id=access.workspace_id, events=list(locked_events.values())
+                )
+
+                for r in rows:
+                    if str(r[3]) == EventConstraintOrigin.POLICY.value:
+                        raise WorkEventError(
+                            status_code=403,
+                            code="POLICY_CONSTRAINT_IMMUTABLE",
+                            message="Policy-originated CANNOT_LINK constraints cannot be revoked.",
+                            details={"constraint_id": str(r[0]), "origin": str(r[3])},
+                        )
+
+                now = self._now_fn()
+                revoked_ids: list[str] = []
+                already_revoked_ids: list[str] = []
+                for r in rows:
+                    cid = str(r[0])
+                    if str(r[4]) == EventConstraintStatus.REVOKED.value:
+                        already_revoked_ids.append(cid)
+                        continue
+                    cur.execute(
+                        """
+                        UPDATE public.event_constraints
+                        SET status = 'REVOKED',
+                            revoked_at = %s
+                        WHERE workspace_id = %s::uuid
+                          AND id = %s::uuid
+                        """,
+                        (now, access.workspace_id, cid),
+                    )
+                    revoked_ids.append(cid)
+
+                if revoked_ids:
+                    self._record_audit_event(
+                        cur,
+                        workspace_id=access.workspace_id,
+                        actor_user_id=access.user_id,
+                        action="WORK_EVENT_CONSTRAINT_REVOKED",
+                        target_id=referenced_event_ids[0],
+                        metadata={
+                            "revoked_constraint_ids": revoked_ids,
+                            "already_revoked_constraint_ids": already_revoked_ids,
+                            "idempotency_key": idem_key,
+                            "reason": reason,
+                        },
+                        created_at=now,
+                    )
+
+                return RevokeEventConstraintsResponse(
+                    revoked_constraint_ids=revoked_ids,
+                    already_revoked_constraint_ids=already_revoked_ids,
                 )
 
     # =========================================================================

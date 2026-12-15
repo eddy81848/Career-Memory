@@ -46,6 +46,7 @@ import type {
   FactSupportsResponse,
 } from "@/domain/claim-review-models";
 import type {
+  CannotLinkConflictItem,
   DissolveWorkEventResponse,
   MergeWorkEventsResponse,
   SplitPartitionInput,
@@ -1880,11 +1881,13 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     members: WorkEventSummaryItem[];
     title: string;
     reason?: string;
+    revokeCannotLinkConstraintIds?: string[];
   }): Promise<{
     ok: boolean;
     result?: MergeWorkEventsResponse;
     workEvents?: WorkEventSummaryItem[];
     error?: string;
+    cannotLinkConflicts?: CannotLinkConflictItem[];
   }> {
     if (!this.eventAdapter) return { ok: false, error: "연결되지 않음" };
     if (input.members.length < 2) {
@@ -1894,6 +1897,29 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       };
     }
     const repoId = input.members[0].source_resource_id;
+    if (
+      input.revokeCannotLinkConstraintIds &&
+      input.revokeCannotLinkConstraintIds.length > 0
+    ) {
+      if (!this.eventAdapter.revokeEventConstraints) {
+        return {
+          ok: false,
+          error: "분리 제약(CANNOT_LINK) 해제 기능이 지원되지 않습니다.",
+        };
+      }
+      const revokeRes = await this.eventAdapter.revokeEventConstraints({
+        constraint_ids: input.revokeCannotLinkConstraintIds,
+        reason:
+          input.reason ??
+          "User explicitly revoked SPLIT/USER CANNOT_LINK constraint to re-merge events",
+      });
+      if (!revokeRes.ok) {
+        return {
+          ok: false,
+          error: revokeRes.error.message,
+        };
+      }
+    }
     const res = await this.eventAdapter.mergeWorkEvents({
       members: input.members.map((m) => ({
         event_id: m.event_id,
@@ -1910,6 +1936,7 @@ export class HostedPipelineAdapter implements PipelineAdapter {
         ok: false,
         workEvents: refreshRes.ok ? refreshRes.workEvents : undefined,
         error: res.error.message,
+        cannotLinkConflicts: res.error.cannotLinkConflicts,
       };
     }
     if (this.activeEventsByRepo.has(repoId) && res.data.composite_event) {
@@ -2134,6 +2161,22 @@ export class HostedPipelineAdapter implements PipelineAdapter {
       invalidatedClaimsCount: res.data.invalidated_counts?.claims ?? 0,
       invalidatedClaimAtomsCount: res.data.invalidated_counts?.claim_atoms ?? 0,
     };
+  }
+
+  public async reopenFact(input: {
+    fact: FactSummaryItem;
+    reason?: string;
+  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }> {
+    if (!this.claimAdapter?.reopenFact) {
+      return { ok: false, error: "사실 복원 서비스에 연결되지 않았습니다." };
+    }
+    const res = await this.claimAdapter.reopenFact({
+      fact_id: input.fact.fact_id,
+      expected_version: input.fact.version,
+      reason: input.reason ?? "USER_REOPENED_IN_FACT_REVIEW",
+    });
+    if (!res.ok) return { ok: false, error: res.error.message };
+    return { ok: true, fact: res.data.fact };
   }
 
   public async refreshProposalForEvent(
@@ -3058,18 +3101,28 @@ export class HostedPipelineAdapter implements PipelineAdapter {
     let fallbackVerification: ProposalItem["verification"] = "UNVERIFIED";
 
     if (proposal.claimId) {
-      const patchRes = await this.claimAdapter.editClaim({
-        claim_id: proposal.claimId,
-        expected_version: proposal.claimVersion,
-        claim_text: trimmed,
-      });
-      if (!patchRes.ok) {
-        return { ok: false, error: patchRes.error.message };
+      const sameTextUnconfirmable =
+        trimmed === proposal.claimText.trim() && !isProposalConfirmable(proposal);
+      if (sameTextUnconfirmable) {
+        // Revalidate the existing blocked/stale claim in place (with BYOK Stage 3B/3C
+        // when configured) without rotating claim_id into a redundant SUPERSEDED row.
+        nextClaimId = proposal.claimId;
+        nextVersion = proposal.claimVersion;
+        fallbackVerification = proposal.verification;
+      } else {
+        const patchRes = await this.claimAdapter.editClaim({
+          claim_id: proposal.claimId,
+          expected_version: proposal.claimVersion,
+          claim_text: trimmed,
+        });
+        if (!patchRes.ok) {
+          return { ok: false, error: patchRes.error.message };
+        }
+        // ER-012: PATCH /v1/claims/{id} inserts a BRAND NEW claim_id (version = v + 1)
+        nextClaimId = patchRes.data.claim_id;
+        nextVersion = patchRes.data.version;
+        fallbackVerification = mapVerification(patchRes.data.computed_verification);
       }
-      // ER-012: PATCH /v1/claims/{id} inserts a BRAND NEW claim_id (version = v + 1)
-      nextClaimId = patchRes.data.claim_id;
-      nextVersion = patchRes.data.version;
-      fallbackVerification = mapVerification(patchRes.data.computed_verification);
     } else {
       // No claim existed yet for this event -> try creating a fresh draft directly,
       // confirming the WorkEvent lazily ONLY if the backend rejects with EVENT_NOT_CONFIRMED.

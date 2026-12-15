@@ -398,7 +398,15 @@ def test_byok_full_e2e_content_units_metadata_fallback_approve_export_and_audit_
         if "claim atomizer" in sys_msg.lower():
             parsed_in = json.loads(usr_msg)
             ctext = parsed_in["claim_text"]
-            if "Next.js" in ctext:
+            if "99%" in ctext or "단독" in ctext:
+                atoms = [
+                    {
+                        "ordinal": 0,
+                        "atom_type": "METRIC",
+                        "atom_text": ctext,
+                    }
+                ]
+            elif "Next.js" in ctext:
                 atoms = [
                     {
                         "ordinal": 0,
@@ -1097,6 +1105,83 @@ def test_byok_full_e2e_content_units_metadata_fallback_approve_export_and_audit_
                     assert r_exp_b.status_code == 201, r_exp_b.text
                     assert r_exp_b.json()["status"] == "READY"
                     assert BYOK_SECRET_CANARY not in r_exp_b.text
+
+                # =============================================================
+                # 4A. Manual Korean Edit -> POST /v1/claims/{id}/actions/revalidate
+                #     Uses BYOK Stage 3B/3C for faithful edits & STILL blocks exaggeration!
+                # =============================================================
+                patch_a_path = f"/v1/claims/{claim_a['claim_id']}"
+                r_edit_ok = client.patch(
+                    patch_a_path,
+                    headers=_hdrs(
+                        "PATCH",
+                        patch_a_path,
+                        {"Idempotency-Key": str(uuid.uuid4())},
+                    ),
+                    json={
+                        "expected_version": r_app_a.json()["version"],
+                        "claim_text": "PostgreSQL 18 연결 풀러의 유휴 연결 검증을 최적화하고 FastAPI 기반 풀링 구성을 적용했습니다.",
+                    },
+                )
+                assert r_edit_ok.status_code == 200, r_edit_ok.text
+                edited_claim_ok = r_edit_ok.json()
+                assert edited_claim_ok["status"] == "DRAFT"
+
+                calls_before_reval = len(llm_calls)
+                reval_ok_path = f"/v1/claims/{edited_claim_ok['claim_id']}/actions/revalidate"
+                r_reval_ok = client.post(
+                    reval_ok_path,
+                    headers=_hdrs(
+                        "POST",
+                        reval_ok_path,
+                        {
+                            "Idempotency-Key": str(uuid.uuid4()),
+                            **byok_gemini_headers,
+                        },
+                    ),
+                    json={"expected_version": edited_claim_ok["version"]},
+                )
+                assert r_reval_ok.status_code == 200, r_reval_ok.text
+                reval_ok_body = r_reval_ok.json()
+                assert len(llm_calls) == calls_before_reval + 2  # Stage 3B + 3C via BYOK
+                assert reval_ok_body["status"] == "SUPPORT_VALIDATED"
+                assert reval_ok_body["computed_verification"] == "SOURCE_VERIFIED"
+                assert reval_ok_body["approvable"] is True
+                assert BYOK_SECRET_CANARY not in r_reval_ok.text
+
+                # Adversarial exaggerated Korean edit MUST still be blocked even with BYOK!
+                patch_exag_path = f"/v1/claims/{edited_claim_ok['claim_id']}"
+                r_edit_bad = client.patch(
+                    patch_exag_path,
+                    headers=_hdrs(
+                        "PATCH",
+                        patch_exag_path,
+                        {"Idempotency-Key": str(uuid.uuid4())},
+                    ),
+                    json={
+                        "expected_version": reval_ok_body["version"],
+                        "claim_text": "단독으로 전사 장애를 99% 줄였습니다.",
+                    },
+                )
+                assert r_edit_bad.status_code == 200, r_edit_bad.text
+                edited_claim_bad = r_edit_bad.json()
+                reval_bad_path = f"/v1/claims/{edited_claim_bad['claim_id']}/actions/revalidate"
+                r_reval_bad = client.post(
+                    reval_bad_path,
+                    headers=_hdrs(
+                        "POST",
+                        reval_bad_path,
+                        {
+                            "Idempotency-Key": str(uuid.uuid4()),
+                            **byok_gemini_headers,
+                        },
+                    ),
+                    json={"expected_version": edited_claim_bad["version"]},
+                )
+                assert r_reval_bad.status_code == 200, r_reval_bad.text
+                reval_bad_body = r_reval_bad.json()
+                assert reval_bad_body["status"] == "DRAFT_INVALID"
+                assert reval_bad_body["approvable"] is False
 
                 # =============================================================
                 # 4B. USER_COMPOSITE Merged Event -> Traverses Member content_units

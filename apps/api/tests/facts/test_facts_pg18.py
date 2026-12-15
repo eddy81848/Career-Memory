@@ -1302,3 +1302,59 @@ def test_pg18_zero_candidates_schema_fail_closed_pagination_and_approve_reject_r
             final_status = cur.fetchone()[0]
             assert final_status == "REJECTED"
 
+    # 5. Reopen REJECTED Fact (authoritative live support re-evaluation + idempotency)
+    from career_memory_api.facts.models import ReopenFactRequest
+
+    # f1 was seeded with an active DIRECT fact_support -> reopening restores to SUPPORTED!
+    reopen_key = str(uuid.uuid4())
+    r_reopen = svc.reopen_fact(
+        access,
+        fact_id=f1["fact_id"],
+        idempotency_key=reopen_key,
+        request=ReopenFactRequest(expected_version=1, reason="Restored accidental rejection"),
+    )
+    assert r_reopen.idempotent_replay is False
+    assert r_reopen.fact.status is FactStatus.SUPPORTED
+
+    # Exact idempotent replay succeeds cleanly
+    r_reopen_replay = svc.reopen_fact(
+        access,
+        fact_id=f1["fact_id"],
+        idempotency_key=reopen_key,
+        request=ReopenFactRequest(expected_version=1, reason="Restored accidental rejection"),
+    )
+    assert r_reopen_replay.idempotent_replay is True
+    assert r_reopen_replay.fact.status is FactStatus.SUPPORTED
+
+    # Reopening an already-SUPPORTED (non-REJECTED) fact with a new key fails closed with 409 FACT_NOT_REOPENABLE
+    with pytest.raises(FactError) as exc_not_reopen:
+        svc.reopen_fact(
+            access,
+            fact_id=f1["fact_id"],
+            idempotency_key=str(uuid.uuid4()),
+            request=ReopenFactRequest(expected_version=1),
+        )
+    assert exc_not_reopen.value.code == "FACT_NOT_REOPENABLE"
+
+    # Reopening a REJECTED fact with ZERO active DIRECT supports restores to CANDIDATE (NEVER fabricates SUPPORTED!)
+    with pg18_cluster.admin_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM public.fact_support WHERE fact_id = %s::uuid",
+                (f2["fact_id"],),
+            )
+    svc.reject_fact(
+        access,
+        fact_id=f2["fact_id"],
+        idempotency_key=str(uuid.uuid4()),
+        request=RejectFactRequest(expected_version=1, reason="Reject no-support fact"),
+    )
+    r_reopen_no_sup = svc.reopen_fact(
+        access,
+        fact_id=f2["fact_id"],
+        idempotency_key=str(uuid.uuid4()),
+        request=ReopenFactRequest(expected_version=1),
+    )
+    assert r_reopen_no_sup.fact.status is FactStatus.CANDIDATE
+
+

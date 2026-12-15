@@ -848,6 +848,25 @@ class MergeWorkEventsResponse(BaseModel):
     regeneration_job_status: str = Field(..., min_length=1)
 
 
+class RevokeEventConstraintsRequest(BaseModel):
+    """POST /v1/work-events/constraints/actions/revoke request payload (OD-007 explicit user revoke)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    constraint_ids: list[str] = Field(..., min_length=1, max_length=50)
+    reason: str | None = Field(default=None, max_length=500)
+    idempotency_key: str | None = None
+
+
+class RevokeEventConstraintsResponse(BaseModel):
+    """POST /v1/work-events/constraints/actions/revoke response payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    revoked_constraint_ids: list[str] = Field(default_factory=list)
+    already_revoked_constraint_ids: list[str] = Field(default_factory=list)
+
+
 class DissolveWorkEventRequest(BaseModel):
     """POST /v1/work-events/{id}/actions/dissolve request payload (T-304B)."""
 
@@ -1024,6 +1043,8 @@ __all__ = [
     "PairwiseEventConstraintRecord",
     "RejectWorkEventRequest",
     "ReopenWorkEventRequest",
+    "RevokeEventConstraintsRequest",
+    "RevokeEventConstraintsResponse",
     "RelationSemanticsError",
     "ReviewActionHistoryItem",
     "SplitAnchorScopeInput",

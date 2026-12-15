@@ -18,6 +18,15 @@ export const AI_PROXY_ALLOWED_PATHNAMES: ReadonlySet<string> = new Set<string>([
   "/v1/ai-connections/test",
   "/v1/ai-connections/models",
 ]);
+const AI_PROXY_REVALIDATE_CLAIM_PATH_RE =
+  /^\/v1\/claims\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/actions\/revalidate$/;
+
+export function isAiProxyAllowedPathname(pathname: string): boolean {
+  return (
+    AI_PROXY_ALLOWED_PATHNAMES.has(pathname) ||
+    AI_PROXY_REVALIDATE_CLAIM_PATH_RE.test(pathname)
+  );
+}
 export const PRIVATE_NO_STORE_CACHE_CONTROL = "private, no-store";
 export const PUBLIC_HEALTH_CACHE_CONTROL = "no-store";
 export const CDN_NO_STORE_HEADER_VALUE = "no-store";

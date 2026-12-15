@@ -51,6 +51,7 @@ from career_memory_api.claims.models import (
     ClaimGenerationStatus,
     GenerateEventClaimsRequest,
     GenerateEventClaimsResponse,
+    RevalidateClaimRequest,
 )
 from career_memory_api.claims.postgres_service import (
     PostgresClaimService,
@@ -112,6 +113,7 @@ from career_memory_api.schema_contracts.enums import (
     GenerationRunStatus,
     GenerationRunType,
     ResourceVisibility,
+    ReviewActionType,
     SupportType,
     SupportValidator,
     WorkEventAnchorMode,
@@ -1547,8 +1549,10 @@ class ByokLlmPipelineService:
             "You are a claim atomizer. Decompose the Korean career achievement claim into 1 to 5 "
             "atomic, independently verifiable propositions preserving the exact meaning without adding "
             "new facts. Allowed atom_type values: PROBLEM, ACTION, TECHNOLOGY, RESULT, ROLE, METRIC. "
-            "Use ACTION, TECHNOLOGY, PROBLEM, or RESULT unless the claim explicitly states a verified "
-            "numeric metric (METRIC) or individual role title (ROLE). "
+            "Use ACTION, TECHNOLOGY, PROBLEM, or RESULT unless the claim explicitly states a measured "
+            "performance/business KPI outcome (METRIC, e.g. 'latency reduced by 25%') or an individual "
+            "role title (ROLE). NEVER classify configuration constants, thresholds, size limits, timeouts, "
+            "or versions (e.g. '400 MB', '5s', '60 req/min', 'v2') as METRIC; classify those as ACTION or TECHNOLOGY. "
             "Reply strictly as JSON with contiguous 0-based ordinals: "
             '{"atoms": [{"ordinal": 0, "atom_type": "ACTION", "atom_text": "..."}]}.'
         )
@@ -2142,6 +2146,643 @@ class ByokLlmPipelineService:
             free_alternatives=[],
             claims=[detail],
         )
+
+    # =========================================================================
+    # 3. BYOK Stage 3B -> 3C Revalidation on Edited Claim (POST /v1/claims/{id}/actions/revalidate)
+    # =========================================================================
+    def revalidate_claim_version_byok(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        claim_id: str,
+        idempotency_key: str,
+        request: RevalidateClaimRequest,
+        config: ByokLlmConfig,
+    ) -> ClaimDetailResponse:
+        """Revalidate an edited Claim version using BYOK Stage 3B/3C + deterministic adversarial guards.
+
+        Allows faithful Korean/English manual edits to bind semantically to canonical same-event Facts
+        while preserving every Plan C refetch, T-106 schema, pairwise-distinct run ID, and exaggeration guard.
+        Falls back cleanly to offline deterministic revalidation if the BYOK provider fails transiently.
+        """
+        if not config.consent_acknowledged:
+            return self._claim_service.revalidate_claim_version(
+                access,
+                claim_id=claim_id,
+                idempotency_key=idempotency_key,
+                request=request,
+            )
+
+        claim_uuid = _parse_uuid_or_none(claim_id)
+        if claim_uuid is None:
+            raise WorkspaceResourceNotFoundError()
+
+        fingerprint = _compute_fingerprint(
+            {
+                "action": "REVALIDATE_CLAIM",
+                "claim_id": claim_uuid,
+                "expected_version": request.expected_version,
+            }
+        )
+
+        # Phase 1: Preconditions, idempotency replay, deletion fence, and canonical fact snapshot (no LLM calls in TX)
+        with self._api_connection_factory() as conn:
+            with workspace_scoped_transaction(conn, access) as cur:
+                self._claim_service._assert_live_workspace_membership(cur, access)  # noqa: SLF001
+                locked = self._claim_service._lock_claim_row(  # noqa: SLF001
+                    cur, workspace_id=access.workspace_id, claim_id=claim_uuid
+                )
+                replay = self._claim_service._check_idempotency_replay(  # noqa: SLF001
+                    cur,
+                    workspace_id=access.workspace_id,
+                    action=ReviewActionType.REOPEN,
+                    claim_id=claim_uuid,
+                    idempotency_key=idempotency_key,
+                    fingerprint=fingerprint,
+                )
+                if replay is not None:
+                    return self._claim_service._build_claim_detail(  # noqa: SLF001
+                        cur, workspace_id=access.workspace_id, row=locked
+                    )
+                evt_uuid = str(locked[2])
+                self._claim_service._assert_no_active_deletion_fence_for_event(  # noqa: SLF001
+                    cur, workspace_id=access.workspace_id, event_id=evt_uuid
+                )
+                current_version = int(locked[4])
+                current_status = ClaimStatus(str(locked[6]))
+                if current_version != request.expected_version:
+                    raise ClaimError(
+                        status_code=409,
+                        code="CLAIM_VERSION_CONFLICT",
+                        message=(
+                            f"Expected claim version {request.expected_version}, "
+                            f"but current version is {current_version}."
+                        ),
+                    )
+                if current_status in (
+                    ClaimStatus.APPROVED,
+                    ClaimStatus.SUPERSEDED,
+                    ClaimStatus.REJECTED,
+                ):
+                    raise ClaimError(
+                        status_code=409,
+                        code="CLAIM_NOT_REVALIDATABLE",
+                        message=f"Claim in status {current_status.value!r} cannot be revalidated.",
+                    )
+                claim_text = str(locked[5])
+                gen_run_id = (
+                    str(locked[3])
+                    if locked[3] is not None
+                    else f"manual-edit-{claim_uuid}-v{current_version}"
+                )
+                _, vis = self._claim_service._lookup_event_resource_info(  # noqa: SLF001
+                    cur, workspace_id=access.workspace_id, event_id=evt_uuid
+                )
+                fact_snapshots, contributions, identity_eligibilities = (
+                    self._claim_service._load_event_evidence_snapshots(  # noqa: SLF001
+                        cur, workspace_id=access.workspace_id, event_id=evt_uuid
+                    )
+                )
+
+        if vis is not ResourceVisibility.PUBLIC:
+            return self._claim_service.revalidate_claim_version(
+                access,
+                claim_id=claim_id,
+                idempotency_key=idempotency_key,
+                request=request,
+            )
+
+        eligible_fact_snaps = [
+            f
+            for f in sorted(fact_snapshots.values(), key=lambda x: x.fact_id)
+            if f.status in (FactStatus.SUPPORTED, FactStatus.USER_CONFIRMED)
+        ]
+        if not eligible_fact_snaps:
+            return self._claim_service.revalidate_claim_version(
+                access,
+                claim_id=claim_id,
+                idempotency_key=idempotency_key,
+                request=request,
+            )
+
+        atomizer_run_id = str(uuid.uuid4())
+        validation_run_id = str(uuid.uuid4())
+
+        # Stage 3B: BYOK Semantic Atomization of the edited claim text
+        atom_input_hash = compute_atomization_input_hash(
+            claim_id=claim_uuid,
+            claim_version=current_version,
+            claim_text=claim_text,
+            atomizer_version=BYOK_CLAIM_ATOMIZER_VERSION,
+            prompt_version=BYOK_CLAIM_ATOMIZER_PROMPT_VERSION,
+        )
+        atom_input_versions: dict[str, Any] = {
+            "claim_id": claim_uuid,
+            "claim_version": current_version,
+            "canonicalization_version": CANONICALIZATION_VERSION,
+            "schema_version": SCHEMA_PACKAGE_VERSION,
+        }
+        system_prompt_3b = (
+            "You are a claim atomizer. Decompose the Korean or English career achievement claim into "
+            "1 to 5 atomic, independently verifiable propositions preserving the exact meaning without adding "
+            "new facts. Allowed atom_type values: PROBLEM, ACTION, TECHNOLOGY, RESULT, ROLE, METRIC. "
+            "Use ACTION, TECHNOLOGY, PROBLEM, or RESULT unless the claim explicitly states a measured "
+            "performance/business KPI outcome (METRIC, e.g. 'latency reduced by 25%') or an individual "
+            "role title (ROLE). NEVER classify configuration constants, thresholds, size limits, timeouts, "
+            "or versions (e.g. '400 MB', '5s', '60 req/min', 'v2') as METRIC; classify those as ACTION or TECHNOLOGY. "
+            "Reply strictly as JSON with contiguous 0-based ordinals: "
+            '{"atoms": [{"ordinal": 0, "atom_type": "ACTION", "atom_text": "..."}]}.'
+        )
+        user_prompt_3b = json.dumps(
+            {"claim_id": claim_uuid, "claim_version": current_version, "claim_text": claim_text},
+            ensure_ascii=False,
+        )
+
+        try:
+            chat_3b = self._client.complete_json(
+                config,
+                system_prompt=system_prompt_3b,
+                user_prompt=user_prompt_3b,
+                max_tokens=1536,
+                temperature=0.0,
+            )
+        except ByokLlmError:
+            return self._claim_service.revalidate_claim_version(
+                access,
+                claim_id=claim_id,
+                idempotency_key=idempotency_key,
+                request=request,
+            )
+
+        raw_atoms_list = chat_3b.parsed_json.get("atoms")
+        normalized_atoms: list[dict[str, Any]] = []
+        if isinstance(raw_atoms_list, list):
+            for raw_a in raw_atoms_list[:6]:
+                if not isinstance(raw_a, Mapping):
+                    continue
+                atext = _sanitize_short_text(raw_a.get("atom_text"), max_len=500, api_key=config.api_key)
+                if not atext:
+                    continue
+                normalized_atoms.append(
+                    {
+                        "ordinal": len(normalized_atoms),
+                        "atom_type": _coerce_atom_type(raw_a.get("atom_type")).value,
+                        "atom_text": atext,
+                    }
+                )
+        if not normalized_atoms:
+            normalized_atoms = [
+                {
+                    "ordinal": 0,
+                    "atom_type": ClaimAtomType.ACTION.value,
+                    "atom_text": claim_text,
+                }
+            ]
+
+        atom_payload = {
+            "schema_version": SCHEMA_PACKAGE_VERSION,
+            "atomizer_run_id": atomizer_run_id,
+            "generator_run_id": gen_run_id,
+            "claim_id": claim_uuid,
+            "claim_version": current_version,
+            "atoms": normalized_atoms,
+        }
+        if validate_stage_payload("claim_atomization", atom_payload, raise_on_error=False):
+            return self._claim_service.revalidate_claim_version(
+                access,
+                claim_id=claim_id,
+                idempotency_key=idempotency_key,
+                request=request,
+            )
+
+        atom_drafts = tuple(
+            ClaimAtomDraftItem(
+                ordinal=int(a["ordinal"]),
+                atom_type=ClaimAtomType(str(a["atom_type"])),
+                atom_text=str(a["atom_text"]),
+                initial_status=ClaimAtomStatus.UNSUPPORTED,
+            )
+            for a in normalized_atoms
+        )
+
+        # Stage 3C: Live Plan C Refetch of SUPPORTED DIRECT content_units + BYOK Semantic Validation
+        candidate_unit_ids = sorted(
+            {
+                cu_id
+                for f in fact_snapshots.values()
+                if f.status is FactStatus.SUPPORTED
+                for fs_id in f.active_direct_support_ids
+                for (cu_id, _, u_policy, u_tomb) in [f.support_units[fs_id]]
+                if u_policy == "ACTIVE" and not u_tomb
+            }
+        )
+        matched_units: set[str] = set()
+        if candidate_unit_ids and self._resolver is not None:
+            op_id = f"byok-reval-refetch-{claim_uuid}-{uuid.uuid4()}"
+            with self._resolver.open_operation_session(access, operation_id=op_id) as session:
+                for cu_id in candidate_unit_ids:
+                    with self._resolver.resolve_unit(
+                        session,
+                        RefetchRequestInput(
+                            access=access,
+                            content_unit_id=cu_id,
+                            operation_id=op_id,
+                            include_context=False,
+                        ),
+                    ) as resolved:
+                        if resolved.metadata.status is ResolutionStatus.MATCHED:
+                            matched_units.add(cu_id)
+
+        all_cu_ids = sorted(
+            {
+                cu_id
+                for f in fact_snapshots.values()
+                for (cu_id, _, _, _) in f.support_units.values()
+            }
+        )
+        all_rev_ids = sorted(
+            {
+                rev_id
+                for f in fact_snapshots.values()
+                for (_, rev_id, _, _) in f.support_units.values()
+            }
+        )
+        val_input_hash = compute_claim_validation_input_hash(
+            claim_id=claim_uuid,
+            claim_version=current_version,
+            atomizer_run_id=atomizer_run_id,
+            fact_ids=list(fact_snapshots.keys()),
+            validator_version=BYOK_CLAIM_VALIDATOR_VERSION,
+            prompt_version=BYOK_CLAIM_VALIDATOR_PROMPT_VERSION,
+        )
+        val_input_versions: dict[str, Any] = {
+            "claim_id": claim_uuid,
+            "claim_version": current_version,
+            "fact_ids": sorted(fact_snapshots.keys()),
+            "contribution_ids": sorted(c.contribution_id for c in contributions),
+            "content_unit_ids": sorted(matched_units) or all_cu_ids,
+            "source_revision_ids": all_rev_ids,
+            "canonicalization_version": CANONICALIZATION_VERSION,
+            "schema_version": SCHEMA_PACKAGE_VERSION,
+        }
+
+        system_prompt_3c = (
+            "You are an independent strict claim support validator. For each claim atom (which may be "
+            "in Korean or English), map it to the exact supporting fact_ids from the event's canonical facts list. "
+            "Mark supported=true ONLY if the fact(s) genuinely support the atom without inventing "
+            "numbers, scopes, roles, or causal claims. Accurate Korean translations or paraphrases of "
+            "English canonical facts ARE supported. "
+            "Reply strictly as JSON: "
+            '{"atom_validations": [{"ordinal": 0, "supported": true, "support_type": "DIRECT", '
+            '"fact_ids": ["<fact_id>"], "unsupported_reason": null}]}.'
+        )
+        user_prompt_3c = json.dumps(
+            {
+                "event_id": evt_uuid,
+                "claim_id": claim_uuid,
+                "atoms": [a.to_stage3b_dict() for a in atom_drafts],
+                "facts": [
+                    {
+                        "fact_id": f.fact_id,
+                        "fact_type": f.fact_type.value,
+                        "status": f.status.value,
+                        "predicate": f.predicate,
+                        "object_text": f.object_text,
+                    }
+                    for f in eligible_fact_snaps
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+        try:
+            chat_3c = self._client.complete_json(
+                config,
+                system_prompt=system_prompt_3c,
+                user_prompt=user_prompt_3c,
+                max_tokens=1536,
+                temperature=0.0,
+            )
+        except ByokLlmError:
+            return self._claim_service.revalidate_claim_version(
+                access,
+                claim_id=claim_id,
+                idempotency_key=idempotency_key,
+                request=request,
+            )
+
+        llm_val_by_ord: dict[int, Mapping[str, Any]] = {}
+        raw_val_list = chat_3c.parsed_json.get("atom_validations")
+        if isinstance(raw_val_list, list):
+            for rv in raw_val_list:
+                if isinstance(rv, Mapping) and isinstance(rv.get("ordinal"), int):
+                    llm_val_by_ord[int(rv["ordinal"])] = rv
+
+        schema_atom_validations: list[dict[str, Any]] = []
+        extra_user_confirmed_fids_by_ord: dict[int, list[str]] = {}
+        prelim_statuses: list[str] = []
+
+        for atom in atom_drafts:
+            llm_entry = llm_val_by_ord.get(atom.ordinal)
+            entry, uc_fids = self._build_stage3c_proposed_atom(
+                atom=atom,
+                llm_entry=llm_entry,
+                event_id=evt_uuid,
+                fact_snapshots=fact_snapshots,
+                contributions=contributions,
+            )
+            schema_atom_validations.append(entry)
+            extra_user_confirmed_fids_by_ord[atom.ordinal] = uc_fids
+            prelim_statuses.append(str(entry["status"]))
+
+        stage3c_payload = {
+            "schema_version": SCHEMA_PACKAGE_VERSION,
+            "validation_run_id": validation_run_id,
+            "generator_run_id": gen_run_id,
+            "atomizer_run_id": atomizer_run_id,
+            "claim_id": claim_uuid,
+            "claim_version": current_version,
+            "atom_validations": schema_atom_validations,
+            "computed_verification": compute_expected_claim_verification(prelim_statuses).value,
+        }
+        if validate_stage_payload("claim_support_validation", stage3c_payload, raise_on_error=False):
+            return self._claim_service.revalidate_claim_version(
+                access,
+                claim_id=claim_id,
+                idempotency_key=idempotency_key,
+                request=request,
+            )
+
+        # Authoritative deterministic ClaimSupportValidator guards on EVERY atom
+        proposed_by_ord = {int(e["ordinal"]): e for e in schema_atom_validations}
+        outcomes: list[AtomValidationOutcome] = []
+        for atom in atom_drafts:
+            outcome = self._deterministic_claim_validator._evaluate_single_atom(  # noqa: SLF001
+                atom=atom,
+                proposed=proposed_by_ord.get(atom.ordinal),
+                event_id=evt_uuid,
+                fact_snapshots=fact_snapshots,
+                contributions=contributions,
+                identity_eligibilities=identity_eligibilities,
+                matched_content_unit_ids=frozenset(matched_units),
+            )
+            outcomes.append(outcome)
+
+        computed_verif = compute_expected_claim_verification([o.status.value for o in outcomes])
+        all_supported_or_confirmed = bool(outcomes) and all(
+            o.status in (ClaimAtomStatus.SUPPORTED, ClaimAtomStatus.USER_CONFIRMED)
+            for o in outcomes
+        )
+        next_claim_status = (
+            ClaimStatus.SUPPORT_VALIDATED if all_supported_or_confirmed else ClaimStatus.DRAFT_INVALID
+        )
+
+        # Single atomic commit transaction persisting Stage 3B + Stage 3C + atoms + support + review/audit
+        ts_commit = self._now_fn()
+        atom_run_meta: dict[str, Any] = {
+            "stage_code": LlmStageCode.STAGE_3B_CLAIM_ATOMIZATION.value,
+            "output_schema_id": CLAIM_ATOMIZATION_SCHEMA_ID,
+            "output_schema_version": SCHEMA_PACKAGE_VERSION,
+            "generator_run_id": gen_run_id,
+            "atom_count": len(atom_drafts),
+            "provider": config.provider.value,
+            "model": config.model,
+            "revalidation": True,
+        }
+        atom_validation_details = {
+            str(o.ordinal): {
+                "unsupported_reason": o.unsupported_reason,
+                "role_contribution_grounding": o.role_contribution_grounding,
+                "metric_grounding": o.metric_grounding,
+            }
+            for o in outcomes
+        }
+        val_run_meta: dict[str, Any] = {
+            "stage_code": LlmStageCode.STAGE_3C_CLAIM_SUPPORT_VALIDATION.value,
+            "output_schema_id": CLAIM_SUPPORT_VALIDATION_SCHEMA_ID,
+            "output_schema_version": SCHEMA_PACKAGE_VERSION,
+            "generator_run_id": gen_run_id,
+            "atomizer_run_id": atomizer_run_id,
+            "computed_verification": computed_verif.value,
+            "next_claim_status": next_claim_status.value,
+            "atom_validation_details": atom_validation_details,
+            "provider": config.provider.value,
+            "model": config.model,
+            "revalidation": True,
+        }
+        assert_no_raw_text_or_secret_keys(atom_run_meta, context="byok.revalidate.stage3b")
+        assert_no_raw_text_or_secret_keys(val_run_meta, context="byok.revalidate.stage3c")
+
+        with self._api_connection_factory() as conn:
+            with workspace_scoped_transaction(conn, access) as cur:
+                self._claim_service._assert_live_workspace_membership(cur, access)  # noqa: SLF001
+                locked_commit = self._claim_service._lock_claim_row(  # noqa: SLF001
+                    cur, workspace_id=access.workspace_id, claim_id=claim_uuid
+                )
+                replay_commit = self._claim_service._check_idempotency_replay(  # noqa: SLF001
+                    cur,
+                    workspace_id=access.workspace_id,
+                    action=ReviewActionType.REOPEN,
+                    claim_id=claim_uuid,
+                    idempotency_key=idempotency_key,
+                    fingerprint=fingerprint,
+                )
+                if replay_commit is not None:
+                    return self._claim_service._build_claim_detail(  # noqa: SLF001
+                        cur, workspace_id=access.workspace_id, row=locked_commit
+                    )
+                if int(locked_commit[4]) != request.expected_version:
+                    raise ClaimError(
+                        status_code=409,
+                        code="CLAIM_VERSION_CONFLICT",
+                        message=(
+                            f"Expected claim version {request.expected_version}, "
+                            f"but current version is {int(locked_commit[4])}."
+                        ),
+                    )
+                self._claim_service._assert_no_active_deletion_fence_for_event(  # noqa: SLF001
+                    cur, workspace_id=access.workspace_id, event_id=evt_uuid
+                )
+                self._insert_generation_run_in_tx(
+                    cur,
+                    run_id=atomizer_run_id,
+                    workspace_id=access.workspace_id,
+                    event_id=evt_uuid,
+                    run_type=GenerationRunType.CLAIM_ATOMIZATION,
+                    input_artifact_versions=atom_input_versions,
+                    model=config.model_label,
+                    prompt_version=BYOK_CLAIM_ATOMIZER_PROMPT_VERSION,
+                    algorithm_version=BYOK_CLAIM_ATOMIZER_VERSION,
+                    input_hash=atom_input_hash,
+                    status=GenerationRunStatus.SUCCEEDED,
+                    error_code=None,
+                    run_metadata=atom_run_meta,
+                    latency_ms=chat_3b.latency_ms,
+                    now=ts_commit,
+                )
+                self._insert_generation_run_in_tx(
+                    cur,
+                    run_id=validation_run_id,
+                    workspace_id=access.workspace_id,
+                    event_id=evt_uuid,
+                    run_type=GenerationRunType.CLAIM_SUPPORT_VALIDATION,
+                    input_artifact_versions=val_input_versions,
+                    model=config.model_label,
+                    prompt_version=BYOK_CLAIM_VALIDATOR_PROMPT_VERSION,
+                    algorithm_version=BYOK_CLAIM_VALIDATOR_VERSION,
+                    input_hash=val_input_hash,
+                    status=GenerationRunStatus.SUCCEEDED,
+                    error_code=None,
+                    run_metadata=val_run_meta,
+                    latency_ms=chat_3c.latency_ms,
+                    now=ts_commit,
+                )
+                cur.execute(
+                    """
+                    DELETE FROM public.claim_atoms
+                    WHERE workspace_id = %s::uuid
+                      AND claim_id = %s::uuid
+                    """,
+                    (access.workspace_id, claim_uuid),
+                )
+                for outcome in outcomes:
+                    aid = str(uuid.uuid4())
+                    cur.execute(
+                        """
+                        INSERT INTO public.claim_atoms (
+                            id, workspace_id, claim_id, ordinal, atom_type,
+                            atom_text, status, created_at
+                        ) VALUES (
+                            %s::uuid, %s::uuid, %s::uuid, %s, %s,
+                            %s, %s, %s
+                        )
+                        """,
+                        (
+                            aid,
+                            access.workspace_id,
+                            claim_uuid,
+                            outcome.ordinal,
+                            outcome.atom_type.value,
+                            outcome.atom_text,
+                            outcome.status.value,
+                            ts_commit,
+                        ),
+                    )
+                    seen_fids: set[str] = set()
+                    for binding in outcome.fact_bindings:
+                        if binding.fact_id in seen_fids:
+                            continue
+                        seen_fids.add(binding.fact_id)
+                        cur.execute(
+                            """
+                            INSERT INTO public.claim_atom_support (
+                                id, workspace_id, claim_atom_id, fact_id,
+                                support_type, validation_run_id, status, created_at
+                            ) VALUES (
+                                %s::uuid, %s::uuid, %s::uuid, %s::uuid,
+                                %s, %s::uuid, 'ACTIVE', %s
+                            )
+                            """,
+                            (
+                                str(uuid.uuid4()),
+                                access.workspace_id,
+                                aid,
+                                binding.fact_id,
+                                binding.support_type.value,
+                                validation_run_id,
+                                ts_commit,
+                            ),
+                        )
+                    if outcome.status is ClaimAtomStatus.USER_CONFIRMED:
+                        for uc_fid in extra_user_confirmed_fids_by_ord.get(outcome.ordinal, ()):
+                            if uc_fid in seen_fids:
+                                continue
+                            seen_fids.add(uc_fid)
+                            cur.execute(
+                                """
+                                INSERT INTO public.claim_atom_support (
+                                    id, workspace_id, claim_atom_id, fact_id,
+                                    support_type, validation_run_id, status, created_at
+                                ) VALUES (
+                                    %s::uuid, %s::uuid, %s::uuid, %s::uuid,
+                                    'DIRECT', %s::uuid, 'ACTIVE', %s
+                                )
+                                """,
+                                (
+                                    str(uuid.uuid4()),
+                                    access.workspace_id,
+                                    aid,
+                                    uc_fid,
+                                    validation_run_id,
+                                    ts_commit,
+                                ),
+                            )
+
+                cur.execute(
+                    """
+                    UPDATE public.claims
+                    SET status = %s,
+                        last_verified_at = %s,
+                        last_verification_run_id = %s::uuid,
+                        updated_at = %s
+                    WHERE workspace_id = %s::uuid
+                      AND id = %s::uuid
+                    """,
+                    (
+                        next_claim_status.value,
+                        ts_commit,
+                        validation_run_id,
+                        ts_commit,
+                        access.workspace_id,
+                        claim_uuid,
+                    ),
+                )
+                self._claim_service._sync_search_claims_if_configured(  # noqa: SLF001
+                    cur,
+                    workspace_id=access.workspace_id,
+                    claim_ids=[claim_uuid],
+                    now=ts_commit,
+                )
+                detail = self._claim_service.get_claim_detail_in_tx(
+                    cur, workspace_id=access.workspace_id, claim_id=claim_uuid
+                )
+                self._claim_service._insert_review_action(  # noqa: SLF001
+                    cur,
+                    workspace_id=access.workspace_id,
+                    target_id=claim_uuid,
+                    action=ReviewActionType.REOPEN,
+                    actor_user_id=access.user_id,
+                    from_version=detail.version,
+                    to_version=detail.version,
+                    idempotency_key=idempotency_key,
+                    reason="REVALIDATE_CLAIM_VERSION",
+                    action_metadata={
+                        "request_fingerprint": fingerprint,
+                        "atomizer_run_id": atomizer_run_id,
+                        "validation_run_id": detail.last_verification_run_id,
+                        "new_status": detail.status.value,
+                        "computed_verification": detail.computed_verification.value,
+                    },
+                    created_at=ts_commit,
+                )
+                self._claim_service._insert_audit_event(  # noqa: SLF001
+                    cur,
+                    workspace_id=access.workspace_id,
+                    actor_type=AuditActorType.USER,
+                    actor_id=access.user_id,
+                    action="CLAIM_REVALIDATED",
+                    target_type="CLAIM",
+                    target_id=claim_uuid,
+                    redacted_metadata={
+                        "version": detail.version,
+                        "new_status": detail.status.value,
+                        "computed_verification": detail.computed_verification.value,
+                        "support_graph_epoch": detail.support_graph_epoch,
+                    },
+                    created_at=ts_commit,
+                )
+                return detail
 
     # =========================================================================
     # Internal Helpers

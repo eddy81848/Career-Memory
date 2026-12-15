@@ -536,4 +536,175 @@ describe("HostedPipelineAdapter rollback + hard-reload persistence via /auth/pip
     expect(h4.projects[0]?.viewingStep).toBe(1);
     expect(h4.projects[0]?.lockedRepository?.repoId).toBe(REPO_ID);
   });
+
+  it("revalidates a blocked/unconfirmable claim in place without PATCH rotation when saved with the same text", async () => {
+    const blockedClaimId = "11111111-2222-4333-8444-555555555570";
+    const claimText =
+      "Artifact Registry 롤백 여유 공간 확보를 위해 MAX_ARTIFACT_REGISTRY_MB 값을 400 MB로 정렬하고, cd.yml에 동기식 배포 후 정리(prune) 기능을 추가했습니다.";
+    const calledUrls: string[] = [];
+    const makeJson = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      calledUrls.push(`${method} ${url}`);
+
+      if (url.includes("/auth/session")) {
+        return makeJson({
+          authenticated: true,
+          csrf_token: "csrf-edit-1",
+          session: {
+            mode: "hosted",
+            workspace_id: "ws-1",
+            workspace_name: "Test Workspace",
+            user_id: "user-1",
+            user_display_name: "Eddy",
+            user_email: "eddy@example.com",
+            github_login: "eddy81848",
+            connected_account_id: "acc-1",
+            default_source_resource_id: REPO_ID,
+            default_confirmed_event_id: EVENT_1,
+            sample_repositories: [],
+            resources: [
+              {
+                source_resource_id: REPO_ID,
+                source_account_id: "acc-1",
+                provider_resource_id: "1001",
+                repository_full_name: "eddy81848/career-memory",
+                canonical_url: "https://github.com/eddy81848/career-memory",
+                visibility: "PUBLIC",
+                status: "ACTIVE",
+                default_branch: "main",
+                primary_language: "TypeScript",
+                description: "Test repo",
+                last_pushed_at: "2026-12-15T00:00:00Z",
+                latest_sync_run_id: "run-1",
+                latest_sync_run_status: "SUCCEEDED",
+                latest_import_ready: true,
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("/auth/ai-config")) {
+        return makeJson({
+          configured: true,
+          provider: "gemini",
+          model: "gemini-3.5-flash-lite",
+          key_hint: "AIza...1234",
+          consent_acknowledged: true,
+          updated_at: "2026-12-15T00:00:00Z",
+          presets: [],
+        });
+      }
+      if (url.includes("/auth/pipeline-state")) {
+        return makeJson({ active_repo_id: null, repos: {}, updated_at: null });
+      }
+      if (url.includes("/bff/v1/work-events")) {
+        return makeJson({
+          items: [],
+          page: { next_cursor: null, has_more: false },
+        });
+      }
+      if (url.includes("/bff/v1/exports")) {
+        return makeJson({ items: [] });
+      }
+      if (url.includes(`/bff/v1/claims/${blockedClaimId}/actions/revalidate`)) {
+        return makeJson({
+          claim_id: blockedClaimId,
+          workspace_id: "ws-1",
+          event_id: EVENT_1,
+          version: 1,
+          claim_text: claimText,
+          status: "SUPPORT_VALIDATED",
+          computed_verification: "SOURCE_VERIFIED",
+          approvable: true,
+          approval_block_reasons: [],
+          support_graph_epoch: `sha256:${"a".repeat(64)}`,
+          atoms: [
+            {
+              atom_id: "atom-1",
+              ordinal: 0,
+              atom_type: "ACTION",
+              atom_text: claimText,
+              status: "SUPPORTED",
+              block_reason: null,
+              supports: [],
+            },
+          ],
+          created_at: "2026-12-15T00:00:00Z",
+          updated_at: "2026-12-15T00:01:00Z",
+        });
+      }
+      if (url.includes("/bff/v1/claims")) {
+        return makeJson({
+          items: [],
+          page: { next_cursor: null, has_more: false },
+        });
+      }
+      return makeJson({ ok: true });
+    }) as typeof fetch;
+
+    const adapter = new HostedPipelineAdapter({ mode: "hosted", fetchImpl });
+    await adapter.hydrate();
+
+    const blockedProposal = {
+      id: `prop_${EVENT_1}`,
+      eventId: EVENT_1,
+      claimId: blockedClaimId,
+      eventVersion: 1,
+      claimVersion: 1,
+      title: "ci(od015): align Artifact Registry rollback headroom",
+      anchorType: "PR" as const,
+      anchorRef: "PR #70",
+      periodLabel: "2026.11",
+      contextRefs: [],
+      summaryLine: "PR #70",
+      claimText,
+      originalClaimText: claimText,
+      editHistory: [],
+      userEdited: false,
+      status: "pending" as const,
+      verification: "UNVERIFIED" as const,
+      approvable: false,
+      atoms: [
+        {
+          atomId: "summary_block_1",
+          atomType: "ACTION" as const,
+          text: "근거 재확인 필요",
+          status: "UNSUPPORTED" as const,
+          blockReason: "CLAIM_DRAFT_INVALID, UNSUPPORTED_ATOMS_PRESENT",
+          contentUnitId: null,
+          sourceRef: "PR #70",
+        },
+      ],
+      supportGraphEpoch: `sha256:${"0".repeat(64)}`,
+      primaryContentUnitId: null,
+      sourceUrl: "https://github.com/eddy81848/career-memory/pull/70",
+      tags: [],
+      category: "CI/CD",
+      claimGenerationState: "generated" as const,
+      generationError: null,
+    };
+
+    const res = await adapter.editProposal(blockedProposal, claimText);
+    expect(res.ok).toBe(true);
+    expect(res.claimId).toBe(blockedClaimId);
+    expect(res.verification).toBe("SOURCE_VERIFIED");
+    expect(res.approvable).toBe(true);
+    expect(
+      calledUrls.some((u) => u.startsWith(`PATCH `) && u.includes(blockedClaimId))
+    ).toBe(false);
+    expect(
+      calledUrls.some(
+        (u) =>
+          u.startsWith("POST ") &&
+          u.includes(`/bff/v1/claims/${blockedClaimId}/actions/revalidate`)
+      )
+    ).toBe(true);
+  });
 });

@@ -15,6 +15,7 @@ import type {
   FactSupportsResponse,
 } from "@/domain/claim-review-models";
 import type {
+  CannotLinkConflictItem,
   DissolveWorkEventResponse,
   MergeWorkEventsResponse,
   SplitPartitionInput,
@@ -728,6 +729,13 @@ export class DemoPipelineAdapter implements PipelineAdapter {
   private readonly demoEventsByRepo = new Map<string, WorkEventSummaryItem[]>();
   private readonly demoCompositeMembers = new Map<string, WorkEventSummaryItem[]>();
   private readonly demoFactsByEvent = new Map<string, FactSummaryItem[]>();
+  private readonly demoCannotLinkConstraints: Array<{
+    constraint_id: string;
+    left_event_id: string;
+    right_event_id: string;
+    origin: "SPLIT" | "USER" | "POLICY";
+    status: "ACTIVE" | "REVOKED";
+  }> = [];
   private readonly demoMemoryOps = new MockMemoryOpsAdapter({ latencyMs: 5 });
 
   private mapDemoRepoToMockMemoryId(repoId: string | null | undefined): string | null {
@@ -1108,6 +1116,22 @@ export class DemoPipelineAdapter implements PipelineAdapter {
       e.event_id === input.event.event_id ? created : [e]
     );
     this.demoEventsByRepo.set(repoId, next);
+    // Mirror OD-007 backend semantics: record pairwise SPLIT CANNOT_LINK between siblings
+    for (let i = 0; i < created.length; i += 1) {
+      for (let j = i + 1; j < created.length; j += 1) {
+        const [leftId, rightId] =
+          created[i].event_id < created[j].event_id
+            ? [created[i].event_id, created[j].event_id]
+            : [created[j].event_id, created[i].event_id];
+        this.demoCannotLinkConstraints.push({
+          constraint_id: `cl_${Date.now().toString(36)}_${i}_${j}`,
+          left_event_id: leftId,
+          right_event_id: rightId,
+          origin: "SPLIT",
+          status: "ACTIVE",
+        });
+      }
+    }
     return { ok: true, workEvents: [...next] };
   }
 
@@ -1115,11 +1139,13 @@ export class DemoPipelineAdapter implements PipelineAdapter {
     members: WorkEventSummaryItem[];
     title: string;
     reason?: string;
+    revokeCannotLinkConstraintIds?: string[];
   }): Promise<{
     ok: boolean;
     result?: MergeWorkEventsResponse;
     workEvents?: WorkEventSummaryItem[];
     error?: string;
+    cannotLinkConflicts?: CannotLinkConflictItem[];
   }> {
     if (input.members.length < 2) {
       return { ok: false, error: "병합하려면 최소 2개 이상의 활성 작업이 필요합니다." };
@@ -1128,6 +1154,43 @@ export class DemoPipelineAdapter implements PipelineAdapter {
       return {
         ok: false,
         error: "이미 병합된 USER_COMPOSITE 작업은 중첩 병합할 수 없습니다.",
+      };
+    }
+    if (
+      input.revokeCannotLinkConstraintIds &&
+      input.revokeCannotLinkConstraintIds.length > 0
+    ) {
+      const revokeSet = new Set(input.revokeCannotLinkConstraintIds);
+      for (const c of this.demoCannotLinkConstraints) {
+        if (revokeSet.has(c.constraint_id) && c.origin !== "POLICY") {
+          c.status = "REVOKED";
+        }
+      }
+    }
+    const selectedIds = new Set(input.members.map((m) => m.event_id));
+    const activeConflicts: CannotLinkConflictItem[] = this.demoCannotLinkConstraints
+      .filter(
+        (c) =>
+          c.status === "ACTIVE" &&
+          selectedIds.has(c.left_event_id) &&
+          selectedIds.has(c.right_event_id)
+      )
+      .map((c) => ({
+        conflict_kind: "PAIRWISE_EVENT_CANNOT_LINK",
+        left_event_id: c.left_event_id,
+        right_event_id: c.right_event_id,
+        source_object_id: null,
+        constraint_id: c.constraint_id,
+        origin: c.origin,
+        rationale_code:
+          c.origin === "SPLIT" ? "SPLIT_SIBLING_CANNOT_LINK" : "USER_CANNOT_LINK",
+      }));
+    if (activeConflicts.length > 0) {
+      return {
+        ok: false,
+        error:
+          "선택한 작업 사이에 이전에 분할(SPLIT)하여 생성된 분리 제약(CANNOT_LINK)이 활성화되어 있어 기본 병합이 차단되었습니다.",
+        cannotLinkConflicts: activeConflicts,
       };
     }
     const repoId = input.members[0].source_resource_id;
@@ -1616,6 +1679,30 @@ export class DemoPipelineAdapter implements PipelineAdapter {
       status: "REJECTED",
       version: input.fact.version + 1,
       etag: `"v${input.fact.version + 1}"`,
+    };
+    const list = (this.demoFactsByEvent.get(input.fact.event_id) ?? []).map((f) =>
+      f.fact_id === input.fact.fact_id ? updated : f
+    );
+    this.demoFactsByEvent.set(input.fact.event_id, list);
+    return { ok: true, fact: updated };
+  }
+
+  public async reopenFact(input: {
+    fact: FactSummaryItem;
+  }): Promise<{ ok: boolean; fact?: FactSummaryItem; error?: string }> {
+    if (input.fact.status !== "REJECTED") {
+      return { ok: false, error: "거절됨(REJECTED) 상태의 사실만 복원할 수 있습니다." };
+    }
+    const restoredStatus: FactSummaryItem["status"] =
+      input.fact.contradicts_support_count > 0
+        ? "CONFLICTED"
+        : input.fact.direct_support_count > 0
+          ? "SUPPORTED"
+          : "CANDIDATE";
+    const updated: FactSummaryItem = {
+      ...input.fact,
+      status: restoredStatus,
+      updated_at: new Date().toISOString(),
     };
     const list = (this.demoFactsByEvent.get(input.fact.event_id) ?? []).map((f) =>
       f.fact_id === input.fact.fact_id ? updated : f

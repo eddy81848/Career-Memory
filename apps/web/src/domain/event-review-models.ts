@@ -339,6 +339,16 @@ export type EventReviewErrorKind =
   | "network_error"
   | "request_rejected";
 
+export interface CannotLinkConflictItem {
+  conflict_kind: "PAIRWISE_EVENT_CANNOT_LINK" | "SOURCE_OBJECT_CANNOT_LINK" | string;
+  left_event_id: string;
+  right_event_id: string;
+  source_object_id?: string | null;
+  constraint_id?: string | null;
+  origin?: string | null;
+  rationale_code?: string | null;
+}
+
 export interface EventReviewError {
   kind: EventReviewErrorKind;
   httpStatus?: number;
@@ -347,6 +357,7 @@ export interface EventReviewError {
   requestId?: string;
   retryable?: boolean;
   conflictDetails?: EventVersionConflictDetails;
+  cannotLinkConflicts?: CannotLinkConflictItem[];
 }
 
 export type EventReviewScenarioId =

@@ -71,6 +71,8 @@ from career_memory_api.facts.models import (
     MetricDetailsModel,
     RejectFactRequest,
     RejectFactResponse,
+    ReopenFactRequest,
+    ReopenFactResponse,
     compute_facts_filter_hash,
     decode_and_verify_fact_cursor,
     encode_fact_cursor,
@@ -743,6 +745,181 @@ class PostgresFactService:
                     invalidated_counts=counts,
                     idempotent_replay=False,
                 )
+
+    def reopen_fact(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        fact_id: str,
+        idempotency_key: str,
+        request: ReopenFactRequest,
+        if_match_header: str | None = None,
+    ) -> ReopenFactResponse:
+        """Restore a REJECTED Fact by authoritatively re-evaluating live fact_support & identity gates."""
+        fact_uuid = _parse_uuid_or_none(fact_id)
+        if fact_uuid is None:
+            raise WorkspaceResourceNotFoundError()
+        expected_version = resolve_expected_version(
+            if_match_header=if_match_header,
+            body_expected_version=request.expected_version,
+        )
+        fingerprint = _compute_request_fingerprint(
+            {
+                "action": "REOPEN_FACT",
+                "expected_version": expected_version,
+                "fact_id": fact_uuid,
+                "reason": request.reason,
+            }
+        )
+        ts = self._now_fn()
+
+        with self._api_connection_factory() as conn:
+            with workspace_scoped_transaction(conn, access) as cur:
+                self._assert_live_workspace_membership(cur, access)
+                locked = self._lock_fact_row(
+                    cur, workspace_id=access.workspace_id, fact_id=fact_uuid
+                )
+                replay = self._check_idempotency_replay(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    action=ReviewActionType.REOPEN,
+                    fact_id=fact_uuid,
+                    idempotency_key=idempotency_key,
+                    fingerprint=fingerprint,
+                )
+                if replay is not None:
+                    summary = self._hydrate_fact_summaries(
+                        cur, workspace_id=access.workspace_id, rows=[locked]
+                    )[0]
+                    return ReopenFactResponse(fact=summary, idempotent_replay=True)
+
+                self._assert_no_active_deletion_fence_for_event(
+                    cur, workspace_id=access.workspace_id, event_id=str(locked[2])
+                )
+
+                current_version = int(locked[3])
+                current_status = FactStatus(str(locked[11]))
+                if current_version != expected_version:
+                    raise FactError(
+                        status_code=409,
+                        code="FACT_VERSION_CONFLICT",
+                        message=(
+                            f"Expected fact version {expected_version}, "
+                            f"but current version is {current_version}."
+                        ),
+                    )
+                if current_status is not FactStatus.REJECTED:
+                    raise FactError(
+                        status_code=409,
+                        code="FACT_NOT_REOPENABLE",
+                        message=f"Fact in status {current_status.value!r} cannot be reopened.",
+                    )
+
+                # Authoritatively re-evaluate live ACTIVE fact_support + identity gate (never fabricates SUPPORTED!)
+                fact_type = FactType(str(locked[5]))
+                subj_id = str(locked[6]) if locked[6] is not None else None
+                nv = dict(locked[9]) if locked[9] is not None else None
+                semantic = extract_semantic_attributes(nv)
+                cur.execute(
+                    """
+                    SELECT fs.support_type
+                    FROM public.fact_support fs
+                    INNER JOIN public.content_units cu
+                        ON cu.workspace_id = fs.workspace_id
+                       AND cu.id = fs.content_unit_id
+                    INNER JOIN public.source_object_revisions rev
+                        ON rev.workspace_id = cu.workspace_id
+                       AND rev.id = cu.source_object_revision_id
+                    WHERE fs.workspace_id = %s::uuid
+                      AND fs.fact_id = %s::uuid
+                      AND fs.status = 'ACTIVE'
+                      AND cu.policy_state = 'ACTIVE'
+                      AND rev.is_tombstone = FALSE
+                    """,
+                    (access.workspace_id, fact_uuid),
+                )
+                active_types = [SupportType(str(r[0])) for r in cur.fetchall()]
+                identity_required = self._normalizer.requires_verified_identity(
+                    fact_type=fact_type,
+                    subject_identity_id=subj_id,
+                    semantic=semantic,
+                )
+                elig = (
+                    evaluate_identity_attribution(cur, access.workspace_id, subj_id)
+                    if subj_id is not None
+                    else None
+                )
+                restored_status = self._normalizer.compute_fact_status(
+                    active_support_types=active_types,
+                    identity_required=identity_required,
+                    identity_eligibility=elig,
+                    current_status=FactStatus.CANDIDATE,
+                )
+
+                cur.execute(
+                    f"""
+                    UPDATE public.facts f
+                    SET status = %s,
+                        updated_at = %s
+                    WHERE f.workspace_id = %s::uuid
+                      AND f.id = %s::uuid
+                    RETURNING {_FACT_SELECT_COLUMNS}
+                    """,
+                    (restored_status.value, ts, access.workspace_id, fact_uuid),
+                )
+                updated_row = cur.fetchone()
+                assert updated_row is not None
+
+                self._insert_review_action(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    target_id=fact_uuid,
+                    action=ReviewActionType.REOPEN,
+                    actor_user_id=access.user_id,
+                    from_version=current_version,
+                    to_version=current_version,
+                    idempotency_key=idempotency_key,
+                    reason=request.reason,
+                    action_metadata={
+                        "request_fingerprint": fingerprint,
+                        "previous_status": current_status.value,
+                        "new_status": restored_status.value,
+                    },
+                    created_at=ts,
+                )
+                self._insert_audit_event(
+                    cur,
+                    workspace_id=access.workspace_id,
+                    actor_type=AuditActorType.USER,
+                    actor_id=access.user_id,
+                    action="FACT_REOPENED",
+                    target_type="FACT",
+                    target_id=fact_uuid,
+                    redacted_metadata={
+                        "event_id": str(locked[2]),
+                        "version": current_version,
+                        "previous_status": current_status.value,
+                        "new_status": restored_status.value,
+                        "reason": request.reason,
+                    },
+                    created_at=ts,
+                )
+
+                self._sync_search_facts_if_configured(
+                    cur, workspace_id=access.workspace_id, fact_ids=[fact_uuid], now=ts
+                )
+                _invoke_before_commit_hook(
+                    self._before_commit_hook, action="reopen_fact", cur=cur
+                )
+                self._assert_live_workspace_membership(cur, access)
+                self._assert_no_active_deletion_fence_for_event(
+                    cur, workspace_id=access.workspace_id, event_id=str(locked[2])
+                )
+
+                summary = self._hydrate_fact_summaries(
+                    cur, workspace_id=access.workspace_id, rows=[updated_row]
+                )[0]
+                return ReopenFactResponse(fact=summary, idempotent_replay=False)
 
     def edit_fact(
         self,

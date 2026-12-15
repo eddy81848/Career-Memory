@@ -57,7 +57,18 @@ from career_memory_api.schema_contracts.enums import (
 
 CLAIM_ATOMIZATION_SCHEMA_ID = f"{SCHEMA_BASE_URI}/claim_atomization.v1.schema.json"
 
-_METRIC_HINT_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:%|ms|s|x|rps|qps|mb|gb|hours?|days?)\b", re.IGNORECASE)
+_METRIC_PERCENT_OR_RATE_RE = re.compile(
+    r"(?:\b\d+(?:\.\d+)?\s*%|\b\d+(?:\.\d+)?\s*(?:x|rps|qps)\b)",
+    re.IGNORECASE,
+)
+_METRIC_QUANTITY_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:ms|s|mb|gb|hours?|days?)\b",
+    re.IGNORECASE,
+)
+_METRIC_OUTCOME_CONTEXT_RE = re.compile(
+    r"(?:\b(?:reduced|improved|increased|decreased|cut|dropped|faster|latency|throughput|p95|p99|sla|slo|uptime|conversion|revenue|error rate|response time|wait time)\b|감소|개선|단축|증가|향상|절감|응답\s*시간|지연\s*시간|처리량)",
+    re.IGNORECASE,
+)
 _ROLE_HINT_RE = re.compile(r"\b(led|lead|owned|architected|reviewed|authored|designed|operated|mentored)\b", re.IGNORECASE)
 _PROBLEM_HINT_RE = re.compile(r"\b(bottleneck|outage|incident|timeout|failure|issue|bug|latency spike|problem)\b", re.IGNORECASE)
 _RESULT_HINT_RE = re.compile(r"\b(reduced|improved|increased|eliminated|prevented|accelerated|achieved|cut)\b", re.IGNORECASE)
@@ -88,8 +99,14 @@ def compute_atomization_input_hash(
 
 
 def deterministic_classify_atom_type(clause: str) -> ClaimAtomType:
-    """Deterministic rule classifier for offline revalidation atomization."""
-    if _METRIC_HINT_RE.search(clause):
+    """Deterministic rule classifier for offline revalidation atomization.
+
+    Distinguishes real performance metrics (%, x, rps/qps, or quantities paired with
+    measurement/change terms) from plain configuration constants (e.g. '400 MB' limit).
+    """
+    if _METRIC_PERCENT_OR_RATE_RE.search(clause) or (
+        _METRIC_QUANTITY_RE.search(clause) and _METRIC_OUTCOME_CONTEXT_RE.search(clause)
+    ):
         return ClaimAtomType.METRIC
     if _ROLE_HINT_RE.search(clause):
         return ClaimAtomType.ROLE
@@ -106,7 +123,10 @@ def deterministic_split_claim_atoms(claim_text: str) -> list[dict[str, Any]]:
     """Deterministically decompose claim text into 1..N ordered typed clauses."""
     parts = [
         p.strip(" .;")
-        for p in re.split(r"(?:\.\s+|;\s+|\s+and\s+(?=(?:reduced|improved|cut|led|implemented|migrated|achieved|owned)))", claim_text.strip())
+        for p in re.split(
+            r"(?:\.\s+|;\s+|\s+and\s+(?=(?:reduced|improved|cut|led|implemented|migrated|achieved|owned))|(?<=하고),\s+|(?<=했으며),\s+|(?<=하였으며),\s+|(?<=했고),\s+)",
+            claim_text.strip(),
+        )
         if p and p.strip(" .;")
     ]
     if not parts:

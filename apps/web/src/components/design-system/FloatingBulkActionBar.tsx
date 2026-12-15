@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { CheckCheck, EyeOff, X } from "lucide-react";
+import { CheckCheck, EyeOff, Loader2, RefreshCw, X } from "lucide-react";
 import { Button } from "@/components/ui";
 
 export interface FloatingBulkActionBarProps {
@@ -9,6 +9,9 @@ export interface FloatingBulkActionBarProps {
   eligibleConfirmCount?: number;
   unsupportedSelectedCount: number;
   onBulkConfirm: () => void;
+  onBulkRegenerate?: () => void;
+  bulkRegenerating?: boolean;
+  bulkRegeneratingLabel?: string | null;
   onBulkExclude: () => void;
   onClearSelection: () => void;
   busy?: boolean;
@@ -19,16 +22,24 @@ export function FloatingBulkActionBar({
   eligibleConfirmCount,
   unsupportedSelectedCount,
   onBulkConfirm,
+  onBulkRegenerate,
+  bulkRegenerating = false,
+  bulkRegeneratingLabel = null,
   onBulkExclude,
   onClearSelection,
   busy = false,
 }: FloatingBulkActionBarProps) {
-  if (selectedCount <= 0) return null;
+  if (selectedCount <= 0 && !bulkRegenerating) return null;
 
   const effectiveEligible =
     eligibleConfirmCount !== undefined
       ? eligibleConfirmCount
       : Math.max(0, selectedCount - unsupportedSelectedCount);
+  const actionsDisabled = busy || bulkRegenerating;
+  const highlightRegenerate =
+    Boolean(onBulkRegenerate) &&
+    effectiveEligible <= 0 &&
+    unsupportedSelectedCount > 0;
 
   return (
     <div
@@ -39,21 +50,42 @@ export function FloatingBulkActionBar({
     >
       <div className="cm-floating-bar__left">
         <span className="cm-floating-bar__count" data-testid="floating-selected-count">
-          {selectedCount}개 선택됨
+          {bulkRegenerating && bulkRegeneratingLabel
+            ? bulkRegeneratingLabel
+            : `${selectedCount}개 선택됨`}
         </span>
-        {unsupportedSelectedCount > 0 ? (
+        {!bulkRegenerating && unsupportedSelectedCount > 0 ? (
           <span className="cm-floating-bar__warn">
-            미생성·근거 미확인 {unsupportedSelectedCount}건은 컨펌 제외
+            미생성·근거 미확인 {unsupportedSelectedCount}건은 AI 재생성 또는 수정 필요
           </span>
         ) : null}
       </div>
 
       <div className="cm-floating-bar__actions">
+        {onBulkRegenerate ? (
+          <Button
+            type="button"
+            variant={highlightRegenerate ? "primary" : "outline"}
+            size="sm"
+            disabled={actionsDisabled || selectedCount <= 0}
+            onClick={onBulkRegenerate}
+            data-testid="bulk-regenerate-btn"
+          >
+            {bulkRegenerating ? (
+              <Loader2 className="ui-icon-xs ui-spin" aria-hidden="true" />
+            ) : (
+              <RefreshCw className="ui-icon-xs" aria-hidden="true" />
+            )}
+            {bulkRegenerating
+              ? bulkRegeneratingLabel ?? "AI 재생성 중..."
+              : `선택 항목 AI 재생성 (${selectedCount}건)`}
+          </Button>
+        ) : null}
         <Button
           type="button"
-          variant="primary"
+          variant={highlightRegenerate ? "outline" : "primary"}
           size="sm"
-          disabled={busy || effectiveEligible <= 0}
+          disabled={actionsDisabled || effectiveEligible <= 0}
           onClick={onBulkConfirm}
           data-testid="bulk-confirm-btn"
           title={
@@ -69,7 +101,7 @@ export function FloatingBulkActionBar({
           type="button"
           variant="outline"
           size="sm"
-          disabled={busy}
+          disabled={actionsDisabled || selectedCount <= 0}
           onClick={onBulkExclude}
           data-testid="bulk-exclude-btn"
         >
@@ -80,7 +112,7 @@ export function FloatingBulkActionBar({
           type="button"
           variant="ghost"
           size="sm"
-          disabled={busy}
+          disabled={actionsDisabled}
           onClick={onClearSelection}
           data-testid="bulk-clear-btn"
         >

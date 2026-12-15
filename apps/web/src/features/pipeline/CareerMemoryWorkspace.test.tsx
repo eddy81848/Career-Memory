@@ -132,6 +132,35 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     expect(await screen.findByText("분할 테스트 파트 A")).toBeVisible();
     expect(await screen.findByText("분할 테스트 파트 B")).toBeVisible();
 
+    // Attempting to re-merge split siblings hits OD-007 CANNOT_LINK -> explicit "분리 제약 해제 후 병합" succeeds!
+    const segCheckboxes = screen
+      .getAllByTestId(/^event-checkbox-evt_repo_cm_core_3_seg_/);
+    expect(segCheckboxes).toHaveLength(2);
+    await user.click(segCheckboxes[0]);
+    await user.click(segCheckboxes[1]);
+    await user.click(screen.getByTestId("event-bulk-merge-btn"));
+    await screen.findByTestId("event-merge-modal");
+    await user.click(screen.getByTestId("confirm-merge-btn"));
+    expect(await screen.findByTestId("merge-modal-error")).toHaveTextContent(
+      "CANNOT_LINK"
+    );
+    const overrideBtn = await screen.findByTestId(
+      "confirm-merge-override-cannot-link-btn"
+    );
+    expect(overrideBtn).toHaveTextContent("분리 제약 해제 후 병합");
+    await user.click(overrideBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId("event-merge-modal")).not.toBeInTheDocument();
+    });
+    // Dissolve the re-merged composite back so downstream split-count assertions stay exact
+    const dissolveRemergedBtn = await screen.findByRole("button", {
+      name: /병합 해제/,
+    });
+    await user.click(dissolveRemergedBtn);
+    await screen.findByTestId("event-dissolve-modal");
+    await user.click(screen.getByTestId("confirm-dissolve-btn"));
+    expect(await screen.findByText("분할 테스트 파트 A")).toBeVisible();
+
     // Exclude an event -> appears in "제외됨" tab -> Restore back to candidate!
     await user.click(screen.getByTestId("event-exclude-btn-evt_repo_cm_core_1"));
     expect(screen.getByTestId("event-filter-excluded")).toHaveTextContent("제외됨 1");
@@ -148,13 +177,37 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     });
     await user.click(screen.getByTestId("step-2-generate-claims-btn"));
 
-    // Step 3: Fact & AI Proposal Review
+    // Step 3: Fact & AI Proposal Review — filter bar splits 원문 검증 vs 확인 필요 1:1
     await screen.findByTestId("step-2-proposal-review");
+    expect(screen.queryByTestId("filter-proposals-all")).not.toBeInTheDocument();
+    expect(screen.getByTestId("filter-proposals-verified")).toHaveTextContent("원문 검증 5");
+    expect(screen.getByTestId("filter-proposals-needs_review")).toHaveTextContent("확인 필요 1");
+    expect(screen.getByTestId("quick-confirm-all-verified-btn")).toHaveTextContent(
+      "원문 검증 5건 모두 컨펌"
+    );
 
-    // Open Fact Review Drawer (UC-04) and inspect canonical facts
+    // Open Fact Review Drawer (UC-04), reject a fact, and restore it via "거절 복원"
     await user.click(screen.getByTestId("proposal-facts-btn-prop_repo_cm_core_1"));
     await screen.findByTestId("fact-review-drawer");
     await screen.findByTestId("fact-review-list");
+    const firstFactRejectBtn = screen.getAllByTestId(/^fact-reject-btn-/)[0];
+    const firstFactId = firstFactRejectBtn
+      .getAttribute("data-testid")!
+      .replace("fact-reject-btn-", "");
+    await user.click(firstFactRejectBtn);
+    expect(screen.getByTestId(`fact-card-${firstFactId}`)).toHaveAttribute(
+      "data-fact-status",
+      "REJECTED"
+    );
+    const reopenFactBtn = await screen.findByTestId(
+      `fact-reopen-btn-${firstFactId}`
+    );
+    expect(reopenFactBtn).toHaveTextContent("거절 복원");
+    await user.click(reopenFactBtn);
+    expect(screen.getByTestId(`fact-card-${firstFactId}`)).toHaveAttribute(
+      "data-fact-status",
+      "SUPPORTED"
+    );
     await user.click(screen.getByTestId("fact-drawer-close-btn"));
 
     // Multi-select -> Floating Bulk Action Bar -> Bulk Confirm
@@ -162,14 +215,35 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     await user.click(screen.getByTestId("proposal-checkbox-prop_repo_cm_core_2"));
     expect(screen.getByTestId("floating-bulk-action-bar")).toBeVisible();
     await user.click(screen.getByTestId("bulk-confirm-btn"));
-    expect(
-      screen.getByTestId("proposal-confirmed-badge-prop_repo_cm_core_1")
-    ).toBeVisible();
+    expect(screen.getByTestId("filter-proposals-confirmed")).toHaveTextContent("컨펌됨 2");
 
-    // Unsupported exaggeration proposal blocked
+    // Switch to 확인 필요 tab -> unsupported exaggeration proposal blocked + bulk AI regenerate available
+    await user.click(screen.getByTestId("filter-proposals-needs_review"));
+    expect(screen.getByTestId("needs-review-filter-hint")).toBeVisible();
     expect(
       screen.getByTestId("proposal-confirm-btn-prop_repo_cm_core_5")
     ).toBeDisabled();
+
+    // Check blocked proposal -> FloatingBulkActionBar exposes 선택 항목 AI 재생성 and clears red badge
+    await user.click(screen.getByTestId("proposal-checkbox-prop_repo_cm_core_5"));
+    expect(screen.getByTestId("bulk-regenerate-btn")).toHaveTextContent(
+      "선택 항목 AI 재생성 (1건)"
+    );
+    await user.click(screen.getByTestId("bulk-regenerate-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("filter-proposals-verified")).toHaveTextContent(
+        "원문 검증 4"
+      );
+      expect(screen.getByTestId("filter-proposals-needs_review")).toHaveTextContent(
+        "확인 필요 0"
+      );
+    });
+
+    // Switch to 컨펌됨 tab -> verify confirmed badge, Inline Edit + Undo, and Plan C Evidence Drawer
+    await user.click(screen.getByTestId("filter-proposals-confirmed"));
+    expect(
+      screen.getByTestId("proposal-confirmed-badge-prop_repo_cm_core_1")
+    ).toBeVisible();
 
     // Inline Edit + Undo
     const orig = screen.getByTestId("proposal-text-prop_repo_cm_core_1").textContent;
@@ -182,7 +256,9 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
       screen.getByTestId("proposal-text-prop_repo_cm_core_1")
     ).toHaveTextContent("수정된 성과 문장 테스트입니다.");
 
-    await user.click(screen.getByTestId("proposal-undo-btn-prop_repo_cm_core_1"));
+    const undoBtn = screen.getByTestId("proposal-undo-btn-prop_repo_cm_core_1");
+    expect(undoBtn).toHaveTextContent("문장 되돌리기");
+    await user.click(undoBtn);
     expect(
       screen.getByTestId("proposal-text-prop_repo_cm_core_1")
     ).toHaveTextContent(orig!);
@@ -550,19 +626,22 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     expect(screen.getAllByTestId(/^proposal-card-/).length).toBeGreaterThanOrEqual(1);
     await user.clear(propSearch);
 
-    // Quick confirm all SOURCE_VERIFIED -> skips USER_CONFIRMED (prop_repo_cm_core_3)
+    // Quick confirm all SOURCE_VERIFIED -> auto-advances to 확인 필요 tab with USER_CONFIRMED (prop_repo_cm_core_3)
     await user.click(screen.getByTestId("quick-confirm-all-verified-btn"));
-    expect(
-      screen.getByTestId("proposal-confirmed-badge-prop_repo_cm_core_1")
-    ).toBeVisible();
+    expect(screen.getByTestId("filter-proposals-verified")).toHaveTextContent("원문 검증 0");
+    expect(screen.getByTestId("filter-proposals-confirmed")).toHaveTextContent("컨펌됨 3");
     expect(
       screen.queryByTestId("proposal-confirmed-badge-prop_repo_cm_core_3")
     ).not.toBeInTheDocument();
 
-    // Clicking confirm on USER_CONFIRMED item opens explicit CLAIM-09 acknowledgment dialog!
+    // Clicking confirm on USER_CONFIRMED item (visible in 확인 필요 tab) opens explicit CLAIM-09 acknowledgment dialog!
     await user.click(screen.getByTestId("proposal-confirm-btn-prop_repo_cm_core_3"));
     await screen.findByTestId("user-confirmed-ack-modal");
     await user.click(screen.getByTestId("confirm-user-confirmed-ack-btn"));
+    await user.click(screen.getByTestId("filter-proposals-confirmed"));
+    expect(
+      await screen.findByTestId("proposal-confirmed-badge-prop_repo_cm_core_1")
+    ).toBeVisible();
     expect(
       await screen.findByTestId("proposal-confirmed-badge-prop_repo_cm_core_3")
     ).toBeVisible();

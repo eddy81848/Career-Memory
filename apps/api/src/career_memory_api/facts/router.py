@@ -34,6 +34,8 @@ from career_memory_api.facts.models import (
     FactSupportsResponse,
     RejectFactRequest,
     RejectFactResponse,
+    ReopenFactRequest,
+    ReopenFactResponse,
     assert_no_forbidden_fact_write_keys,
 )
 from career_memory_api.schema_contracts.enums import FactStatus, FactType
@@ -84,6 +86,16 @@ class FactsPort(Protocol):
         request: RejectFactRequest,
         if_match_header: str | None = None,
     ) -> RejectFactResponse: ...
+
+    def reopen_fact(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        fact_id: str,
+        idempotency_key: str,
+        request: ReopenFactRequest,
+        if_match_header: str | None = None,
+    ) -> ReopenFactResponse: ...
 
     def edit_fact(
         self,
@@ -146,6 +158,18 @@ class InMemoryFactsService:
         request: RejectFactRequest,
         if_match_header: str | None = None,
     ) -> RejectFactResponse:
+        del access, fact_id, idempotency_key, request, if_match_header
+        raise WorkspaceResourceNotFoundError()
+
+    def reopen_fact(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        fact_id: str,
+        idempotency_key: str,
+        request: ReopenFactRequest,
+        if_match_header: str | None = None,
+    ) -> ReopenFactResponse:
         del access, fact_id, idempotency_key, request, if_match_header
         raise WorkspaceResourceNotFoundError()
 
@@ -655,6 +679,62 @@ def create_facts_router(
         request_id = _resolve_request_id(request)
         result = await run_in_threadpool(
             bound_service.edit_fact,
+            access,
+            fact_id=fact_id,
+            idempotency_key=normalized_key,
+            request=parsed,
+            if_match_header=if_match,
+        )
+        response.headers["Cache-Control"] = FACTS_NO_STORE_HEADER
+        response.headers["X-Request-ID"] = request_id
+        response.headers["ETag"] = result.fact.etag
+        return result
+
+    @router.post(
+        "/v1/facts/{fact_id}/actions/reopen",
+        status_code=200,
+        response_model=ReopenFactResponse,
+        include_in_schema=False,
+    )
+    async def reopen_fact_route(
+        fact_id: str,
+        request: Request,
+        response: Response,
+        idempotency_key: Annotated[
+            str | None,
+            Header(alias="Idempotency-Key", description="Required canonical UUID idempotency key."),
+        ] = None,
+        if_match: Annotated[
+            str | None,
+            Header(alias="If-Match", description='Optional version token (e.g. "v1").'),
+        ] = None,
+        access: WorkspaceAccessContext = Depends(_get_access),
+    ) -> ReopenFactResponse:
+        assert_no_prohibited_project_id(dict(request.query_params))
+        try:
+            normalized_key = parse_idempotency_key(idempotency_key)
+        except ValueError as exc:
+            raise FactError(
+                status_code=422,
+                code="INVALID_IDEMPOTENCY_KEY",
+                message=str(exc),
+            ) from exc
+
+        raw = await _parse_json_object(request, allow_empty=True)
+        assert_no_forbidden_fact_write_keys(raw)
+        try:
+            parsed = ReopenFactRequest.model_validate(raw)
+        except ValidationError as exc:
+            raise FactError(
+                status_code=422,
+                code="INVALID_REOPEN_FACT_REQUEST",
+                message="Fact reopen request failed schema validation.",
+                details={"errors": exc.errors(include_context=False)},
+            ) from exc
+
+        request_id = _resolve_request_id(request)
+        result = await run_in_threadpool(
+            bound_service.reopen_fact,
             access,
             fact_id=fact_id,
             idempotency_key=normalized_key,

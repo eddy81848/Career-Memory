@@ -255,6 +255,33 @@ def test_c1_pr_summary_metadata_and_summary_line_pass_plan_c_and_secret_guards()
     assert meta["summary_line"] == "PR #86 · 커밋 3개 · 파일 8개 변경(+120/−30) · 주요 경로 apps/web, apps/api"
     assert len(meta["summary_line"]) <= MAX_SUMMARY_LINE_LEN
 
+    # Merge-commit PR includes merge commit in total commit_count and top-line breakdown
+    meta_with_merge = build_pr_summary_metadata(
+        pr_metadata={
+            "provider_number": 7,
+            "state": "closed",
+            "merged": True,
+            "commit_count": 1,
+            "changed_files_count": 21,
+            "additions": 7928,
+            "deletions": 72,
+        },
+        provider_object_id="7",
+        default_branch="main",
+        pr_number=7,
+        review_flags=(),
+        labels=(),
+        linked_issue_count=1,
+        commit_timestamps=(c1,),
+        matched_commit_count=1,
+        merge_commit_count=1,
+    )
+    assert_no_forbidden_raw_keys(meta_with_merge, field_name="summary_metadata")
+    assert meta_with_merge["commit_count"] == 2
+    assert meta_with_merge["work_commit_count"] == 1
+    assert meta_with_merge["merge_commit_count"] == 1
+    assert meta_with_merge["summary_line"] == "PR #7 · 커밋 2개 (작업 1 + 머지 1) · 파일 21개 변경(+7928/−72)"
+
 
 def test_c1_direct_commit_summary_metadata_and_partial_fallback() -> None:
     ts = datetime(2026, 10, 12, 11, 0, 0, tzinfo=UTC)

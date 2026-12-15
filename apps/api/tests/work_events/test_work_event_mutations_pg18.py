@@ -755,6 +755,74 @@ def test_split_pr_and_direct_commit_scope_guards_and_cannot_link(
         )
         assert r_merge_sibs.status_code == 409
         assert r_merge_sibs.json()["error"]["code"] == "CANNOT_LINK_CONFLICT"
+        conflicts_list = r_merge_sibs.json()["error"]["details"]["conflicts"]
+        assert len(conflicts_list) == 1
+        split_constraint_id = conflicts_list[0]["constraint_id"]
+        assert conflicts_list[0]["origin"] == "SPLIT"
+
+        # Explicitly revoking the SPLIT constraint (OD-007 status='REVOKED') allows intentional re-merge
+        r_revoke_split = client.post(
+            "/v1/work-events/constraints/actions/revoke",
+            headers={"Idempotency-Key": "revoke-split-constraint-1"},
+            json={
+                "constraint_ids": [split_constraint_id],
+                "reason": "User decided to re-merge split PR segments",
+            },
+        )
+        assert r_revoke_split.status_code == 200, r_revoke_split.text
+        assert r_revoke_split.json()["revoked_constraint_ids"] == [split_constraint_id]
+
+        # Replaying revoke is cleanly idempotent
+        r_revoke_replay = client.post(
+            "/v1/work-events/constraints/actions/revoke",
+            headers={"Idempotency-Key": "revoke-split-constraint-2"},
+            json={"constraint_ids": [split_constraint_id]},
+        )
+        assert r_revoke_replay.status_code == 200
+        assert r_revoke_replay.json()["already_revoked_constraint_ids"] == [split_constraint_id]
+
+        # Now intentional re-merge of split siblings succeeds atomically into USER_COMPOSITE!
+        r_merge_after_revoke = client.post(
+            "/v1/work-events/actions/merge",
+            headers={"Idempotency-Key": "merge-split-siblings-after-revoke"},
+            json={
+                "members": [
+                    {"event_id": seg_a["event_id"], "expected_version": 1},
+                    {"event_id": seg_b["event_id"], "expected_version": 1},
+                ],
+                "title": "Re-merged Split PR Segments",
+            },
+        )
+        assert r_merge_after_revoke.status_code == 200, r_merge_after_revoke.text
+        assert r_merge_after_revoke.json()["composite_event"]["anchor_mode"] == "USER_COMPOSITE"
+
+        # POLICY-originated CANNOT_LINK constraints MUST NEVER be revocable (403 POLICY_CONSTRAINT_IMMUTABLE)
+        r_dc_before_pol = client.get(f"/v1/work-events/{ev_dc}").json()
+        remerged_id = r_merge_after_revoke.json()["composite_event"]["event_id"]
+        left_pol, right_pol = sorted([ev_dc, remerged_id])
+        with pg18_cluster.admin_connection() as conn:
+            with conn.cursor() as cur:
+                pol_cid = str(uuid.uuid4())
+                cur.execute(
+                    """
+                    INSERT INTO public.event_constraints (
+                        id, workspace_id, left_event_id, right_event_id,
+                        constraint_type, origin, status, rationale_code
+                    ) VALUES (
+                        %s::uuid, %s::uuid, %s::uuid, %s::uuid,
+                        'CANNOT_LINK', 'POLICY', 'ACTIVE', 'POLICY_HARD_SEPARATION'
+                    )
+                    """,
+                    (pol_cid, seed["workspace_id"], left_pol, right_pol),
+                )
+        r_revoke_pol = client.post(
+            "/v1/work-events/constraints/actions/revoke",
+            headers={"Idempotency-Key": "revoke-policy-forbidden"},
+            json={"constraint_ids": [pol_cid]},
+        )
+        assert r_revoke_pol.status_code == 403
+        assert r_revoke_pol.json()["error"]["code"] == "POLICY_CONSTRAINT_IMMUTABLE"
+        del r_dc_before_pol
 
         # Valid unsplit DIRECT_COMMIT split -> retains anchor_mode=DIRECT_COMMIT with non-empty anchor_scope
         d_dc_before = client.get(f"/v1/work-events/{ev_dc}").json()

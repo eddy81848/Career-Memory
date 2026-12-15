@@ -25,6 +25,7 @@ import { BrandMark } from "@/components/ui/brand-mark";
 import type { AiProviderId } from "@/domain/ai-connection-models";
 import type { FactSummaryItem } from "@/domain/claim-review-models";
 import type {
+  CannotLinkConflictItem,
   SplitPartitionInput,
   WorkEventDetailResponse,
   WorkEventSummaryItem,
@@ -148,6 +149,11 @@ export function CareerMemoryWorkspace({
   });
 
   const [generatingMissing, setGeneratingMissing] = useState(false);
+  const [bulkRegenerateState, setBulkRegenerateState] = useState<{
+    active: boolean;
+    completed: number;
+    total: number;
+  } | null>(null);
 
   const analysisAbortRef = useRef<AbortController | null>(null);
   const hydrateAbortRef = useRef<AbortController | null>(null);
@@ -949,7 +955,12 @@ export function CareerMemoryWorkspace({
     members: WorkEventSummaryItem[];
     title: string;
     reason?: string;
-  }): Promise<{ ok: boolean; error?: string }> => {
+    revokeCannotLinkConstraintIds?: string[];
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    cannotLinkConflicts?: CannotLinkConflictItem[];
+  }> => {
     markMutated();
     const targetProjectId = activeProject?.id;
     setBusyAction(true);
@@ -963,26 +974,37 @@ export function CareerMemoryWorkspace({
           clearSelection: true,
           bannerNotice: {
             tone: "success",
-            message: `${input.members.length}개의 작업을 '${input.title}' 통합 작업(USER_COMPOSITE)으로 병합했습니다. 구성 PR/커밋 근거가 모두 보존됩니다.`,
+            message: input.revokeCannotLinkConstraintIds?.length
+              ? `분리 제약(CANNOT_LINK)을 해제하고 ${input.members.length}개의 작업을 '${input.title}' 통합 작업(USER_COMPOSITE)으로 병합했습니다.`
+              : `${input.members.length}개의 작업을 '${input.title}' 통합 작업(USER_COMPOSITE)으로 병합했습니다. 구성 PR/커밋 근거가 모두 보존됩니다.`,
           },
         });
         return { ok: true };
       }
       const errMsg = res.error ?? "작업 병합(USER_COMPOSITE)에 실패했습니다.";
+      const hasCannotLinkConflicts = Boolean(
+        res.cannotLinkConflicts && res.cannotLinkConflicts.length > 0
+      );
       if (res.workEvents) {
         dispatch({
           type: "SET_WORK_EVENTS",
           projectId: targetProjectId,
           workEvents: res.workEvents,
-          bannerNotice: { tone: "danger", message: errMsg },
+          bannerNotice: hasCannotLinkConflicts
+            ? null
+            : { tone: "danger", message: errMsg },
         });
-      } else {
+      } else if (!hasCannotLinkConflicts) {
         dispatch({
           type: "SET_BANNER",
           notice: { tone: "danger", message: errMsg },
         });
       }
-      return { ok: false, error: errMsg };
+      return {
+        ok: false,
+        error: errMsg,
+        cannotLinkConflicts: res.cannotLinkConflicts,
+      };
     } finally {
       setBusyAction(false);
     }
@@ -1435,6 +1457,48 @@ export function CareerMemoryWorkspace({
     }
   };
 
+  const handleReopenFact = async (fact: FactSummaryItem) => {
+    if (!adapter.reopenFact) {
+      setFactDrawer((prev) => ({
+        ...prev,
+        error: "사실 복원 기능이 지원되지 않습니다.",
+      }));
+      return;
+    }
+    const res = await adapter.reopenFact({
+      fact,
+      reason: "USER_REOPENED_IN_FACT_REVIEW",
+    });
+    if (res.ok && res.fact) {
+      setFactDrawer((prev) =>
+        prev.proposal?.eventId === fact.event_id
+          ? {
+              ...prev,
+              facts: prev.facts.map((f) =>
+                f.fact_id === fact.fact_id ? res.fact! : f
+              ),
+              error: null,
+            }
+          : prev
+      );
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "success",
+          message:
+            res.fact.status === "SUPPORTED"
+              ? "거절되었던 사실을 원문 지지(SUPPORTED) 상태로 복원했습니다. 연결된 성과 문장은 '수정 → 저장' 또는 'AI 재생성'으로 다시 검증할 수 있습니다."
+              : "거절되었던 사실을 복원했습니다. 필요 시 '확인' 후 성과 문장을 다시 검증해 주세요.",
+        },
+      });
+    } else {
+      setFactDrawer((prev) => ({
+        ...prev,
+        error: res.error ?? "거절된 사실 복원에 실패했습니다.",
+      }));
+    }
+  };
+
   // =========================================================================
   // Step 2 Proposal Actions (Authoritative Server Sync on Hosted/Live)
   // =========================================================================
@@ -1785,8 +1849,11 @@ export function CareerMemoryWorkspace({
     if (!target) return { ok: false, error: "대상 항목을 찾을 수 없습니다." };
     const trimmed = nextText.trim();
     if (!trimmed) return { ok: false, error: "수정할 문장이 비어 있습니다." };
-    // Avoid no-op PATCH /v1/claims/{id} which rotates claim_id into SUPERSEDED on backend
-    if (trimmed === target.claimText.trim() && target.claimId !== null) {
+    const wasConfirmable = isProposalConfirmable(target);
+    const wasVerified = wasConfirmable && target.verification === "SOURCE_VERIFIED";
+    // Avoid no-op PATCH /v1/claims/{id} on already-confirmable claims,
+    // while allowing same-text save on blocked/stale claims to re-run validation in place.
+    if (trimmed === target.claimText.trim() && target.claimId !== null && wasConfirmable) {
       return { ok: true };
     }
     const shouldReApprove = target.status === "confirmed";
@@ -1823,6 +1890,26 @@ export function CareerMemoryWorkspace({
           notice: {
             tone: "success",
             message: "수정한 문장이 근거 재검증 및 재승인되어 바로 내보낼 수 있습니다.",
+          },
+        });
+      } else if (res.approvable === false) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "warning",
+            message:
+              "수정된 문장에 아직 원문 근거로 확인되지 않는 표현이 남아 있습니다. 빨간 항목을 다듬거나 'AI 재생성'을 시도해 주세요.",
+          },
+        });
+      } else if (!wasConfirmable) {
+        dispatch({
+          type: "SET_BANNER",
+          notice: {
+            tone: "success",
+            message:
+              res.verification === "SOURCE_VERIFIED" && !wasVerified
+                ? "수정된 문장이 원문 근거 검증을 통과해 '원문 검증' 탭으로 이동했습니다. 바로 컨펌할 수 있습니다."
+                : "수정된 문장의 근거 재검증을 통과했습니다. 이제 컨펌할 수 있습니다.",
           },
         });
       }
@@ -1942,6 +2029,189 @@ export function CareerMemoryWorkspace({
             err instanceof Error
               ? err.message
               : "AI 재생성 중 오류가 발생했습니다.",
+        },
+      });
+    }
+  };
+
+  const handleBulkRegenerateProposals = async (proposalIds: string[]) => {
+    markMutated();
+    const targetProjectId = activeProject?.id;
+    const locked = activeProject?.lockedRepository;
+    if (!activeProject || !locked || proposalIds.length === 0) return;
+
+    if (mode === "hosted" && !state.llm.configured) {
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "warning",
+          message:
+            "LLM API 키가 연결되어 있지 않습니다. 우측 상단 'AI 키 연결'에서 키를 설정한 뒤 다시 시도해 주세요.",
+        },
+      });
+      return;
+    }
+
+    const idSet = new Set(proposalIds);
+    const targets = activeProject.proposals.filter(
+      (p) => idSet.has(p.id) && p.status !== "excluded"
+    );
+    if (targets.length === 0) return;
+
+    analysisAbortRef.current?.abort();
+    const controller = new AbortController();
+    analysisAbortRef.current = controller;
+
+    const waitMs = (ms: number) =>
+      new Promise<void>((resolve) => {
+        if (controller.signal.aborted) {
+          resolve();
+          return;
+        }
+        const timer = window.setTimeout(resolve, ms);
+        controller.signal.addEventListener(
+          "abort",
+          () => {
+            window.clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+
+    setBulkRegenerateState({ active: true, completed: 0, total: targets.length });
+    let succeededCount = 0;
+    let verifiedCount = 0;
+    let stillNeedsReviewCount = 0;
+    let failedCount = 0;
+    let firstError: string | null = null;
+
+    try {
+      for (let idx = 0; idx < targets.length; idx += 1) {
+        if (controller.signal.aborted) break;
+        const target = targets[idx];
+        if (mode === "hosted" && idx > 0) {
+          await waitMs(350);
+          if (controller.signal.aborted) break;
+        }
+
+        dispatch({
+          type: "SET_PROPOSAL_REGENERATING",
+          projectId: targetProjectId,
+          proposalId: target.id,
+          regenerating: true,
+        });
+
+        try {
+          let res = await adapter.regenerateProposal(target, locked);
+          const isRateLimited =
+            !res.ok &&
+            typeof res.error === "string" &&
+            /(429|한도|RATE_LIMIT|QUOTA)/i.test(res.error);
+          if (mode === "hosted" && isRateLimited && !controller.signal.aborted) {
+            await waitMs(4000);
+            if (!controller.signal.aborted) {
+              res = await adapter.regenerateProposal(target, locked);
+            }
+          }
+
+          if (controller.signal.aborted) {
+            dispatch({
+              type: "SET_PROPOSAL_REGENERATING",
+              projectId: targetProjectId,
+              proposalId: target.id,
+              regenerating: false,
+            });
+            break;
+          }
+
+          if (res.ok && res.updated) {
+            dispatch({
+              type: "APPLY_REGENERATED_PROPOSAL",
+              projectId: targetProjectId,
+              proposalId: target.id,
+              updated: res.updated,
+            });
+            succeededCount += 1;
+            const nextVerif = res.updated.verification ?? target.verification;
+            const nextApprovable = res.updated.approvable !== false;
+            if (nextApprovable && nextVerif === "SOURCE_VERIFIED") {
+              verifiedCount += 1;
+            } else {
+              stillNeedsReviewCount += 1;
+            }
+          } else {
+            dispatch({
+              type: "SET_PROPOSAL_REGENERATING",
+              projectId: targetProjectId,
+              proposalId: target.id,
+              regenerating: false,
+            });
+            failedCount += 1;
+            if (!firstError) {
+              firstError = res.error ?? "AI 재생성에 실패했습니다.";
+            }
+          }
+        } catch (err) {
+          dispatch({
+            type: "SET_PROPOSAL_REGENERATING",
+            projectId: targetProjectId,
+            proposalId: target.id,
+            regenerating: false,
+          });
+          failedCount += 1;
+          if (!firstError) {
+            firstError =
+              err instanceof Error
+                ? err.message
+                : "AI 재생성 중 오류가 발생했습니다.";
+          }
+        }
+
+        setBulkRegenerateState({
+          active: true,
+          completed: idx + 1,
+          total: targets.length,
+        });
+      }
+    } finally {
+      setBulkRegenerateState(null);
+    }
+
+    if (controller.signal.aborted) return;
+
+    if (succeededCount > 0) {
+      dispatch({ type: "CLEAR_PROPOSAL_SELECTION" });
+    }
+
+    if (failedCount === targets.length) {
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "danger",
+          message: firstError ?? "선택한 항목의 AI 재생성에 실패했습니다.",
+        },
+      });
+    } else if (failedCount === 0 && stillNeedsReviewCount === 0) {
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: "success",
+          message: `선택한 ${targets.length}건의 AI 재생성이 완료되었으며 모두 원문 검증을 통과했습니다.`,
+        },
+      });
+    } else {
+      const parts: string[] = [];
+      if (verifiedCount > 0) parts.push(`원문 검증 통과 ${verifiedCount}건`);
+      if (stillNeedsReviewCount > 0) {
+        parts.push(`추가 확인 필요 ${stillNeedsReviewCount}건`);
+      }
+      if (failedCount > 0) parts.push(`실패 ${failedCount}건`);
+      dispatch({
+        type: "SET_BANNER",
+        notice: {
+          tone: failedCount > 0 ? "warning" : "info",
+          message: `선택한 ${targets.length}건 일괄 AI 재생성 완료 (${parts.join(" · ")}).`,
         },
       });
     }
@@ -2542,6 +2812,13 @@ export function CareerMemoryWorkspace({
               onEditProposal={handleEditProposal}
               onUndoProposalEdit={handleUndoProposalEdit}
               onRegenerateProposal={handleRegenerateProposal}
+              onBulkRegenerate={handleBulkRegenerateProposals}
+              bulkRegenerating={Boolean(bulkRegenerateState?.active)}
+              bulkRegeneratingLabel={
+                bulkRegenerateState?.active
+                  ? `AI 재생성 중 (${bulkRegenerateState.completed}/${bulkRegenerateState.total})...`
+                  : null
+              }
               onGenerateMissingProposals={handleGenerateMissingProposals}
               onOpenEvidence={handleOpenEvidence}
               onOpenFacts={handleOpenFacts}
@@ -2664,6 +2941,7 @@ export function CareerMemoryWorkspace({
         onApproveFact={handleApproveFact}
         onEditFact={handleEditFact}
         onRejectFact={handleRejectFact}
+        onReopenFact={handleReopenFact}
         onLoadSupports={(factId) => adapter.getFactSupports(factId)}
       />
     </div>

@@ -734,3 +734,129 @@ def test_groq_decommissioned_400_and_503_overload_return_live_alternatives() -> 
     assert res_503.ok is False
     assert res_503.error_code == ByokErrorCode.AI_UPSTREAM_ERROR.value
     assert res_503.available_models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+
+
+def test_atomizer_config_constant_not_metric_and_korean_ascii_match() -> None:
+    from career_memory_api.claims.atomizer import (
+        ClaimAtomDraftItem,
+        deterministic_classify_atom_type,
+        deterministic_split_claim_atoms,
+    )
+    from career_memory_api.claims.models import ClaimAtomStatus, ClaimAtomType
+    from career_memory_api.claims.validator import (
+        ClaimSupportValidationRequest,
+        ClaimSupportValidator,
+        DeterministicClaimValidatorAdapter,
+        FactEvidenceSnapshot,
+        FactSemanticAttributes,
+    )
+    from career_memory_api.facts.models import FactStatus, FactType
+    from career_memory_api.llm_gate import (
+        BoundedStageRunner,
+        HostedLlmApprovalConfig,
+        LlmPolicyGate,
+        LlmProviderMode,
+        StageBudgetPolicy,
+    )
+    from career_memory_api.schema_contracts.enums import ResourceVisibility
+
+    # Config constants like "400 MB" without outcome/delta verb must NOT be misclassified as METRIC
+    cfg_clause = (
+        "Artifact Registry 롤백 여유 공간 확보를 위해 "
+        "MAX_ARTIFACT_REGISTRY_MB 값을 400 MB로 정렬하고"
+    )
+    assert deterministic_classify_atom_type(cfg_clause) is ClaimAtomType.ACTION
+
+    # True performance metrics WITH percentage or outcome verb remain METRIC
+    assert (
+        deterministic_classify_atom_type("checkout API p95 latency reduced by 400 ms")
+        is ClaimAtomType.METRIC
+    )
+    assert (
+        deterministic_classify_atom_type("Reduced checkout wait time by 25%")
+        is ClaimAtomType.METRIC
+    )
+
+    # Korean compound clauses split cleanly
+    full_ko = (
+        "Artifact Registry 롤백 여유 공간 확보를 위해 MAX_ARTIFACT_REGISTRY_MB 값을 "
+        "400 MB로 정렬하고, cd.yml에 동기식 배포 후 정리(prune) 기능을 추가했습니다."
+    )
+    clauses = deterministic_split_claim_atoms(full_ko)
+    assert len(clauses) == 2
+    assert "MAX_ARTIFACT_REGISTRY_MB" in clauses[0]["atom_text"]
+    assert clauses[0]["atom_type"] == ClaimAtomType.ACTION.value
+    assert "cd.yml" in clauses[1]["atom_text"]
+
+    # Offline ClaimSupportValidator + DeterministicClaimValidatorAdapter binds faithful Korean edit
+    # referencing English technical identifiers (MAX_ARTIFACT_REGISTRY_MB, 400 MB, cd.yml, prune)
+    fact_id = "00000000-0000-4000-8000-000000000070"
+    event_id = "00000000-0000-4000-8000-000000000001"
+    fact = FactEvidenceSnapshot(
+        fact_id=fact_id,
+        event_id=event_id,
+        version=1,
+        fact_type=FactType.ACTION,
+        status=FactStatus.SUPPORTED,
+        predicate="aligned",
+        object_text="MAX_ARTIFACT_REGISTRY_MB headroom to 400 MB and added sync post-deploy prune in cd.yml",
+        subject_identity_id=None,
+        normalized_value={},
+        metric_details=None,
+        semantic=FactSemanticAttributes(),
+        active_direct_support_ids=("fs-1",),
+        active_contradicts_support_ids=(),
+        support_units={"fs-1": ("cu-1", "rev-1", "ACTIVE", False)},
+    )
+    adapter = DeterministicClaimValidatorAdapter(
+        fact_snapshots={fact_id: fact}, contributions=()
+    )
+    validator = ClaimSupportValidator(
+        stage_runner=BoundedStageRunner(
+            policy_gate=LlmPolicyGate(approval_config=HostedLlmApprovalConfig())
+        )
+    )
+    access = _fake_access(None)
+    val_res = validator.validate(
+        ClaimSupportValidationRequest(
+            access=access,
+            event_id=event_id,
+            claim_id="00000000-0000-4000-8000-000000000099",
+            claim_version=2,
+            generator_run_id="run-3a",
+            atomizer_run_id="run-3b",
+            validation_run_id="run-3c",
+            atoms=(
+                ClaimAtomDraftItem(
+                    ordinal=0,
+                    atom_type=ClaimAtomType(clauses[0]["atom_type"]),
+                    atom_text=clauses[0]["atom_text"],
+                ),
+                ClaimAtomDraftItem(
+                    ordinal=1,
+                    atom_type=ClaimAtomType(clauses[1]["atom_type"]),
+                    atom_text=clauses[1]["atom_text"],
+                ),
+            ),
+            fact_snapshots={fact_id: fact},
+            contributions=(),
+            identity_eligibilities={},
+            matched_content_unit_ids=frozenset({"cu-1"}),
+            source_resource_id="res-1",
+            visibility=ResourceVisibility.PUBLIC,
+            budget=StageBudgetPolicy(
+                max_input_bytes=64 * 1024,
+                max_calls=3,
+                calls_used=0,
+                max_repair_attempts=0,
+                max_pre_spend_retries=0,
+                overage_credit_disabled=True,
+                quota_remaining_known_and_sufficient=True,
+            ),
+            adapter=adapter,
+            provider_mode=LlmProviderMode.SYNTHETIC_FIXTURE_OFFLINE,
+            allow_synthetic_fixture_mode=True,
+        )
+    )
+    assert all(r.status is ClaimAtomStatus.SUPPORTED for r in val_res.atom_results)
+

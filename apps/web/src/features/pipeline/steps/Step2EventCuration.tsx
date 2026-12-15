@@ -38,6 +38,7 @@ import {
   DialogTitle,
 } from "@/components/ui";
 import type {
+  CannotLinkConflictItem,
   ReviewFlagCode,
   SplitPartitionInput,
   WorkEventDetailResponse,
@@ -72,7 +73,12 @@ export interface Step2EventCurationProps {
     members: WorkEventSummaryItem[];
     title: string;
     reason?: string;
-  }) => Promise<{ ok: boolean; error?: string }>;
+    revokeCannotLinkConstraintIds?: string[];
+  }) => Promise<{
+    ok: boolean;
+    error?: string;
+    cannotLinkConflicts?: CannotLinkConflictItem[];
+  }>;
   onDissolveEvent: (
     event: WorkEventSummaryItem
   ) => Promise<{ ok: boolean; error?: string } | void>;
@@ -205,6 +211,9 @@ export function Step2EventCuration({
   const [mergeReason, setMergeReason] = useState("");
   const [mergeSubmitting, setMergeSubmitting] = useState(false);
   const [mergeError, setMergeError] = useState<string | null>(null);
+  const [mergeCannotLinkConflicts, setMergeCannotLinkConflicts] = useState<
+    CannotLinkConflictItem[]
+  >([]);
 
   // Split Modal state (tracks live event_id so concurrent version updates never leave a stale snapshot)
   const [splitTargetId, setSplitTargetId] = useState<string | null>(null);
@@ -573,10 +582,29 @@ export function Step2EventCuration({
       "동일한 기능·릴리스 목표를 달성하기 위한 연속 PR/커밋 작업을 하나의 경력 단위로 묶었습니다."
     );
     setMergeError(null);
+    setMergeCannotLinkConflicts([]);
     setMergeModalOpen(true);
   };
 
-  const confirmMerge = async () => {
+  const revocableCannotLinkIds = useMemo(() => {
+    if (mergeCannotLinkConflicts.length === 0) return [];
+    const allRevocable = mergeCannotLinkConflicts.every(
+      (c) =>
+        c.conflict_kind === "PAIRWISE_EVENT_CANNOT_LINK" &&
+        (c.origin === "SPLIT" || c.origin === "USER") &&
+        Boolean(c.constraint_id)
+    );
+    if (!allRevocable) return [];
+    return Array.from(
+      new Set(
+        mergeCannotLinkConflicts
+          .map((c) => c.constraint_id)
+          .filter((id): id is string => Boolean(id))
+      )
+    );
+  }, [mergeCannotLinkConflicts]);
+
+  const confirmMerge = async (revokeCannotLinkConstraintIds?: string[]) => {
     if (!mergeTitle.trim() || !mergeEligibility.canMerge) return;
     setMergeSubmitting(true);
     setMergeError(null);
@@ -584,6 +612,7 @@ export function Step2EventCuration({
       members: selectedEvents,
       title: mergeTitle.trim(),
       reason: mergeReason.trim() || undefined,
+      revokeCannotLinkConstraintIds,
     });
     setMergeSubmitting(false);
     if (res.ok) {
@@ -591,8 +620,10 @@ export function Step2EventCuration({
       setMergeTitle("");
       setMergeReason("");
       setMergeError(null);
+      setMergeCannotLinkConflicts([]);
     } else {
       setMergeError(res.error ?? "작업 병합에 실패했습니다.");
+      setMergeCannotLinkConflicts(res.cannotLinkConflicts ?? []);
     }
   };
 
@@ -1665,7 +1696,21 @@ export function Step2EventCuration({
                 data-testid="merge-modal-error"
               >
                 <AlertTriangle className="ui-icon-sm" aria-hidden="true" />
-                <span>{mergeError}</span>
+                <div className="cm-callout__body">
+                  <span>{mergeError}</span>
+                  {revocableCannotLinkIds.length > 0 ? (
+                    <p style={{ margin: "0.35rem 0 0", fontSize: "0.82rem" }}>
+                      이전에 분할(SPLIT)했던 작업을 의도적으로 다시 합치려면 아래{" "}
+                      <strong>&apos;분리 제약 해제 후 병합&apos;</strong> 버튼을
+                      클릭해 주세요. (제약 해제 이력이 감사 로그에 기록됩니다.)
+                    </p>
+                  ) : mergeCannotLinkConflicts.length > 0 ? (
+                    <p style={{ margin: "0.35rem 0 0", fontSize: "0.82rem" }}>
+                      정책(POLICY) 또는 원문 소스 수준의 분리 제약은 해제할 수
+                      없습니다.
+                    </p>
+                  ) : null}
+                </div>
               </div>
             ) : null}
 
@@ -1699,24 +1744,48 @@ export function Step2EventCuration({
                 취소
               </Button>
             </DialogClose>
-            <Button
-              type="button"
-              variant="primary"
-              disabled={
-                mergeSubmitting || !mergeTitle.trim() || !mergeEligibility.canMerge
-              }
-              onClick={() => void confirmMerge()}
-              data-testid="confirm-merge-btn"
-            >
-              {mergeSubmitting ? (
-                <>
-                  <Loader2 className="ui-icon-xs cm-spin" aria-hidden="true" />
-                  서버 트랜잭션 처리 중...
-                </>
-              ) : (
-                "하나의 작업으로 병합"
-              )}
-            </Button>
+            {revocableCannotLinkIds.length > 0 ? (
+              <Button
+                type="button"
+                variant="primary"
+                disabled={
+                  mergeSubmitting || !mergeTitle.trim() || !mergeEligibility.canMerge
+                }
+                onClick={() => void confirmMerge(revocableCannotLinkIds)}
+                data-testid="confirm-merge-override-cannot-link-btn"
+              >
+                {mergeSubmitting ? (
+                  <>
+                    <Loader2 className="ui-icon-xs cm-spin" aria-hidden="true" />
+                    분리 제약 해제 및 병합 중...
+                  </>
+                ) : (
+                  <>
+                    <GitMerge className="ui-icon-xs" aria-hidden="true" />
+                    분리 제약 해제 후 병합
+                  </>
+                )}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="primary"
+                disabled={
+                  mergeSubmitting || !mergeTitle.trim() || !mergeEligibility.canMerge
+                }
+                onClick={() => void confirmMerge()}
+                data-testid="confirm-merge-btn"
+              >
+                {mergeSubmitting ? (
+                  <>
+                    <Loader2 className="ui-icon-xs cm-spin" aria-hidden="true" />
+                    서버 트랜잭션 처리 중...
+                  </>
+                ) : (
+                  "하나의 작업으로 병합"
+                )}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

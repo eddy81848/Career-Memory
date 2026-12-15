@@ -304,7 +304,12 @@ class DeterministicClaimValidatorAdapter:
             atom_text = str(atom["atom_text"])
             atom_tokens = _extract_tokens(atom_text)
 
-            # Find best matching fact(s) on this event
+            # Find best matching fact(s) on this event (combining lexical + ASCII technical identifier overlap
+            # so faithful Korean edits referencing English technical facts match reliably while still
+            # enforcing all downstream semantic & adversarial guards).
+            atom_ascii_tokens = {
+                t for t in atom_tokens if re.fullmatch(r"[a-z0-9._-]+", t) and (len(t) >= 3 or "." in t or "_" in t)
+            }
             best_fact: FactEvidenceSnapshot | None = None
             best_score = 0.0
             for fact in self._facts.values():
@@ -316,6 +321,14 @@ class DeterministicClaimValidatorAdapter:
                 if not fact_tokens or not atom_tokens:
                     continue
                 overlap = len(atom_tokens & fact_tokens) / max(1, min(len(atom_tokens), len(fact_tokens)))
+                if atom_ascii_tokens:
+                    fact_ascii_tokens = {
+                        t for t in fact_tokens if re.fullmatch(r"[a-z0-9._-]+", t) and (len(t) >= 3 or "." in t or "_" in t)
+                    }
+                    shared_ascii = atom_ascii_tokens & fact_ascii_tokens
+                    if shared_ascii and fact_ascii_tokens:
+                        ascii_overlap = len(shared_ascii) / max(1, min(len(atom_ascii_tokens), len(fact_ascii_tokens)))
+                        overlap = max(overlap, ascii_overlap * 0.85)
                 if fact.fact_type.value == atom_type.value:
                     overlap += 0.15
                 if overlap > best_score:

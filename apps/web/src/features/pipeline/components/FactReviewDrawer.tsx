@@ -9,6 +9,7 @@ import {
   Loader2,
   Pencil,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   X,
   XCircle,
@@ -48,6 +49,7 @@ export interface FactReviewDrawerProps {
     objectText: string;
   }) => Promise<{ ok: boolean; error?: string } | void>;
   onRejectFact: (fact: FactSummaryItem, reason: string) => Promise<void>;
+  onReopenFact?: (fact: FactSummaryItem) => Promise<void>;
   onLoadSupports: (
     factId: string
   ) => Promise<{ ok: boolean; supports?: FactSupportsResponse; error?: string }>;
@@ -79,6 +81,7 @@ export function FactReviewDrawer({
   onApproveFact,
   onEditFact,
   onRejectFact,
+  onReopenFact,
   onLoadSupports,
 }: FactReviewDrawerProps) {
   const [editingFactId, setEditingFactId] = useState<string | null>(null);
@@ -423,6 +426,26 @@ export function FactReviewDrawer({
                       </Button>
 
                       <div className="cm-inline-actions">
+                        {!readOnly && fact.status === "REJECTED" && onReopenFact ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setBusyFactId(fact.fact_id);
+                              try {
+                                await onReopenFact(fact);
+                              } finally {
+                                setBusyFactId(null);
+                              }
+                            }}
+                            data-testid={`fact-reopen-btn-${fact.fact_id}`}
+                          >
+                            <RotateCcw className="ui-icon-xs" aria-hidden="true" />
+                            거절 복원
+                          </Button>
+                        ) : null}
                         {canMutateFact ? (
                           <>
                             <Button

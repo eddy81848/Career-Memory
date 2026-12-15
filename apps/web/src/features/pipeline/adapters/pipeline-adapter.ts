@@ -8,6 +8,7 @@ import type {
   FactSupportsResponse,
 } from "@/domain/claim-review-models";
 import type {
+  CannotLinkConflictItem,
   DissolveWorkEventResponse,
   MergeWorkEventsResponse,
   SplitPartitionInput,
@@ -235,11 +236,13 @@ export interface PipelineAdapter {
     members: WorkEventSummaryItem[];
     title: string;
     reason?: string;
+    revokeCannotLinkConstraintIds?: string[];
   }): Promise<{
     ok: boolean;
     result?: MergeWorkEventsResponse;
     workEvents?: WorkEventSummaryItem[];
     error?: string;
+    cannotLinkConflicts?: CannotLinkConflictItem[];
   }>;
   dissolveWorkEvent(input: {
     event: WorkEventSummaryItem;
@@ -290,6 +293,14 @@ export interface PipelineAdapter {
     fact?: FactSummaryItem;
     invalidatedClaimsCount?: number;
     invalidatedClaimAtomsCount?: number;
+    error?: string;
+  }>;
+  reopenFact?(input: {
+    fact: FactSummaryItem;
+    reason?: string;
+  }): Promise<{
+    ok: boolean;
+    fact?: FactSummaryItem;
     error?: string;
   }>;
   refreshProposalForEvent?(

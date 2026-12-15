@@ -5,11 +5,11 @@ import {
   AI_CONSENT_ACK_HEADER,
   AI_MODEL_HEADER,
   AI_PROVIDER_HEADER,
-  AI_PROXY_ALLOWED_PATHNAMES,
   AUTHENTICATED_API_VARY,
   BffConfigurationError,
   CDN_NO_STORE_HEADER_VALUE,
   EPHEMERAL_GITHUB_PUBLIC_TOKEN_HEADER,
+  isAiProxyAllowedPathname,
   loadBffConfig,
   ORIGIN_AUTH_HEADER,
   PRIVATE_NO_STORE_CACHE_CONTROL,
@@ -1051,8 +1051,8 @@ export async function handleBffProxy(
 
   // R4-C1: Ephemeral BYOK AI config headers — NEVER forwarded from browser;
   // injected exclusively by the BFF from a valid user-bound `cm_ai_cfg` cookie
-  // on allowlisted AI upstream paths only.
-  if (AI_PROXY_ALLOWED_PATHNAMES.has(apiPathname)) {
+  // on allowlisted AI upstream paths only (including claim edit revalidation).
+  if (isAiProxyAllowedPathname(apiPathname)) {
     const aiConfig = readAiConfigForSession(
       request,
       config,

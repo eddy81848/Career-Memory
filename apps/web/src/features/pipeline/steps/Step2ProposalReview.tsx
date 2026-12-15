@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -72,6 +72,9 @@ export interface Step2ProposalReviewProps {
   ) => Promise<{ ok: boolean; error?: string } | void> | void;
   onUndoProposalEdit: (proposalId: string) => void;
   onRegenerateProposal: (proposalId: string) => void;
+  onBulkRegenerate?: (proposalIds: string[]) => void;
+  bulkRegenerating?: boolean;
+  bulkRegeneratingLabel?: string | null;
   onGenerateMissingProposals?: (ungenerated: ProposalItem[]) => void;
   generatingMissing?: boolean;
   onOpenEvidence: (proposal: ProposalItem) => void;
@@ -81,7 +84,66 @@ export interface Step2ProposalReviewProps {
   onReturnToCurrentStep: () => void;
 }
 
-type ReviewFilter = "all" | "pending" | "ungenerated" | "confirmed" | "excluded";
+type ReviewFilter = "verified" | "needs_review" | "confirmed" | "excluded";
+
+function isVerifiedPendingProposal(p: ProposalItem): boolean {
+  return (
+    p.status === "pending" &&
+    isProposalConfirmable(p) &&
+    p.verification === "SOURCE_VERIFIED"
+  );
+}
+
+function isNeedsReviewPendingProposal(p: ProposalItem): boolean {
+  return p.status === "pending" && !isVerifiedPendingProposal(p);
+}
+
+const BLOCK_REASON_KO: Record<string, string> = {
+  CLAIM_DRAFT_INVALID:
+    "원문 근거(Fact)와 직접 일치하지 않는 표현이 포함되어 있습니다. 문구를 다듬어 저장하거나 'AI 재생성'으로 다시 검증해 주세요.",
+  UNSUPPORTED_ATOMS_PRESENT:
+    "원문 근거로 확인되지 않은 세부 항목이 포함되어 있습니다. 문구를 수정 저장하거나 'AI 재생성'으로 다시 검증해 주세요.",
+  NO_MATCHING_CANONICAL_FACT:
+    "문장 내 표현과 일치하는 원문 핵심 사실(Fact)을 찾지 못했습니다. 원문에 확인된 사실 기준으로 문구를 수정하거나 'AI 재생성'을 시도해 주세요.",
+  METRIC_GROUNDING_MISSING:
+    "수치·성과 지표의 원문 근거가 확인되지 않았습니다. 확인된 수치만 남기거나 문구를 수정해 주세요.",
+  ROLE_CONTRIBUTION_GROUNDING_FAILED:
+    "역할·단독 기여 표현의 원문 근거가 확인되지 않았습니다. 객관적인 기여 표현으로 수정해 주세요.",
+  UNVERIFIED_PRODUCTION_ENVIRONMENT_CLAIM:
+    "프로덕션·실서비스 환경 표현의 원문 근거가 확인되지 않았습니다.",
+  UNVERIFIED_COMPLETION_CLAIM:
+    "완료 여부·배포 상태 표현의 원문 근거가 확인되지 않았습니다.",
+  UNVERIFIED_FUTURE_OR_PLANNED_CLAIM:
+    "예정·향후 계획 표현은 완료된 성과로 확정할 수 없습니다.",
+  STALE_SUPPORT_GRAPH:
+    "연결된 핵심 사실(Fact)이 변경되어 재검증이 필요합니다. 문구를 저장하거나 'AI 재생성'으로 다시 검증해 주세요.",
+  CLAIM_STALE:
+    "연결된 핵심 사실(Fact)이 변경되어 재검증이 필요합니다. 문구를 저장하거나 'AI 재생성'으로 다시 검증해 주세요.",
+  USER_CONFIRMED_ACKNOWLEDGMENT_REQUIRED:
+    "사용자 확인(USER_CONFIRMED) 사실이 포함되어 개별 인지 후 승인해야 합니다.",
+  REVALIDATION_FAILED:
+    "서버 근거 재검증 요청에 실패했습니다. 잠시 후 다시 저장하거나 'AI 재생성'을 시도해 주세요.",
+};
+
+function formatBlockReasonKo(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/[가-힣]/.test(trimmed)) return trimmed;
+  const codes = trimmed
+    .split(/[,\s]+/)
+    .map((c) => c.trim().toUpperCase())
+    .filter(Boolean);
+  for (const code of codes) {
+    if (code !== "CLAIM_DRAFT_INVALID" && BLOCK_REASON_KO[code]) {
+      return BLOCK_REASON_KO[code];
+    }
+  }
+  for (const code of codes) {
+    if (BLOCK_REASON_KO[code]) return BLOCK_REASON_KO[code];
+  }
+  return trimmed;
+}
 
 const VERIFICATION_META: Record<
   ProposalVerificationLevel,
@@ -111,6 +173,9 @@ export function Step2ProposalReview({
   onEditProposal,
   onUndoProposalEdit,
   onRegenerateProposal,
+  onBulkRegenerate,
+  bulkRegenerating = false,
+  bulkRegeneratingLabel = null,
   onGenerateMissingProposals,
   generatingMissing = false,
   onOpenEvidence,
@@ -119,19 +184,8 @@ export function Step2ProposalReview({
   onRequestRerunFromStep2,
   onReturnToCurrentStep,
 }: Step2ProposalReviewProps) {
-  const [filter, setFilter] = useState<ReviewFilter>("all");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [draftText, setDraftText] = useState("");
-  const [editError, setEditError] = useState<string | null>(null);
-  // CLAIM-09 explicit acknowledgment modal for USER_CONFIRMED / MIXED claims
-  const [pendingUserConfirmedAck, setPendingUserConfirmedAck] = useState<
-    | { kind: "single"; proposalId: string; titles: string[] }
-    | { kind: "bulk"; count: number; titles: string[] }
-    | null
-  >(null);
-
   const isInspectingCompleted = currentStep > 3;
+  const actionBusy = busy || bulkRegenerating;
 
   const ungeneratedProposals = useMemo(
     () =>
@@ -143,44 +197,117 @@ export function Step2ProposalReview({
 
   const counts = useMemo(() => {
     const active = proposals.filter((p) => p.status !== "excluded");
-    const pending = active.filter((p) => p.status === "pending").length;
+    // CLAIM-09: 1-click bulk confirm strictly covers SOURCE_VERIFIED items only;
+    // split pending proposals explicitly into "원문 검증" vs "확인 필요" so the
+    // filter bar always matches the 1-click button 1:1 with zero ambiguity.
+    const verifiedPending = active.filter(isVerifiedPendingProposal).length;
+    const needsReview = active.filter(isNeedsReviewPendingProposal).length;
     const confirmed = active.filter((p) => p.status === "confirmed").length;
     const excluded = proposals.filter((p) => p.status === "excluded").length;
     const ungenerated = ungeneratedProposals.length;
-    // CLAIM-09: 1-click bulk confirm strictly covers SOURCE_VERIFIED items only
-    const quickConfirmable = active.filter(
-      (p) =>
-        p.status === "pending" &&
-        isProposalConfirmable(p) &&
-        p.verification === "SOURCE_VERIFIED"
-    ).length;
     return {
       all: active.length,
-      pending,
+      verifiedPending,
+      needsReview,
       ungenerated,
       confirmed,
       excluded,
-      quickConfirmable,
+      quickConfirmable: verifiedPending,
     };
   }, [proposals, ungeneratedProposals]);
 
-  // Avoid stranding the user on a vanished "ungenerated" tab when the last ungenerated item finishes
+  const [filter, setFilter] = useState<ReviewFilter>(() => {
+    if (isInspectingCompleted && counts.confirmed > 0) return "confirmed";
+    if (counts.verifiedPending > 0) return "verified";
+    if (counts.needsReview > 0) return "needs_review";
+    if (counts.confirmed > 0) return "confirmed";
+    return "verified";
+  });
+  const [searchQuery, setSearchQuery] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftText, setDraftText] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
+  // CLAIM-09 explicit acknowledgment modal for USER_CONFIRMED / MIXED claims
+  const [pendingUserConfirmedAck, setPendingUserConfirmedAck] = useState<
+    | { kind: "single"; proposalId: string; titles: string[] }
+    | { kind: "bulk"; count: number; titles: string[] }
+    | null
+  >(null);
+
+  const prevCountsRef = useRef({
+    total: proposals.length,
+    verifiedPending: counts.verifiedPending,
+    needsReview: counts.needsReview,
+    inspecting: isInspectingCompleted,
+  });
+
+  // Automatically advance off a tab that just emptied (e.g. after 1-click "원문 검증 N건 모두 컨펌"
+  // or after regenerating/fixing the last "확인 필요" item), without overriding manual clicks on empty tabs.
   useEffect(() => {
-    if (filter === "ungenerated" && counts.ungenerated === 0) {
-      setFilter("all");
-      onClearSelection();
+    const prev = prevCountsRef.current;
+    if (
+      (prev.total === 0 && proposals.length > 0) ||
+      (!prev.inspecting && isInspectingCompleted)
+    ) {
+      if (isInspectingCompleted && counts.confirmed > 0) {
+        setFilter("confirmed");
+      } else if (counts.verifiedPending > 0) {
+        setFilter("verified");
+      } else if (counts.needsReview > 0) {
+        setFilter("needs_review");
+      } else if (counts.confirmed > 0) {
+        setFilter("confirmed");
+      }
+    } else if (
+      filter === "verified" &&
+      prev.verifiedPending > 0 &&
+      counts.verifiedPending === 0
+    ) {
+      if (counts.needsReview > 0) {
+        setFilter("needs_review");
+        onClearSelection();
+      } else if (counts.confirmed > 0) {
+        setFilter("confirmed");
+        onClearSelection();
+      }
+    } else if (
+      filter === "needs_review" &&
+      prev.needsReview > 0 &&
+      counts.needsReview === 0
+    ) {
+      if (counts.verifiedPending > 0) {
+        setFilter("verified");
+        onClearSelection();
+      } else if (counts.confirmed > 0) {
+        setFilter("confirmed");
+        onClearSelection();
+      }
     }
-  }, [filter, counts.ungenerated, onClearSelection]);
+    prevCountsRef.current = {
+      total: proposals.length,
+      verifiedPending: counts.verifiedPending,
+      needsReview: counts.needsReview,
+      inspecting: isInspectingCompleted,
+    };
+  }, [
+    filter,
+    proposals.length,
+    counts.verifiedPending,
+    counts.needsReview,
+    counts.confirmed,
+    isInspectingCompleted,
+    onClearSelection,
+  ]);
 
   const visibleProposals = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return proposals.filter((p) => {
-      if (filter === "all" && p.status === "excluded") return false;
-      if (filter === "ungenerated") {
-        if (p.status === "excluded" || isProposalGenerated(p)) return false;
-      } else if (filter !== "all" && p.status !== filter) {
+      if (filter === "verified" && !isVerifiedPendingProposal(p)) return false;
+      if (filter === "needs_review" && !isNeedsReviewPendingProposal(p)) {
         return false;
       }
+      if (filter === "confirmed" && p.status !== "confirmed") return false;
+      if (filter === "excluded" && p.status !== "excluded") return false;
       if (q) {
         const hay = [
           p.title,
@@ -198,8 +325,7 @@ export function Step2ProposalReview({
     });
   }, [proposals, filter, searchQuery]);
 
-  // On "all" / "pending" / "ungenerated" tabs, exclude already-confirmed items from "전체 선택"
-  // so bulk exclude cannot accidentally reject already-confirmed claims.
+  // On "verified" / "needs_review" tabs, select pending proposals; on "confirmed", select confirmed proposals.
   const selectableIds = useMemo(
     () =>
       visibleProposals
@@ -354,7 +480,7 @@ export function Step2ProposalReview({
           <Button
             type="button"
             variant="primary"
-            disabled={counts.confirmed === 0 || busy}
+            disabled={counts.confirmed === 0 || actionBusy}
             onClick={onAdvanceToFinal}
             data-testid="step-2-advance-btn"
           >
@@ -400,14 +526,11 @@ export function Step2ProposalReview({
             </label>
           ) : null}
 
-          <div className="cm-chip-row" role="tablist" aria-label="제안 상태 필터">
+          <div className="cm-chip-row" role="tablist" aria-label="제안 검증 상태 필터">
             {(
               [
-                ["all", `전체 ${counts.all}`],
-                ["pending", `검토 대기 ${counts.pending}`],
-                ...(counts.ungenerated > 0
-                  ? ([["ungenerated", `AI 미생성 ${counts.ungenerated}`]] as const)
-                  : []),
+                ["verified", `원문 검증 ${counts.verifiedPending}`],
+                ["needs_review", `확인 필요 ${counts.needsReview}`],
                 ["confirmed", `컨펌됨 ${counts.confirmed}`],
                 ["excluded", `제외됨 ${counts.excluded}`],
               ] as const
@@ -417,7 +540,13 @@ export function Step2ProposalReview({
                 type="button"
                 role="tab"
                 aria-selected={filter === key}
-                className={`cm-chip ${filter === key ? "cm-chip--active" : ""}`}
+                className={`cm-chip ${
+                  filter === key
+                    ? "cm-chip--active"
+                    : key === "needs_review" && counts.needsReview > 0
+                      ? "cm-chip--needs-review"
+                      : ""
+                }`}
                 onClick={() => {
                   setFilter(key);
                   onClearSelection();
@@ -458,7 +587,7 @@ export function Step2ProposalReview({
               type="button"
               variant="outline"
               size="sm"
-              disabled={busy || generatingMissing}
+              disabled={actionBusy || generatingMissing}
               onClick={() => onGenerateMissingProposals(ungeneratedProposals)}
               data-testid="generate-missing-claims-btn"
             >
@@ -477,7 +606,7 @@ export function Step2ProposalReview({
               type="button"
               variant="secondary"
               size="sm"
-              disabled={busy}
+              disabled={actionBusy}
               onClick={onConfirmAllVerified}
               data-testid="quick-confirm-all-verified-btn"
             >
@@ -491,6 +620,23 @@ export function Step2ProposalReview({
         </div>
       </div>
 
+      {!isInspectingCompleted &&
+      filter === "needs_review" &&
+      counts.needsReview > 0 ? (
+        <div
+          className="cm-filter-hint"
+          role="note"
+          data-testid="needs-review-filter-hint"
+        >
+          <AlertTriangle className="ui-icon-xs" aria-hidden="true" />
+          <span>
+            원문 검증을 통과하지 않았거나 사용자 확인·AI 생성이 필요한 항목입니다.
+            체크박스로 선택해 하단에서 <strong>선택 항목 AI 재생성</strong>을 일괄
+            실행하거나 문구를 직접 수정·저장해 재검증할 수 있습니다.
+          </span>
+        </div>
+      ) : null}
+
       {/* Proposal Cards */}
       {visibleProposals.length === 0 ? (
         <Card>
@@ -501,16 +647,45 @@ export function Step2ProposalReview({
               <p>
                 {proposals.length === 0
                   ? "수집된 공개 활동에서 생성된 성과 후보가 없습니다."
-                  : "선택한 필터 조건에 해당하는 항목이 없습니다."}
+                  : searchQuery.trim()
+                    ? `"${searchQuery.trim()}" 검색어와 일치하는 항목이 현재 탭에 없습니다.`
+                    : "선택한 필터 탭에 해당하는 항목이 없습니다."}
               </p>
-              {filter !== "all" ? (
+              {searchQuery.trim() ? (
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => setFilter("all")}
+                  onClick={() => setSearchQuery("")}
                 >
-                  전체 항목 보기
+                  검색어 지우기
+                </Button>
+              ) : counts.verifiedPending > 0 && filter !== "verified" ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setFilter("verified")}
+                >
+                  원문 검증 {counts.verifiedPending}건 보기
+                </Button>
+              ) : counts.needsReview > 0 && filter !== "needs_review" ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setFilter("needs_review")}
+                >
+                  확인 필요 {counts.needsReview}건 보기
+                </Button>
+              ) : counts.confirmed > 0 && filter !== "confirmed" ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setFilter("confirmed")}
+                >
+                  컨펌됨 {counts.confirmed}건 보기
                 </Button>
               ) : null}
             </div>
@@ -656,7 +831,7 @@ export function Step2ProposalReview({
                           type="button"
                           variant="outline"
                           size="sm"
-                          disabled={busy}
+                          disabled={actionBusy}
                           onClick={() => {
                             setEditingId(null);
                             setDraftText("");
@@ -669,7 +844,7 @@ export function Step2ProposalReview({
                           type="button"
                           variant="primary"
                           size="sm"
-                          disabled={busy || !draftText.trim()}
+                          disabled={actionBusy || !draftText.trim()}
                           onClick={() => void commitEdit(item.id)}
                           data-testid={`proposal-save-edit-${item.id}`}
                         >
@@ -702,7 +877,7 @@ export function Step2ProposalReview({
                             type="button"
                             variant="primary"
                             size="sm"
-                            disabled={item.regenerating || busy || generatingMissing}
+                            disabled={item.regenerating || actionBusy || generatingMissing}
                             onClick={() => onRegenerateProposal(item.id)}
                             data-testid={`proposal-generate-now-btn-${item.id}`}
                           >
@@ -720,7 +895,7 @@ export function Step2ProposalReview({
                             type="button"
                             variant="outline"
                             size="sm"
-                            disabled={busy}
+                            disabled={actionBusy}
                             onClick={() => startEditing(item)}
                           >
                             <Pencil className="ui-icon-xs" aria-hidden="true" />
@@ -771,7 +946,7 @@ export function Step2ProposalReview({
                             ? "근거 재검증 필요 (STALE):"
                             : "과장 방지 차단 (근거 미확인 항목 포함):"}
                         </strong>{" "}
-                        {blockingAtoms[0]?.blockReason ??
+                        {formatBlockReasonKo(blockingAtoms[0]?.blockReason) ??
                           (stale
                             ? "연결된 핵심 사실(Fact)이 변경되어 재검증이 필요합니다. 문구를 수정 저장하거나 'AI 재생성'으로 다시 검증해 주세요."
                             : "원문 근거와 일치하지 않는 표현이 포함되어 있습니다. 문구를 직접 수정하거나 AI 재생성으로 다듬어 주세요.")}
@@ -811,7 +986,7 @@ export function Step2ProposalReview({
                             type="button"
                             variant="ghost"
                             size="sm"
-                            disabled={busy || isEditing || item.status === "excluded"}
+                            disabled={actionBusy || isEditing || item.status === "excluded"}
                             onClick={() => startEditing(item)}
                             data-testid={`proposal-edit-btn-${item.id}`}
                           >
@@ -824,12 +999,13 @@ export function Step2ProposalReview({
                               type="button"
                               variant="ghost"
                               size="sm"
-                              disabled={busy || item.status === "excluded"}
+                              disabled={actionBusy || item.status === "excluded"}
                               onClick={() => onUndoProposalEdit(item.id)}
+                              title="이전 성과 문장(Claim) 버전으로 되돌립니다. 추출 사실(Fact) 변경은 '추출 사실(Fact)' 창에서 복원할 수 있습니다."
                               data-testid={`proposal-undo-btn-${item.id}`}
                             >
                               <Undo2 className="ui-icon-xs" aria-hidden="true" />
-                              되돌리기
+                              문장 되돌리기
                             </Button>
                           ) : null}
 
@@ -838,7 +1014,7 @@ export function Step2ProposalReview({
                             variant="ghost"
                             size="sm"
                             disabled={
-                              busy ||
+                              actionBusy ||
                               generatingMissing ||
                               item.regenerating ||
                               item.status === "excluded"
@@ -870,7 +1046,7 @@ export function Step2ProposalReview({
                             type="button"
                             variant="outline"
                             size="sm"
-                            disabled={busy}
+                            disabled={actionBusy}
                             onClick={() => onRestoreProposal(item.id)}
                             data-testid={`proposal-restore-btn-${item.id}`}
                           >
@@ -883,7 +1059,7 @@ export function Step2ProposalReview({
                               type="button"
                               variant="ghost"
                               size="sm"
-                              disabled={busy}
+                              disabled={actionBusy}
                               onClick={() => onExcludeProposal(item.id)}
                               data-testid={`proposal-exclude-btn-${item.id}`}
                             >
@@ -895,7 +1071,7 @@ export function Step2ProposalReview({
                                 type="button"
                                 variant="primary"
                                 size="sm"
-                                disabled={!confirmable || busy}
+                                disabled={!confirmable || actionBusy}
                                 onClick={() => requestConfirmSingle(item)}
                                 data-testid={`proposal-confirm-btn-${item.id}`}
                               >
@@ -926,7 +1102,7 @@ export function Step2ProposalReview({
           <Button
             type="button"
             variant="primary"
-            disabled={busy}
+            disabled={actionBusy}
             onClick={onAdvanceToFinal}
             data-testid="step-2-bottom-advance-btn"
           >
@@ -942,6 +1118,14 @@ export function Step2ProposalReview({
           eligibleConfirmCount={eligibleConfirmSelectedCount}
           unsupportedSelectedCount={nonConfirmableSelectedCount}
           onBulkConfirm={requestBulkConfirm}
+          onBulkRegenerate={
+            onBulkRegenerate
+              ? () =>
+                  onBulkRegenerate(visibleSelectedProposals.map((p) => p.id))
+              : undefined
+          }
+          bulkRegenerating={bulkRegenerating}
+          bulkRegeneratingLabel={bulkRegeneratingLabel}
           onBulkExclude={onBulkExclude}
           onClearSelection={onClearSelection}
           busy={busy}

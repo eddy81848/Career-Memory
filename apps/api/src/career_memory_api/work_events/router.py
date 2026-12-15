@@ -38,6 +38,8 @@ from career_memory_api.work_events.models import (
     MergeWorkEventsResponse,
     RejectWorkEventRequest,
     ReopenWorkEventRequest,
+    RevokeEventConstraintsRequest,
+    RevokeEventConstraintsResponse,
     SplitWorkEventRequest,
     SplitWorkEventResponse,
     WorkEventCounts,
@@ -156,6 +158,14 @@ class WorkEventsMutationPort(Protocol):
         idempotency_key_header: str | None = None,
         if_match_header: str | None = None,
     ) -> DissolveWorkEventResponse: ...
+
+    def revoke_event_constraints(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        request: RevokeEventConstraintsRequest,
+        idempotency_key_header: str | None = None,
+    ) -> RevokeEventConstraintsResponse: ...
 
 
 class InMemoryWorkEventsReadService:
@@ -347,6 +357,19 @@ class InMemoryWorkEventsMutationService:
         request: MergeWorkEventsRequest,
         idempotency_key_header: str | None = None,
     ) -> MergeWorkEventsResponse:
+        del access
+        resolve_idempotency_key(
+            header_key=idempotency_key_header, body_key=request.idempotency_key
+        )
+        raise WorkspaceResourceNotFoundError()
+
+    def revoke_event_constraints(
+        self,
+        access: WorkspaceAccessContext,
+        *,
+        request: RevokeEventConstraintsRequest,
+        idempotency_key_header: str | None = None,
+    ) -> RevokeEventConstraintsResponse:
         del access
         resolve_idempotency_key(
             header_key=idempotency_key_header, body_key=request.idempotency_key
@@ -655,6 +678,42 @@ def create_work_events_router(
         response.headers["Cache-Control"] = WORK_EVENTS_NO_STORE_HEADER
         response.headers["X-Request-ID"] = request_id
         response.headers["ETag"] = result.composite_event.etag
+        return result
+
+    @router.post(
+        "/v1/work-events/constraints/actions/revoke",
+        status_code=200,
+        response_model=RevokeEventConstraintsResponse,
+        include_in_schema=False,
+    )
+    async def revoke_event_constraints_route(
+        request: Request,
+        response: Response,
+        idempotency_key: Annotated[
+            str | None,
+            Header(
+                alias="Idempotency-Key",
+                description="Idempotency key header (must match body idempotency_key if both supplied).",
+            ),
+        ] = None,
+        access: WorkspaceAccessContext = Depends(_get_access),
+    ) -> RevokeEventConstraintsResponse:
+        assert_no_prohibited_project_id(dict(request.query_params))
+        raw = await _parse_json_object(request)
+        parsed: RevokeEventConstraintsRequest = _validate_mutation_body(
+            raw,
+            RevokeEventConstraintsRequest,
+            error_code="INVALID_REVOKE_CONSTRAINTS_REQUEST",
+        )
+        request_id = _resolve_request_id(request)
+        result = await run_in_threadpool(
+            bound_mutation_service.revoke_event_constraints,
+            access,
+            request=parsed,
+            idempotency_key_header=idempotency_key,
+        )
+        response.headers["Cache-Control"] = WORK_EVENTS_NO_STORE_HEADER
+        response.headers["X-Request-ID"] = request_id
         return result
 
     @router.get(

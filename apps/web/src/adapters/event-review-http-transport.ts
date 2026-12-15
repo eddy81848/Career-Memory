@@ -9,6 +9,8 @@ import type {
   ListWorkEventsQuery,
   MergeWorkEventsInput,
   RejectWorkEventInput,
+  RevokeEventConstraintsInput,
+  RevokeEventConstraintsResponse,
   SplitWorkEventInput,
 } from "@/adapters/event-review-adapter";
 import {
@@ -23,6 +25,7 @@ import type {
   BulkConfirmItemResult,
   BulkConfirmOutcome,
   BulkConfirmWorkEventsResponse,
+  CannotLinkConflictItem,
   CannotLinkConstraintEntry,
   CannotLinkConstraintsDto,
   CompositeDetailsDto,
@@ -908,15 +911,48 @@ function classifyErrorResponse(
   }
 
   if (status === 409 && code === "CANNOT_LINK_CONFLICT") {
+    const details = envelope?.details as { conflicts?: unknown } | undefined;
+    const rawConflicts = Array.isArray(details?.conflicts)
+      ? details.conflicts
+      : [];
+    const parsedConflicts: CannotLinkConflictItem[] = rawConflicts
+      .map((item): CannotLinkConflictItem | null => {
+        const rec = asRecord(item);
+        if (!rec) return null;
+        const left = typeof rec.left_event_id === "string" ? rec.left_event_id : "";
+        const right = typeof rec.right_event_id === "string" ? rec.right_event_id : "";
+        if (!left || !right) return null;
+        return {
+          conflict_kind:
+            typeof rec.conflict_kind === "string"
+              ? rec.conflict_kind
+              : "PAIRWISE_EVENT_CANNOT_LINK",
+          left_event_id: left,
+          right_event_id: right,
+          source_object_id:
+            typeof rec.source_object_id === "string" ? rec.source_object_id : null,
+          constraint_id:
+            typeof rec.constraint_id === "string" ? rec.constraint_id : null,
+          origin: typeof rec.origin === "string" ? rec.origin : null,
+          rationale_code:
+            typeof rec.rationale_code === "string" ? rec.rationale_code : null,
+        };
+      })
+      .filter((c): c is CannotLinkConflictItem => c !== null);
+
+    const hasSplitOrigin = parsedConflicts.some((c) => c.origin === "SPLIT");
+    const localizedMessage = hasSplitOrigin
+      ? "선택한 작업 사이에 이전에 분할(SPLIT)하여 생성된 분리 제약(CANNOT_LINK)이 활성화되어 있어 기본 병합이 차단되었습니다."
+      : "선택한 작업 사이에 활성화된 분리 제약(CANNOT_LINK)이 있어 기본 병합이 차단되었습니다.";
+
     return {
       kind: "cannot_link_conflict",
       httpStatus: status,
       code: "CANNOT_LINK_CONFLICT",
-      message:
-        envelope?.message ??
-        "선택한 Event 사이에 CANNOT_LINK 제약이 있어 병합할 수 없습니다.",
+      message: localizedMessage,
       requestId,
       retryable: false,
+      cannotLinkConflicts: parsedConflicts,
     };
   }
 
@@ -1453,6 +1489,35 @@ export class FetchEventReviewHttpTransport implements EventReviewAdapter {
         idempotency_key: idempotencyKey,
       },
       normalize: (raw) => normalizeMergeWorkEventsResponse(raw),
+    });
+  }
+
+  public async revokeEventConstraints(
+    input: RevokeEventConstraintsInput
+  ): Promise<EventReviewResult<RevokeEventConstraintsResponse>> {
+    const idempotencyKey = input.idempotency_key ?? this.keyGenerator();
+    return this.requestJson<RevokeEventConstraintsResponse>({
+      method: "POST",
+      path: "/v1/work-events/constraints/actions/revoke",
+      headers: {
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: {
+        constraint_ids: input.constraint_ids,
+        reason:
+          input.reason ??
+          "User explicitly revoked SPLIT/USER CANNOT_LINK constraint",
+        idempotency_key: idempotencyKey,
+      },
+      normalize: (raw) => {
+        const rec = asRecord(raw) ?? {};
+        return {
+          revoked_constraint_ids: asStringArray(rec.revoked_constraint_ids),
+          already_revoked_constraint_ids: asStringArray(
+            rec.already_revoked_constraint_ids
+          ),
+        };
+      },
     });
   }
 

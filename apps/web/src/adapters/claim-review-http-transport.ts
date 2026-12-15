@@ -18,6 +18,7 @@ import type {
   ListFactsQuery,
   RejectClaimInput,
   RejectFactInput,
+  ReopenFactInput,
   RevalidateClaimInput,
 } from "@/adapters/claim-review-adapter";
 import {
@@ -1125,6 +1126,25 @@ export class FetchClaimReviewHttpTransport implements ClaimReviewAdapter {
       body: {
         expected_version: input.expected_version,
         reason: input.reason,
+      },
+      normalize: (raw, meta) => normalizeFactMutationResponse(raw, meta.etag),
+    });
+  }
+
+  public async reopenFact(
+    input: ReopenFactInput
+  ): Promise<ClaimReviewResult<FactMutationResponse>> {
+    const idempotencyKey = input.idempotency_key ?? this.keyGenerator();
+    return this.requestJson<FactMutationResponse>({
+      method: "POST",
+      path: `/v1/facts/${encodeURIComponent(input.fact_id)}/actions/reopen`,
+      headers: {
+        "If-Match": buildVersionEtag(input.expected_version),
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: {
+        expected_version: input.expected_version,
+        ...(input.reason ? { reason: input.reason } : {}),
       },
       normalize: (raw, meta) => normalizeFactMutationResponse(raw, meta.etag),
     });

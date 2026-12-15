@@ -91,10 +91,16 @@ test.describe("Career Memory v2.2 — 4-Step Notion Pipeline, Event Merge/Split/
     await expect(page.getByTestId("step-2-generate-claims-btn")).toBeEnabled();
     await page.getByTestId("step-2-generate-claims-btn").click();
 
-    // Step 3: Fact Review Drawer + Proposal Review & Floating Bulk Action Bar
+    // Step 3: Fact Review Drawer + Verification-Split Filter Bar + Bulk Confirm + Bulk AI Regenerate
     await expect(page.getByTestId("step-2-proposal-review")).toBeVisible({
       timeout: 15_000,
     });
+    await expect(page.getByTestId("filter-proposals-verified")).toContainText(
+      "원문 검증 3"
+    );
+    await expect(page.getByTestId("filter-proposals-needs_review")).toContainText(
+      "확인 필요 2"
+    );
 
     await page.getByTestId("proposal-facts-btn-prop_repo_cm_core_1").click();
     await expect(page.getByTestId("fact-review-drawer")).toBeVisible();
@@ -105,11 +111,25 @@ test.describe("Career Memory v2.2 — 4-Step Notion Pipeline, Event Merge/Split/
     await page.getByTestId("proposal-checkbox-prop_repo_cm_core_2").check();
     await expect(page.getByTestId("floating-bulk-action-bar")).toBeVisible();
     await page.getByTestId("bulk-confirm-btn").click();
+    await expect(page.getByTestId("filter-proposals-confirmed")).toContainText(
+      "컨펌됨 2"
+    );
+
+    // Check blocked item on 확인 필요 tab -> Bulk AI Regenerate clears red badge
+    await page.getByTestId("filter-proposals-needs_review").click();
+    await page.getByTestId("proposal-checkbox-prop_repo_cm_core_5").check();
+    await expect(page.getByTestId("bulk-regenerate-btn")).toBeVisible();
+    await page.getByTestId("bulk-regenerate-btn").click();
+    await expect(page.getByTestId("filter-proposals-verified")).toContainText(
+      "원문 검증 2"
+    );
+
+    // Inspect confirmed item & Plan C Evidence Drawer (4-tier provenance)
+    await page.getByTestId("filter-proposals-confirmed").click();
     await expect(
       page.getByTestId("proposal-confirmed-badge-prop_repo_cm_core_1")
     ).toBeVisible();
 
-    // Plan C Evidence Drawer (4-tier provenance)
     await page.getByTestId("proposal-evidence-btn-prop_repo_cm_core_1").click();
     await expect(page.getByTestId("evidence-drawer")).toBeVisible();
     await expect(page.getByTestId("evidence-resolution-badge")).toContainText(

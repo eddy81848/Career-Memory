@@ -546,13 +546,26 @@ def create_claims_router(
             ) from exc
 
         request_id = _resolve_request_id(request)
-        result = await run_in_threadpool(
-            bound_service.revalidate_claim_version,
-            access,
-            claim_id=claim_id,
-            idempotency_key=normalized_key,
-            request=parsed,
-        )
+        from career_memory_api.llm_byok.models import parse_byok_headers
+
+        header_res = parse_byok_headers(request.headers)
+        if header_res.present and header_res.config is not None and byok_pipeline is not None:
+            result = await run_in_threadpool(
+                byok_pipeline.revalidate_claim_version_byok,
+                access,
+                claim_id=claim_id,
+                idempotency_key=normalized_key,
+                request=parsed,
+                config=header_res.config,
+            )
+        else:
+            result = await run_in_threadpool(
+                bound_service.revalidate_claim_version,
+                access,
+                claim_id=claim_id,
+                idempotency_key=normalized_key,
+                request=parsed,
+            )
         response.headers["Cache-Control"] = CLAIMS_NO_STORE_HEADER
         response.headers["X-Request-ID"] = request_id
         return result

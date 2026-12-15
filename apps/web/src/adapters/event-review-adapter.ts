@@ -107,6 +107,17 @@ export interface BulkConfirmWorkEventsInput {
   idempotency_key?: string;
 }
 
+export interface RevokeEventConstraintsInput {
+  constraint_ids: string[];
+  reason?: string;
+  idempotency_key?: string;
+}
+
+export interface RevokeEventConstraintsResponse {
+  revoked_constraint_ids: string[];
+  already_revoked_constraint_ids: string[];
+}
+
 export interface EventReviewAdapter {
   listWorkEvents(
     query?: ListWorkEventsQuery
@@ -155,6 +166,11 @@ export interface EventReviewAdapter {
   dissolveWorkEvent(
     input: DissolveWorkEventInput
   ): Promise<EventReviewResult<DissolveWorkEventResponse>>;
+
+  /** Explicitly revoke SPLIT/USER pairwise CANNOT_LINK constraints (never POLICY) -> POST /v1/work-events/constraints/actions/revoke */
+  revokeEventConstraints?(
+    input: RevokeEventConstraintsInput
+  ): Promise<EventReviewResult<RevokeEventConstraintsResponse>>;
 }
 
 export interface EventReviewHarnessControls {

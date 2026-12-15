@@ -623,6 +623,24 @@ class RejectFactResponse(BaseModel):
     idempotent_replay: bool = False
 
 
+class ReopenFactRequest(BaseModel):
+    """POST /v1/facts/{fact_id}/actions/reopen request payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: int | None = Field(default=None, ge=1)
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class ReopenFactResponse(BaseModel):
+    """POST /v1/facts/{fact_id}/actions/reopen response payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    fact: FactSummaryItem
+    idempotent_replay: bool = False
+
+
 class EditFactRequest(BaseModel):
     """PATCH /v1/facts/{fact_id} request payload (ER-012 non-overwrite versioned edit)."""
 
@@ -817,6 +835,8 @@ __all__ = [
     "MetricDetailsModel",
     "RejectFactRequest",
     "RejectFactResponse",
+    "ReopenFactRequest",
+    "ReopenFactResponse",
     "assert_no_forbidden_fact_write_keys",
     "compute_facts_filter_hash",
     "decode_and_verify_fact_cursor",

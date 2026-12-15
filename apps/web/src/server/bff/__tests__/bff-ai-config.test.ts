@@ -1606,5 +1606,81 @@ describe("Round 4 Track A — BFF Encrypted HttpOnly AI Config & Proxy Header In
       expect(noCookieRes.status).toBe(400);
       expect(upstreamCalled).toBe(false);
     });
+
+    it("injects X-CM-AI-* headers on POST /bff/v1/claims/{uuid}/actions/revalidate while omitting them on PATCH/GET claims", async () => {
+      const session = buildSession();
+      const { cookiePair, csrfToken } = buildSessionCookie(session);
+      const rawKey = "AIzaSyRevalidateByokKey1234567890";
+      const aiCookiePair = buildAiConfigCookie({
+        provider: "gemini",
+        model: "gemini-3.5-flash-lite",
+        api_key: rawKey,
+        consent_acknowledged: true,
+        user_sub: USER_SUB,
+        updated_at: "2026-12-15T00:00:00Z",
+      });
+      const claimUuid = "11111111-2222-4333-8444-555555555555";
+      const seenHeadersByPath = new Map<string, Headers>();
+
+      const deps = buildDeps({
+        fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const parsed = new URL(String(input));
+          seenHeadersByPath.set(
+            `${(init?.method || "GET").toUpperCase()} ${parsed.pathname}`,
+            new Headers(init?.headers)
+          );
+          return jsonResponse({ ok: true }, 200);
+        }) as typeof fetch,
+      });
+
+      const revalRes = await handleBffProxy(
+        new Request(
+          `https://app.career-memory.example/bff/v1/claims/${claimUuid}/actions/revalidate`,
+          {
+            method: "POST",
+            headers: {
+              Origin: TEST_CONFIG.publicWebOrigin,
+              Cookie: `${cookiePair}; ${aiCookiePair}`,
+              "X-CSRF-Token": csrfToken,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ expected_version: 2 }),
+          }
+        ),
+        ["claims", claimUuid, "actions", "revalidate"],
+        deps
+      );
+      expect(revalRes.status).toBe(200);
+      const revalHeaders = seenHeadersByPath.get(
+        `POST /v1/claims/${claimUuid}/actions/revalidate`
+      );
+      expect(revalHeaders?.get(AI_PROVIDER_HEADER)).toBe("gemini");
+      expect(revalHeaders?.get(AI_MODEL_HEADER)).toBe("gemini-3.5-flash-lite");
+      expect(revalHeaders?.get(AI_API_KEY_HEADER)).toBe(rawKey);
+      expect(revalHeaders?.get(AI_CONSENT_ACK_HEADER)).toBe("true");
+
+      // Non-allowlisted PATCH /v1/claims/{uuid} must NOT receive BYOK key headers
+      const patchRes = await handleBffProxy(
+        new Request(
+          `https://app.career-memory.example/bff/v1/claims/${claimUuid}`,
+          {
+            method: "PATCH",
+            headers: {
+              Origin: TEST_CONFIG.publicWebOrigin,
+              Cookie: `${cookiePair}; ${aiCookiePair}`,
+              "X-CSRF-Token": csrfToken,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ expected_version: 1, claim_text: "Edited" }),
+          }
+        ),
+        ["claims", claimUuid],
+        deps
+      );
+      expect(patchRes.status).toBe(200);
+      const patchHeaders = seenHeadersByPath.get(`PATCH /v1/claims/${claimUuid}`);
+      expect(patchHeaders?.get(AI_API_KEY_HEADER)).toBeNull();
+      expect(patchHeaders?.get(AI_PROVIDER_HEADER)).toBeNull();
+    });
   });
 });

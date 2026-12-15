@@ -31,6 +31,17 @@ import psycopg
 
 from career_memory_api.auth.postgres_guard import workspace_scoped_transaction
 from career_memory_api.authz import WorkspaceAccessContext
+from career_memory_api.event_candidates.postgres_builder import (
+    _abbreviate_sha,
+    _as_str_list,
+    _is_placeholder_title,
+    _optional_int,
+)
+from career_memory_api.event_candidates.summary_builder import (
+    build_direct_commit_summary_metadata,
+    build_pr_summary_metadata,
+)
+from career_memory_api.github_provider.models import sanitize_single_line_title
 from career_memory_api.jobs.models import AuditActorType
 from career_memory_api.schema_contracts.enums import (
     EventConstraintOrigin,
@@ -2801,11 +2812,13 @@ class PostgresWorkEventMutationService:
                         )
                         promoted_base_ids = {str(r[0]) for r in cur.fetchall()}
 
-                        # Load immutable v1 snapshots so edited titles/metadata restore cleanly
+                        # Load immutable v1 snapshots AND latest enriched RULE snapshots so
+                        # legacy placeholder v1 rows ("PR #86") never wipe real titles/summaries
                         cur.execute(
                             """
                             SELECT
                                 event_id::text,
+                                version,
                                 title,
                                 problem,
                                 action,
@@ -2815,21 +2828,53 @@ class PostgresWorkEventMutationService:
                             FROM public.work_event_versions
                             WHERE workspace_id = %s::uuid
                               AND event_id = ANY(%s::uuid[])
-                              AND version = 1
+                              AND (
+                                  version = 1
+                                  OR created_by = 'RULE'
+                              )
+                            ORDER BY event_id ASC, version ASC
                             """,
                             (access.workspace_id, repo_event_ids),
                         )
-                        v1_by_event: dict[str, tuple[str, str | None, str | None, str | None, dict[str, Any], str]] = {
-                            str(r[0]): (
-                                str(r[1]),
-                                str(r[2]) if r[2] is not None else None,
-                                str(r[3]) if r[3] is not None else None,
-                                str(r[4]) if r[4] is not None else None,
-                                dict(r[5] or {}),
-                                str(r[6]),
-                            )
-                            for r in cur.fetchall()
-                        }
+                        v1_by_event: dict[
+                            str, tuple[str, str | None, str | None, str | None, dict[str, Any], str]
+                        ] = {}
+                        enriched_rule_by_event: dict[str, tuple[str | None, dict[str, Any]]] = {}
+                        for r in cur.fetchall():
+                            r_eid = str(r[0])
+                            r_ver = int(r[1])
+                            r_title = str(r[2])
+                            r_prob = str(r[3]) if r[3] is not None else None
+                            r_act = str(r[4]) if r[4] is not None else None
+                            r_out = str(r[5]) if r[5] is not None else None
+                            r_meta = dict(r[6] or {})
+                            r_cb = str(r[7])
+                            if r_ver == 1:
+                                v1_by_event[r_eid] = (
+                                    r_title,
+                                    r_prob,
+                                    r_act,
+                                    r_out,
+                                    r_meta,
+                                    r_cb,
+                                )
+                            if r_cb == RecordOrigin.RULE.value:
+                                prev_t, prev_m = enriched_rule_by_event.get(r_eid, (None, {}))
+                                next_t = (
+                                    r_title
+                                    if not _is_placeholder_title(r_title)
+                                    else prev_t
+                                )
+                                next_m = (
+                                    r_meta
+                                    if (
+                                        r_meta.get("summary_version") is not None
+                                        or r_meta.get("summary_line")
+                                    )
+                                    else prev_m
+                                )
+                                if next_t is not None or next_m:
+                                    enriched_rule_by_event[r_eid] = (next_t, next_m)
 
                         # 3a. Dissolve/supersede active USER_COMPOSITE events first
                         composite_ids_to_supersede = [
@@ -2986,18 +3031,202 @@ class PostgresWorkEventMutationService:
                                 and eid not in promoted_base_ids
                             )
                         }
+
+                        # Load latest non-tombstone primary anchor metadata so legacy placeholder
+                        # v1 snapshots ("PR #86" / missing summary_line) never overwrite authentic
+                        # GitHub titles or enriched C1 activity summaries on rewind.
+                        base_anchor_ids = sorted(
+                            {
+                                ev.primary_anchor_source_object_id
+                                for eid, ev in locked.items()
+                                if eid not in segment_or_composite_ids
+                                and ev.primary_anchor_source_object_id is not None
+                            }
+                        )
+                        primary_rev_by_so_id: dict[str, tuple[str, dict[str, Any]]] = {}
+                        if base_anchor_ids:
+                            cur.execute(
+                                """
+                                SELECT
+                                    so.id::text,
+                                    so.provider_object_id,
+                                    rev.normalized_metadata
+                                FROM public.source_objects so
+                                LEFT JOIN LATERAL (
+                                    SELECT r.normalized_metadata
+                                    FROM public.source_object_revisions r
+                                    WHERE r.workspace_id = so.workspace_id
+                                      AND r.source_object_id = so.id
+                                      AND r.is_tombstone = false
+                                    ORDER BY r.observed_at DESC, r.id DESC
+                                    LIMIT 1
+                                ) rev ON true
+                                WHERE so.workspace_id = %s::uuid
+                                  AND so.id = ANY(%s::uuid[])
+                                """,
+                                (access.workspace_id, base_anchor_ids),
+                            )
+                            for so_id, pid, raw_meta in cur.fetchall():
+                                primary_rev_by_so_id[str(so_id)] = (
+                                    str(pid or ""),
+                                    dict(raw_meta or {}),
+                                )
+
                         for eid, ev in locked.items():
                             if eid in segment_or_composite_ids:
                                 continue
                             v1 = v1_by_event.get(eid)
-                            base_title = v1[0] if v1 is not None else ev.title
+                            v1_title = v1[0] if v1 is not None else None
                             base_problem = v1[1] if v1 is not None else None
                             base_action = v1[2] if v1 is not None else None
                             base_outcome = v1[3] if v1 is not None else None
-                            base_meta = v1[4] if v1 is not None else ev.summary_metadata
+                            v1_meta = dict(v1[4]) if v1 is not None else {}
                             base_created_by = (
                                 v1[5] if v1 is not None else RecordOrigin.RULE.value
                             )
+
+                            primary_pid = ""
+                            primary_meta: dict[str, Any] = {}
+                            if (
+                                ev.primary_anchor_source_object_id is not None
+                                and ev.primary_anchor_source_object_id in primary_rev_by_so_id
+                            ):
+                                primary_pid, primary_meta = primary_rev_by_so_id[
+                                    ev.primary_anchor_source_object_id
+                                ]
+
+                            if ev.anchor_mode is WorkEventAnchorMode.DIRECT_COMMIT:
+                                provider_title = sanitize_single_line_title(
+                                    primary_meta.get("subject") or primary_meta.get("title")
+                                )
+                            else:
+                                provider_title = sanitize_single_line_title(
+                                    primary_meta.get("title")
+                                )
+
+                            hist_rule_title, hist_rule_meta = enriched_rule_by_event.get(
+                                eid, (None, {})
+                            )
+
+                            if v1_title is not None and not _is_placeholder_title(v1_title):
+                                base_title = v1_title
+                            elif provider_title is not None:
+                                base_title = provider_title
+                            elif (
+                                ev.created_by is RecordOrigin.RULE
+                                and not _is_placeholder_title(ev.title)
+                            ):
+                                base_title = ev.title
+                            elif hist_rule_title is not None:
+                                base_title = hist_rule_title
+                            else:
+                                base_title = v1_title if v1_title is not None else ev.title
+
+                            base_meta = dict(v1_meta)
+                            base_meta.pop("merge_reason", None)
+                            base_meta.pop("regeneration_status", None)
+
+                            # Preserve C1 activity metadata enriched in-place after v1 was written
+                            if (
+                                base_meta.get("summary_version") is None
+                                or not base_meta.get("summary_line")
+                            ):
+                                source_enriched_meta = (
+                                    ev.summary_metadata
+                                    if (
+                                        ev.summary_metadata.get("summary_version") is not None
+                                        or ev.summary_metadata.get("summary_line")
+                                    )
+                                    else (
+                                        hist_rule_meta
+                                        if (
+                                            hist_rule_meta.get("summary_version") is not None
+                                            or hist_rule_meta.get("summary_line")
+                                        )
+                                        else None
+                                    )
+                                )
+                                if source_enriched_meta is not None:
+                                    for k, v in source_enriched_meta.items():
+                                        if k in ("merge_reason", "regeneration_status"):
+                                            continue
+                                        if v is not None and (
+                                            k not in base_meta or base_meta[k] in (None, "", [])
+                                        ):
+                                            base_meta[k] = v
+                                    if source_enriched_meta.get("summary_line"):
+                                        base_meta["summary_line"] = source_enriched_meta[
+                                            "summary_line"
+                                        ]
+                                    if source_enriched_meta.get("summary_version") is not None:
+                                        base_meta["summary_version"] = source_enriched_meta[
+                                            "summary_version"
+                                        ]
+                                elif primary_meta:
+                                    default_branch = str(
+                                        base_meta.get("default_branch")
+                                        or ev.summary_metadata.get("default_branch")
+                                        or primary_meta.get("base_ref")
+                                        or "main"
+                                    ).strip() or "main"
+                                    if ev.anchor_mode is WorkEventAnchorMode.PR:
+                                        pr_num = (
+                                            _optional_int(primary_meta.get("provider_number"))
+                                            or _optional_int(base_meta.get("pr_number"))
+                                            or _optional_int(primary_pid)
+                                        )
+                                        rebuilt = build_pr_summary_metadata(
+                                            pr_metadata=primary_meta,
+                                            provider_object_id=primary_pid or str(pr_num or ""),
+                                            default_branch=default_branch,
+                                            pr_number=pr_num,
+                                            review_flags=(),
+                                            labels=_as_str_list(primary_meta.get("labels")),
+                                            linked_issue_count=int(
+                                                base_meta.get("linked_issue_count") or 0
+                                            ),
+                                            commit_timestamps=(),
+                                            matched_commit_count=int(
+                                                primary_meta.get("commit_count") or 0
+                                            ),
+                                            include_summary_version=False,
+                                        )
+                                        for k, v in rebuilt.items():
+                                            if k == "review_flags" and base_meta.get("review_flags"):
+                                                continue
+                                            if v is not None:
+                                                base_meta[k] = v
+                                    elif ev.anchor_mode is WorkEventAnchorMode.DIRECT_COMMIT:
+                                        commit_sha = str(
+                                            base_meta.get("commit_sha")
+                                            or primary_meta.get("head_sha")
+                                            or primary_pid
+                                        ).strip().lower()
+                                        if commit_sha:
+                                            rebuilt = build_direct_commit_summary_metadata(
+                                                commit_metadata=primary_meta,
+                                                commit_sha=commit_sha,
+                                                abbreviated_sha=_abbreviate_sha(commit_sha),
+                                                default_branch=default_branch,
+                                                parent_count=int(
+                                                    base_meta.get("parent_count") or 1
+                                                ),
+                                                committed_at=ev.occurred_start_at,
+                                                review_flags=(),
+                                                include_summary_version=False,
+                                            )
+                                            for k, v in rebuilt.items():
+                                                if k == "review_flags" and base_meta.get(
+                                                    "review_flags"
+                                                ):
+                                                    continue
+                                                if v is not None:
+                                                    base_meta[k] = v
+
+                            assert_no_forbidden_raw_keys(
+                                base_meta, field_name="work_events.summary_metadata"
+                            )
+
                             needs_reset = (
                                 ev.status is not WorkEventStatus.CANDIDATE
                                 or ev.title != base_title
@@ -3005,6 +3234,13 @@ class PostgresWorkEventMutationService:
                                 or ev.action != base_action
                                 or ev.outcome != base_outcome
                                 or ev.created_by.value != base_created_by
+                                or (
+                                    base_meta != ev.summary_metadata
+                                    and (
+                                        base_meta.get("summary_version") is not None
+                                        or bool(base_meta.get("summary_line"))
+                                    )
+                                )
                             )
                             if not needs_reset:
                                 continue

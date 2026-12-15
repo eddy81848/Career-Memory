@@ -257,6 +257,7 @@ class WorkEventActivitySummary(BaseModel):
     html_url: str | None = Field(default=None, max_length=512)
     summary_line: str | None = Field(default=None, max_length=240)
     summary_version: int | None = Field(default=None, ge=1)
+    commit_subjects: list[str] | None = Field(default=None, max_length=5)
 
 
 def _coerce_nonneg_int(value: Any, *, minimum: int = 0) -> int | None:
@@ -319,16 +320,31 @@ def _coerce_github_html_url(value: Any) -> str | None:
 
 def extract_activity_summary(
     summary_metadata: Mapping[str, Any] | None,
+    *,
+    commit_subjects: Sequence[str] | None = None,
 ) -> WorkEventActivitySummary | None:
     """Permissively parse C1 ``WorkEventActivitySummary`` from ``summary_metadata`` JSONB.
 
     Tolerates missing keys, invalid types, non-GitHub URLs, and oversized strings without raising.
     Returns ``None`` when no recognized C1 fields yield a valid non-None value.
     """
-    if not isinstance(summary_metadata, Mapping) or not summary_metadata:
+    meta_map: Mapping[str, Any] = summary_metadata if isinstance(summary_metadata, Mapping) else {}
+    raw_subjects: list[str] | None = None
+    if commit_subjects is not None:
+        cleaned_subjects = _coerce_str_list(list(commit_subjects), max_items=5, max_item_len=200)
+        if cleaned_subjects:
+            raw_subjects = cleaned_subjects
+    elif "commit_subjects" in meta_map:
+        cleaned_subjects = _coerce_str_list(
+            meta_map.get("commit_subjects"), max_items=5, max_item_len=200
+        )
+        if cleaned_subjects:
+            raw_subjects = cleaned_subjects
+
+    if not meta_map and not raw_subjects:
         return None
 
-    raw_kind = summary_metadata.get("activity_kind")
+    raw_kind = meta_map.get("activity_kind")
     activity_kind: Literal["PULL_REQUEST", "DIRECT_COMMIT"] | None = None
     if isinstance(raw_kind, str):
         upper_kind = raw_kind.strip().upper()
@@ -337,7 +353,7 @@ def extract_activity_summary(
         elif upper_kind == "DIRECT_COMMIT":
             activity_kind = "DIRECT_COMMIT"
 
-    raw_state = summary_metadata.get("pr_state")
+    raw_state = meta_map.get("pr_state")
     pr_state: Literal["MERGED", "CLOSED", "OPEN"] | None = None
     if isinstance(raw_state, str):
         upper_state = raw_state.strip().upper()
@@ -348,14 +364,14 @@ def extract_activity_summary(
         elif upper_state == "OPEN":
             pr_state = "OPEN"
 
-    raw_author = summary_metadata.get("author_login")
+    raw_author = meta_map.get("author_login")
     author_login = (
         raw_author.strip()[:100]
         if isinstance(raw_author, str) and raw_author.strip()
         else None
     )
 
-    raw_summary_line = summary_metadata.get("summary_line")
+    raw_summary_line = meta_map.get("summary_line")
     summary_line = (
         raw_summary_line.strip()[:240]
         if isinstance(raw_summary_line, str) and raw_summary_line.strip()
@@ -364,32 +380,33 @@ def extract_activity_summary(
 
     parsed: dict[str, Any] = {
         "activity_kind": activity_kind,
-        "pr_number": _coerce_nonneg_int(summary_metadata.get("pr_number"), minimum=1),
+        "pr_number": _coerce_nonneg_int(meta_map.get("pr_number"), minimum=1),
         "pr_state": pr_state,
-        "opened_at": _coerce_iso_str(summary_metadata.get("opened_at")),
-        "merged_at": _coerce_iso_str(summary_metadata.get("merged_at")),
-        "first_commit_at": _coerce_iso_str(summary_metadata.get("first_commit_at")),
-        "last_commit_at": _coerce_iso_str(summary_metadata.get("last_commit_at")),
-        "commit_count": _coerce_nonneg_int(summary_metadata.get("commit_count"), minimum=0),
-        "changed_files": _coerce_nonneg_int(summary_metadata.get("changed_files"), minimum=0),
-        "additions": _coerce_nonneg_int(summary_metadata.get("additions"), minimum=0),
-        "deletions": _coerce_nonneg_int(summary_metadata.get("deletions"), minimum=0),
+        "opened_at": _coerce_iso_str(meta_map.get("opened_at")),
+        "merged_at": _coerce_iso_str(meta_map.get("merged_at")),
+        "first_commit_at": _coerce_iso_str(meta_map.get("first_commit_at")),
+        "last_commit_at": _coerce_iso_str(meta_map.get("last_commit_at")),
+        "commit_count": _coerce_nonneg_int(meta_map.get("commit_count"), minimum=0),
+        "changed_files": _coerce_nonneg_int(meta_map.get("changed_files"), minimum=0),
+        "additions": _coerce_nonneg_int(meta_map.get("additions"), minimum=0),
+        "deletions": _coerce_nonneg_int(meta_map.get("deletions"), minimum=0),
         "top_paths": _coerce_str_list(
-            summary_metadata.get("top_paths"), max_items=5, max_item_len=256
+            meta_map.get("top_paths"), max_items=5, max_item_len=256
         ),
         "file_extensions": _coerce_str_list(
-            summary_metadata.get("file_extensions"), max_items=5, max_item_len=32
+            meta_map.get("file_extensions"), max_items=5, max_item_len=32
         ),
         "labels": _coerce_str_list(
-            summary_metadata.get("labels"), max_items=20, max_item_len=64
+            meta_map.get("labels"), max_items=20, max_item_len=64
         ),
         "linked_issue_count": _coerce_nonneg_int(
-            summary_metadata.get("linked_issue_count"), minimum=0
+            meta_map.get("linked_issue_count"), minimum=0
         ),
         "author_login": author_login,
-        "html_url": _coerce_github_html_url(summary_metadata.get("html_url")),
+        "html_url": _coerce_github_html_url(meta_map.get("html_url")),
         "summary_line": summary_line,
-        "summary_version": _coerce_nonneg_int(summary_metadata.get("summary_version"), minimum=1),
+        "summary_version": _coerce_nonneg_int(meta_map.get("summary_version"), minimum=1),
+        "commit_subjects": raw_subjects,
     }
 
     if not any(v is not None for v in parsed.values()):
@@ -483,6 +500,16 @@ class EventSourceRelationItem(BaseModel):
     origin: EventMembershipOrigin
     rationale_code: str | None = None
     created_at: datetime
+    title: str | None = Field(default=None, max_length=200)
+    subtitle: str | None = Field(default=None, max_length=240)
+    html_url: str | None = Field(default=None, max_length=512)
+    top_paths: list[str] | None = Field(default=None, max_length=5)
+    changed_files: int | None = Field(default=None, ge=0)
+    additions: int | None = Field(default=None, ge=0)
+    deletions: int | None = Field(default=None, ge=0)
+    author_login: str | None = Field(default=None, max_length=100)
+    occurred_at: datetime | None = None
+    content_unit_id: str | None = None
 
 
 class PairwiseEventConstraintItem(BaseModel):

@@ -565,9 +565,30 @@ describe("CareerMemoryWorkspace v2.2 — 4-Step Notion Pipeline, Event Merge/Dis
     await user.click(screen.getByTestId("confirm-lock-repo-btn"));
     await screen.findByTestId("step-2-event-curation");
 
-    // 1. Expand detail -> Edit title + Problem/Action/Outcome -> Detail auto-refetches cleanly (no error!) and PAO renders on card
+    // 1. Verify Step 2 card surfaces commit subjects preview + GitHub link + expanded Plan C viewer
+    expect(
+      screen.getByTestId("event-commit-preview-evt_repo_cm_core_1")
+    ).toHaveTextContent("단위·통합 테스트 및 예외 처리 보강");
+    expect(
+      screen.getByTestId("event-github-link-evt_repo_cm_core_1")
+    ).toHaveAttribute("href", expect.stringContaining("https://github.com/"));
+
+    // Expand detail -> verify commit item + Plan C "원문 보기" drawer -> Edit title + PAO -> Detail auto-refetches cleanly
     await user.click(screen.getByTestId("event-detail-toggle-evt_repo_cm_core_1"));
     await screen.findByTestId("event-detail-panel-evt_repo_cm_core_1");
+    expect(
+      screen.getByTestId("event-evidence-item-so_evt_repo_cm_core_1_2")
+    ).toHaveTextContent("테스트 케이스 및 BFF 연동 보강");
+    await user.click(
+      screen.getByTestId("event-evidence-view-raw-so_evt_repo_cm_core_1_2")
+    );
+    await screen.findByTestId("evidence-drawer");
+    expect(screen.getByTestId("evidence-resolution-badge")).toHaveTextContent("MATCHED");
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByTestId("evidence-drawer")).not.toBeInTheDocument();
+    });
+
     await user.click(screen.getByTestId("event-edit-btn-evt_repo_cm_core_1"));
     const titleInput = screen.getByTestId("event-edit-title-evt_repo_cm_core_1");
     await user.clear(titleInput);

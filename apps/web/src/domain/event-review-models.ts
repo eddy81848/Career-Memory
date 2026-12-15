@@ -94,6 +94,7 @@ export interface ActivitySummaryDto {
   html_url?: string | null;
   summary_line?: string | null;
   summary_version?: string | number | null;
+  commit_subjects?: string[] | null;
 }
 
 export interface WorkEventSummaryItem {
@@ -156,6 +157,12 @@ export interface EvidenceMembershipItem {
   origin: "SOURCE" | "RULE" | "USER";
   title: string;
   subtitle?: string | null;
+  html_url?: string | null;
+  top_paths?: string[] | null;
+  changed_files?: number | null;
+  additions?: number | null;
+  deletions?: number | null;
+  author_login?: string | null;
   file_paths?: string[];
   hunk_range?: string | null;
   content_unit_id?: string | null;
@@ -171,6 +178,9 @@ export interface ContextRelationItem {
   relation_type: string;
   origin: "SOURCE" | "RULE" | "USER";
   title: string;
+  subtitle?: string | null;
+  html_url?: string | null;
+  content_unit_id?: string | null;
   rationale: string;
 }
 

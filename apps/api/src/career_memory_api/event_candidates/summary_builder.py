@@ -253,6 +253,7 @@ def build_pr_summary_metadata(
     commit_timestamps: Sequence[datetime],
     matched_commit_count: int,
     raw_file_paths: Sequence[str] = (),
+    commit_subjects: Sequence[str] = (),
     include_summary_version: bool = True,
 ) -> dict[str, Any]:
     """Assemble Plan-C-validated C1 summary_metadata for a PR work_event."""
@@ -328,6 +329,21 @@ def build_pr_summary_metadata(
         meta["author_login"] = author_login
     if html_url is not None:
         meta["html_url"] = html_url
+
+    clean_commit_subjects: list[str] = []
+    seen_subjects: set[str] = set()
+    for raw_subj in commit_subjects:
+        if not isinstance(raw_subj, str):
+            continue
+        first_line = raw_subj.splitlines()[0] if raw_subj.splitlines() else ""
+        cleaned_subj = _clean_single_line_text(first_line, max_len=200)
+        if cleaned_subj and cleaned_subj not in seen_subjects:
+            seen_subjects.add(cleaned_subj)
+            clean_commit_subjects.append(cleaned_subj)
+            if len(clean_commit_subjects) >= 5:
+                break
+    if clean_commit_subjects:
+        meta["commit_subjects"] = clean_commit_subjects
 
     for safe_key in (
         "base_ref",

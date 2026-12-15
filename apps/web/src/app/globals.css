@@ -3658,7 +3658,78 @@ body {
   color: var(--tone-info-fg);
 }
 
-/* Step 2 Event Curation Detail & Member Drill-down */
+/* Step 2 Event Curation Commit Preview, Metadata Strip & Detail Drill-down */
+.cm-event-commit-preview {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.cm-event-commit-preview li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  line-height: 1.4;
+}
+
+.cm-event-commit-preview li svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--text-tertiary);
+}
+
+.cm-event-commit-preview__more {
+  color: var(--text-tertiary);
+  padding-left: 18px;
+}
+
+.cm-event-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: var(--text-xs);
+}
+
+.cm-event-meta-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.cm-event-github-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  text-decoration: none;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.cm-event-github-link:hover {
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+  text-decoration: underline;
+}
+
 .cm-event-detail-box {
   margin-top: 6px;
   padding: 12px 14px;
@@ -3671,9 +3742,9 @@ body {
 }
 
 .cm-event-detail-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
   font-size: var(--text-xs);
 }
 
@@ -3709,6 +3780,31 @@ body {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   font-size: var(--text-xs);
+}
+
+.cm-event-evidence-row {
+  justify-content: space-between;
+}
+
+.cm-event-evidence-row__main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.cm-event-evidence-row__title {
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.cm-event-evidence-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 /* Step 3 Honest Ungenerated Claim Notice Box */

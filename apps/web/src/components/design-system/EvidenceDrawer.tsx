@@ -94,7 +94,7 @@ export function EvidenceDrawer({
             ) : null}
           </div>
           <DialogTitle>
-            {proposal?.title ?? "원문 근거 상세 확인"}
+            {proposal?.title ?? evidence?.proposalTitle ?? "원문 근거 상세 확인"}
           </DialogTitle>
           <DialogDescription>
             원문 스니펫은 검토 시점에만 실시간으로 조회되며 DB나 브라우저

@@ -8,8 +8,10 @@ import {
   CheckCheck,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   Eye,
   EyeOff,
+  FileSearch,
   GitCommit,
   GitMerge,
   GitPullRequest,
@@ -44,6 +46,7 @@ import type {
   WorkEventDetailResponse,
   WorkEventSummaryItem,
 } from "@/domain/event-review-models";
+import { sanitizeGithubActivityUrl } from "@/domain/event-review-presenter";
 import type {
   LlmConnectionConfig,
   PendingMutationState,
@@ -95,6 +98,12 @@ export interface Step2EventCurationProps {
   onLoadEventDetail: (
     eventId: string
   ) => Promise<{ ok: boolean; detail?: WorkEventDetailResponse; error?: string }>;
+  onOpenEventEvidence?: (input: {
+    contentUnitId: string;
+    title: string;
+    anchorRef?: string | null;
+    sourceUrl?: string | null;
+  }) => void;
   onRefreshEvents: () => Promise<void>;
   onProceedToClaimGeneration: (confirmedEvents: WorkEventSummaryItem[]) => Promise<void>;
   onOpenLlmSettings: () => void;
@@ -120,6 +129,27 @@ const REVIEW_FLAG_LABELS: Record<ReviewFlagCode, string> = {
   REVIEW_REQUIRED_MULTI_PARENT: "다중 부모 병합 커밋 확인",
 };
 
+const RATIONALE_CODE_LABELS: Record<string, string> = {
+  PR_ANCHOR: "대표 PR",
+  DIRECT_COMMIT_ANCHOR: "대표 직접 커밋",
+  MATCHED_PR_COMMIT: "포함된 커밋",
+  MATCHED_PR_REVIEW: "PR 리뷰",
+  MATCHED_PR_COMMENT: "PR 코멘트",
+  PRIMARY_ANCHOR: "대표 근거",
+  PR_COMMIT: "포함된 커밋",
+  PR_REVIEW: "PR 리뷰",
+  PR_COMMENT: "PR 코멘트",
+  ISSUE_REFERENCE: "참조 이슈",
+  CONTEXT_ONLY: "참고 문맥",
+};
+
+function formatEvidenceSubtitle(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return RATIONALE_CODE_LABELS[trimmed] ?? trimmed;
+}
+
 function formatEvidenceItemLabel(em: {
   object_type: string;
   provider_object_id: string;
@@ -131,14 +161,15 @@ function formatEvidenceItemLabel(em: {
   const isRawGenerated =
     !title ||
     title === `${rawType} ${pid}` ||
-    title.toUpperCase() === `${rawType} ${pid.toUpperCase()}`;
+    title.toUpperCase() === `${rawType} ${pid.toUpperCase()}` ||
+    (rawType === "PULL_REQUEST" && title.toUpperCase() === `PR ${pid.toUpperCase()}`);
 
   if (rawType === "PULL_REQUEST" || rawType === "PR") {
     return isRawGenerated ? `PR #${pid || "?"}` : `PR #${pid} · ${title}`;
   }
   if (rawType === "COMMIT") {
-    const shortSha = pid.length > 10 ? pid.slice(0, 8) : pid;
-    return isRawGenerated ? `Commit ${shortSha}` : `Commit ${shortSha} · ${title}`;
+    const shortSha = pid.length > 10 ? pid.slice(0, 7) : pid;
+    return isRawGenerated ? `Commit ${shortSha}` : `${shortSha} · ${title}`;
   }
   return isRawGenerated ? `${rawType} ${pid}` : `[${rawType}] ${title}`;
 }
@@ -186,6 +217,7 @@ export function Step2EventCuration({
   onDissolveEvent,
   onSplitEvent,
   onLoadEventDetail,
+  onOpenEventEvidence,
   onRefreshEvents,
   onProceedToClaimGeneration,
   onOpenLlmSettings,
@@ -389,6 +421,7 @@ export function Step2EventCuration({
           ...(e.activity_summary?.top_paths ?? []),
           ...(e.activity_summary?.labels ?? []),
           ...(e.activity_summary?.file_extensions ?? []),
+          ...(e.activity_summary?.commit_subjects ?? []),
           e.direct_commit_badge?.abbreviated_sha ?? "",
           e.direct_commit_badge?.default_branch ?? "",
           e.composite_summary?.merge_reason ?? "",
@@ -1268,6 +1301,92 @@ export function Step2EventCuration({
                                 `${ev.composite_summary?.member_count ?? 2}개 작업이 하나의 논리적 Work Event로 통합되었습니다.`
                               : `${anchorLabel} · 확인된 근거 ${ev.evidence_count}건`)}
                         </p>
+                        {(() => {
+                          const previewSubjects = (
+                            ev.activity_summary?.commit_subjects ?? []
+                          ).filter(
+                            (s) =>
+                              s.trim() &&
+                              !(
+                                isDirect &&
+                                s.trim().toLowerCase() === ev.title.trim().toLowerCase()
+                              )
+                          );
+                          const totalCommitCount =
+                            ev.activity_summary?.commit_count ?? previewSubjects.length;
+                          const shownSubjects = previewSubjects.slice(0, 3);
+                          const remainingCount = Math.max(
+                            0,
+                            Math.max(previewSubjects.length, totalCommitCount) -
+                              shownSubjects.length
+                          );
+                          const safeUrl = sanitizeGithubActivityUrl(
+                            ev.activity_summary?.html_url
+                          );
+                          const labels = ev.activity_summary?.labels ?? [];
+                          const exts = ev.activity_summary?.file_extensions ?? [];
+
+                          return (
+                            <>
+                              {shownSubjects.length > 0 ? (
+                                <ul
+                                  className="cm-event-commit-preview"
+                                  aria-label="포함된 커밋 메시지 요약"
+                                  data-testid={`event-commit-preview-${ev.event_id}`}
+                                >
+                                  {shownSubjects.map((subj, sIdx) => (
+                                    <li key={`${ev.event_id}-subj-${sIdx}`}>
+                                      <GitCommit
+                                        className="ui-icon-xs"
+                                        aria-hidden="true"
+                                      />
+                                      <span>{subj}</span>
+                                    </li>
+                                  ))}
+                                  {remainingCount > 0 ? (
+                                    <li className="cm-event-commit-preview__more">
+                                      +{remainingCount}개 커밋 더 있음 (아래 &lsquo;근거 ·
+                                      컨텍스트 보기&rsquo;에서 확인)
+                                    </li>
+                                  ) : null}
+                                </ul>
+                              ) : null}
+
+                              {safeUrl || labels.length > 0 || exts.length > 0 ? (
+                                <div className="cm-event-meta-strip">
+                                  {labels.slice(0, 4).map((lbl) => (
+                                    <span key={lbl} className="cm-event-meta-tag">
+                                      {lbl}
+                                    </span>
+                                  ))}
+                                  {exts.slice(0, 4).map((ext) => (
+                                    <span
+                                      key={ext}
+                                      className="cm-event-meta-tag mono"
+                                    >
+                                      {ext}
+                                    </span>
+                                  ))}
+                                  {safeUrl ? (
+                                    <a
+                                      href={safeUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="cm-event-github-link"
+                                      data-testid={`event-github-link-${ev.event_id}`}
+                                    >
+                                      <ExternalLink
+                                        className="ui-icon-xs"
+                                        aria-hidden="true"
+                                      />
+                                      GitHub에서 보기
+                                    </a>
+                                  ) : null}
+                                </div>
+                              ) : null}
+                            </>
+                          );
+                        })()}
                         {ev.problem || ev.action || ev.outcome ? (
                           <dl
                             className="cm-event-pao"
@@ -1367,17 +1486,78 @@ export function Step2EventCuration({
                                   <p className="cm-muted">연결된 MUST_LINK 항목이 없습니다.</p>
                                 ) : (
                                   <ul className="cm-event-detail-list">
-                                    {detail.evidence_memberships.map((em) => (
-                                      <li key={em.membership_id}>
-                                        <Badge tone="success" className="mono">
-                                          {em.object_type}
-                                        </Badge>{" "}
-                                        <span>{formatEvidenceItemLabel(em)}</span>
-                                        {em.subtitle ? (
-                                          <span className="cm-muted"> · {em.subtitle}</span>
-                                        ) : null}
-                                      </li>
-                                    ))}
+                                    {detail.evidence_memberships.map((em) => {
+                                      const formattedSub = formatEvidenceSubtitle(em.subtitle);
+                                      const emUrl = sanitizeGithubActivityUrl(em.html_url);
+                                      return (
+                                        <li
+                                          key={em.membership_id}
+                                          className="cm-event-evidence-row"
+                                          data-testid={`event-evidence-item-${em.source_object_id}`}
+                                        >
+                                          <div className="cm-event-evidence-row__main">
+                                            <Badge tone="success" className="mono">
+                                              {em.object_type === "PULL_REQUEST"
+                                                ? "PR"
+                                                : em.object_type}
+                                            </Badge>
+                                            <span className="cm-event-evidence-row__title">
+                                              {formatEvidenceItemLabel(em)}
+                                            </span>
+                                            {formattedSub ? (
+                                              <span className="cm-muted">
+                                                · {formattedSub}
+                                              </span>
+                                            ) : null}
+                                          </div>
+                                          <div className="cm-event-evidence-row__actions">
+                                            {em.content_unit_id && onOpenEventEvidence ? (
+                                              <Button
+                                                type="button"
+                                                variant="outline"
+                                                size="sm"
+                                                onClick={() =>
+                                                  onOpenEventEvidence({
+                                                    contentUnitId: em.content_unit_id!,
+                                                    title: formatEvidenceItemLabel(em),
+                                                    anchorRef:
+                                                      em.top_paths?.[0] ??
+                                                      em.file_paths?.[0] ??
+                                                      anchorLabel,
+                                                    sourceUrl:
+                                                      emUrl ??
+                                                      sanitizeGithubActivityUrl(
+                                                        ev.activity_summary?.html_url
+                                                      ),
+                                                  })
+                                                }
+                                                data-testid={`event-evidence-view-raw-${em.source_object_id}`}
+                                              >
+                                                <FileSearch
+                                                  className="ui-icon-xs"
+                                                  aria-hidden="true"
+                                                />
+                                                원문 보기
+                                              </Button>
+                                            ) : null}
+                                            {emUrl ? (
+                                              <a
+                                                href={emUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="cm-event-github-link"
+                                              >
+                                                <ExternalLink
+                                                  className="ui-icon-xs"
+                                                  aria-hidden="true"
+                                                />
+                                                GitHub
+                                              </a>
+                                            ) : null}
+                                          </div>
+                                        </li>
+                                      );
+                                    })}
                                   </ul>
                                 )}
                               </div>
@@ -1390,15 +1570,41 @@ export function Step2EventCuration({
                                   자동 병합 미포함)
                                 </h4>
                                 <ul className="cm-event-detail-list">
-                                  {detail.context_relations.map((ctx) => (
-                                    <li key={ctx.membership_id}>
-                                      <Badge tone="neutral" className="mono">
-                                        {ctx.object_type}
-                                      </Badge>{" "}
-                                      <span>{ctx.title}</span>
-                                      <span className="cm-muted"> — {ctx.rationale}</span>
-                                    </li>
-                                  ))}
+                                  {detail.context_relations.map((ctx) => {
+                                    const ctxUrl = sanitizeGithubActivityUrl(ctx.html_url);
+                                    return (
+                                      <li
+                                        key={ctx.membership_id}
+                                        className="cm-event-evidence-row"
+                                      >
+                                        <div className="cm-event-evidence-row__main">
+                                          <Badge tone="neutral" className="mono">
+                                            {ctx.object_type}
+                                          </Badge>
+                                          <span>{ctx.title}</span>
+                                          <span className="cm-muted">
+                                            — {formatEvidenceSubtitle(ctx.rationale) ?? ctx.rationale}
+                                          </span>
+                                        </div>
+                                        {ctxUrl ? (
+                                          <div className="cm-event-evidence-row__actions">
+                                            <a
+                                              href={ctxUrl}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              className="cm-event-github-link"
+                                            >
+                                              <ExternalLink
+                                                className="ui-icon-xs"
+                                                aria-hidden="true"
+                                              />
+                                              GitHub
+                                            </a>
+                                          </div>
+                                        ) : null}
+                                      </li>
+                                    );
+                                  })}
                                 </ul>
                               </div>
                             ) : null}

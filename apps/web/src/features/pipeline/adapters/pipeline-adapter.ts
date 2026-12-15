@@ -401,6 +401,13 @@ export interface PipelineAdapter {
     proposal: ProposalItem
   ): Promise<EphemeralEvidenceView>;
 
+  fetchContentUnitEvidence?(input: {
+    contentUnitId: string;
+    title: string;
+    anchorRef?: string | null;
+    sourceUrl?: string | null;
+  }): Promise<EphemeralEvidenceView>;
+
   createExport(input: {
     project: PipelineProject;
     format: ExportFileFormat;

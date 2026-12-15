@@ -129,11 +129,18 @@ export function CareerMemoryWorkspace({
   const [evidenceModal, setEvidenceModal] = useState<{
     open: boolean;
     proposal: ProposalItem | null;
+    eventEvidenceInput: {
+      contentUnitId: string;
+      title: string;
+      anchorRef?: string | null;
+      sourceUrl?: string | null;
+    } | null;
     evidence: EphemeralEvidenceView | null;
     loading: boolean;
   }>({
     open: false,
     proposal: null,
+    eventEvidenceInput: null,
     evidence: null,
     loading: false,
   });
@@ -365,7 +372,13 @@ export function CareerMemoryWorkspace({
     pipelineHydratedRef.current = false;
     evidenceReqIdRef.current += 1;
     factReqIdRef.current += 1;
-    setEvidenceModal({ open: false, proposal: null, evidence: null, loading: false });
+    setEvidenceModal({
+      open: false,
+      proposal: null,
+      eventEvidenceInput: null,
+      evidence: null,
+      loading: false,
+    });
     setFactDrawer({ open: false, proposal: null, facts: [], loading: false, error: null });
     setPendingMutation({
       kind: "auth:signout",
@@ -2469,6 +2482,7 @@ export function CareerMemoryWorkspace({
     setEvidenceModal({
       open: true,
       proposal,
+      eventEvidenceInput: null,
       evidence: null,
       loading: true,
     });
@@ -2478,6 +2492,7 @@ export function CareerMemoryWorkspace({
       setEvidenceModal({
         open: true,
         proposal,
+        eventEvidenceInput: null,
         evidence: ev,
         loading: false,
       });
@@ -2493,6 +2508,7 @@ export function CareerMemoryWorkspace({
       setEvidenceModal({
         open: true,
         proposal,
+        eventEvidenceInput: null,
         evidence: {
           proposalId: proposal.id,
           proposalTitle: proposal.title,
@@ -2502,6 +2518,78 @@ export function CareerMemoryWorkspace({
           hunkHeader: null,
           lineRange: null,
           sourceUrl: proposal.sourceUrl,
+          revisionHash: null,
+          observedAt: null,
+          checkedAt: new Date().toISOString(),
+          excerptLines: [],
+          notice:
+            err instanceof Error
+              ? err.message
+              : "원문 근거를 조회하는 중 오류가 발생했습니다.",
+          retryable: true,
+        },
+        loading: false,
+      });
+    }
+  };
+
+  const handleOpenEventEvidence = async (input: {
+    contentUnitId: string;
+    title: string;
+    anchorRef?: string | null;
+    sourceUrl?: string | null;
+  }) => {
+    const reqId = ++evidenceReqIdRef.current;
+    setEvidenceModal({
+      open: true,
+      proposal: null,
+      eventEvidenceInput: input,
+      evidence: null,
+      loading: true,
+    });
+    try {
+      const ev = adapter.fetchContentUnitEvidence
+        ? await adapter.fetchContentUnitEvidence(input)
+        : {
+            proposalId: `event_cu_${input.contentUnitId}`,
+            proposalTitle: input.title,
+            contentUnitId: input.contentUnitId,
+            resolutionStatus: "UNAVAILABLE" as const,
+            filePath: input.anchorRef ?? null,
+            hunkHeader: null,
+            lineRange: null,
+            sourceUrl: input.sourceUrl ?? null,
+            revisionHash: null,
+            observedAt: null,
+            checkedAt: new Date().toISOString(),
+            excerptLines: [],
+            notice:
+              "현재 런타임에서 실시간 원문 조회가 지원되지 않습니다. GitHub 링크에서 직접 확인해 주세요.",
+            retryable: false,
+          };
+      if (evidenceReqIdRef.current !== reqId) return;
+      setEvidenceModal({
+        open: true,
+        proposal: null,
+        eventEvidenceInput: input,
+        evidence: ev,
+        loading: false,
+      });
+    } catch (err) {
+      if (evidenceReqIdRef.current !== reqId) return;
+      setEvidenceModal({
+        open: true,
+        proposal: null,
+        eventEvidenceInput: input,
+        evidence: {
+          proposalId: `event_cu_${input.contentUnitId}`,
+          proposalTitle: input.title,
+          contentUnitId: input.contentUnitId,
+          resolutionStatus: "UNAVAILABLE",
+          filePath: input.anchorRef ?? null,
+          hunkHeader: null,
+          lineRange: null,
+          sourceUrl: input.sourceUrl ?? null,
           revisionHash: null,
           observedAt: null,
           checkedAt: new Date().toISOString(),
@@ -3109,6 +3197,7 @@ export function CareerMemoryWorkspace({
               onDissolveEvent={handleDissolveWorkEvent}
               onSplitEvent={handleSplitWorkEvent}
               onLoadEventDetail={(eventId) => adapter.getWorkEventDetail(eventId)}
+              onOpenEventEvidence={handleOpenEventEvidence}
               onRefreshEvents={handleRefreshWorkEvents}
               onProceedToClaimGeneration={handleProceedToClaimGeneration}
               onOpenLlmSettings={() =>
@@ -3247,6 +3336,7 @@ export function CareerMemoryWorkspace({
           setEvidenceModal({
             open: false,
             proposal: null,
+            eventEvidenceInput: null,
             evidence: null,
             loading: false,
           });
@@ -3254,7 +3344,9 @@ export function CareerMemoryWorkspace({
         onRetryFetch={
           evidenceModal.proposal
             ? () => handleOpenEvidence(evidenceModal.proposal!)
-            : undefined
+            : evidenceModal.eventEvidenceInput
+              ? () => handleOpenEventEvidence(evidenceModal.eventEvidenceInput!)
+              : undefined
         }
       />
 

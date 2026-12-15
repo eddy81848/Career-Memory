@@ -789,6 +789,7 @@ class PostgresEventCandidateBuilder:
                                 pr_commit_subjects.append(subj)
 
                         # Build Plan C non-raw C1 summary_metadata
+                        merge_pr_commit_count = max(0, len(pr_commit_objs) - len(non_merge_pr_commits))
                         pr_summary_meta = build_pr_summary_metadata(
                             pr_metadata=pr.metadata,
                             provider_object_id=pr.provider_object_id,
@@ -799,6 +800,7 @@ class PostgresEventCandidateBuilder:
                             linked_issue_count=len(issue_flag_keys),
                             commit_timestamps=pr_commit_timestamps,
                             matched_commit_count=len(non_merge_pr_commits),
+                            merge_commit_count=merge_pr_commit_count,
                             raw_file_paths=all_pr_raw_paths,
                             commit_subjects=pr_commit_subjects,
                         )

@@ -1006,11 +1006,25 @@ def test_merge_commit_pr_and_squash_pr_commit_counts_and_is_merge_commit_pg18(
 
     read_svc = PostgresWorkEventsReadService(api_connection_factory=pg18_cluster.api_connection)
 
-    # Verify PR #4 detail: 3 MUST_LINK items preserved, ordered [PR, work commit, merge commit]
+    # Verify PR #4 list & detail: 3 MUST_LINK items preserved, top-line heals 1 -> 2 (작업 1 + 머지 1)
+    listed = read_svc.list_work_events(access, source_resource_id=res_id, limit=20)
+    by_id = {it.event_id: it for it in listed.items}
+    it4 = by_id[pr4_ev_id]
+    assert it4.activity_summary is not None
+    assert it4.activity_summary.commit_count == 2
+    assert (
+        it4.activity_summary.summary_line
+        == "PR #4 · 커밋 2개 (작업 1 + 머지 1) · 파일 9개 변경(+5077/−0) · 주요 경로 apps/api"
+    )
+
     d4 = read_svc.get_work_event_detail(access, event_id=pr4_ev_id)
     assert d4.evidence_count == 3
     assert d4.activity_summary is not None
-    assert d4.activity_summary.commit_count == 1
+    assert d4.activity_summary.commit_count == 2
+    assert (
+        d4.activity_summary.summary_line
+        == "PR #4 · 커밋 2개 (작업 1 + 머지 1) · 파일 9개 변경(+5077/−0) · 주요 경로 apps/api"
+    )
     assert [m.provider_object_id for m in d4.evidence_memberships] == ["4", head_sha, merge_sha]
     work_rel = d4.evidence_memberships[1]
     merge_rel = d4.evidence_memberships[2]
@@ -1024,22 +1038,21 @@ def test_merge_commit_pr_and_squash_pr_commit_counts_and_is_merge_commit_pg18(
     d110 = read_svc.get_work_event_detail(access, event_id=pr110_ev_id)
     assert d110.activity_summary is not None
     assert d110.activity_summary.commit_count == 2
+    assert d110.activity_summary.summary_line == "PR #110 · 커밋 2개"
     squash_rel = next(m for m in d110.evidence_memberships if m.object_type is SourceObjectType.COMMIT)
     assert squash_rel.is_merge_commit is False
 
-    # Verify unenriched PR #55 heals stale commit_count=2 -> 1 & excludes merge subject in list AND detail
-    listed = read_svc.list_work_events(access, source_resource_id=res_id, limit=20)
-    by_id = {it.event_id: it for it in listed.items}
+    # Verify unenriched PR #55 surfaces total 2 commits (작업 1 + 머지 1) & excludes merge subject in list AND detail
     it55 = by_id[pr55_ev_id]
     assert it55.activity_summary is not None
-    assert it55.activity_summary.commit_count == 1
-    assert it55.activity_summary.summary_line == "PR #55 · 커밋 1개"
+    assert it55.activity_summary.commit_count == 2
+    assert it55.activity_summary.summary_line == "PR #55 · 커밋 2개 (작업 1 + 머지 1)"
     assert it55.activity_summary.commit_subjects == ["fix(ci): pin action sha"]
 
     d55 = read_svc.get_work_event_detail(access, event_id=pr55_ev_id)
     assert d55.activity_summary is not None
-    assert d55.activity_summary.commit_count == 1
-    assert d55.activity_summary.summary_line == "PR #55 · 커밋 1개"
+    assert d55.activity_summary.commit_count == 2
+    assert d55.activity_summary.summary_line == "PR #55 · 커밋 2개 (작업 1 + 머지 1)"
     assert d55.activity_summary.commit_subjects == ["fix(ci): pin action sha"]
 
 

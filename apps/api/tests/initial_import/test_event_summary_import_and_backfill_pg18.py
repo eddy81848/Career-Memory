@@ -295,7 +295,9 @@ def test_initial_import_persists_real_titles_c1_summary_metadata_and_zero_raw_bo
     assert pr10_meta["pr_state"] == "MERGED"
     assert pr10_meta["opened_at"] == "2026-08-01T10:00:00Z"
     assert pr10_meta["merged_at"] == "2026-08-02T12:00:00Z"
-    assert pr10_meta["commit_count"] == 3
+    assert pr10_meta["commit_count"] == 4
+    assert pr10_meta["work_commit_count"] == 3
+    assert pr10_meta["merge_commit_count"] == 1
     assert pr10_meta["changed_files"] == 8
     assert pr10_meta["additions"] == 120
     assert pr10_meta["deletions"] == 30
@@ -308,8 +310,12 @@ def test_initial_import_persists_real_titles_c1_summary_metadata_and_zero_raw_bo
     assert pr10_meta["summary_version"] == SUMMARY_METADATA_VERSION
     assert (
         pr10_meta["summary_line"]
-        == "PR #10 · 커밋 3개 · 파일 8개 변경(+120/−30) · 주요 경로 apps/web, apps/api"
+        == "PR #10 · 커밋 4개 (작업 3 + 머지 1) · 파일 8개 변경(+120/−30) · 주요 경로 apps/web, apps/api"
     )
+    pr11_meta = by_pr[11]["summary_metadata"]
+    assert pr11_meta["commit_count"] == 2
+    assert "merge_commit_count" not in pr11_meta
+    assert pr11_meta["summary_line"].startswith("PR #11 · 커밋 2개 · ")
 
     direct_events = [e for e in events if e["anchor_mode"] == "DIRECT_COMMIT"]
     assert len(direct_events) == 1

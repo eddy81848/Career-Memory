@@ -116,6 +116,7 @@ class _CandidateRow:
     linked_issue_count: int
     unit_file_paths: tuple[str, ...]
     commit_subjects: tuple[str, ...] = ()
+    merge_commit_count: int = 0
 
 
 class EventSummaryBackfillEnricher:
@@ -281,7 +282,7 @@ class EventSummaryBackfillEnricher:
                 ("pr_state", "state"),
                 ("opened_at", "created_at"),
                 ("merged_at", "merged_at"),
-                ("commit_count", "commit_count"),
+                ("work_commit_count", "commit_count"),
                 ("changed_files", "changed_files_count"),
                 ("changed_files_count", "changed_files_count"),
                 ("additions", "additions"),
@@ -301,6 +302,12 @@ class EventSummaryBackfillEnricher:
                     existing_val = cand.current_summary_meta.get(src_key)
                     if existing_val is not None:
                         merged_source_meta[dst_key] = existing_val
+            if (
+                merged_source_meta.get("commit_count") is None
+                and cand.current_summary_meta.get("merge_commit_count") is None
+                and cand.current_summary_meta.get("commit_count") is not None
+            ):
+                merged_source_meta["commit_count"] = cand.current_summary_meta["commit_count"]
 
             remote_fetch_needed = False
             remote_primary_failed = False
@@ -520,6 +527,7 @@ class EventSummaryBackfillEnricher:
                     linked_issue_count=cand.linked_issue_count,
                     commit_timestamps=cand.commit_timestamps,
                     matched_commit_count=cand.matched_commit_count,
+                    merge_commit_count=cand.merge_commit_count,
                     raw_file_paths=cand.unit_file_paths,
                     commit_subjects=resolved_commit_subjects,
                     include_summary_version=mark_version,
@@ -859,13 +867,19 @@ class EventSummaryBackfillEnricher:
                                 rev_meta.get("head_sha") or cur_meta.get("head_sha")
                             ),
                             _optional_int(rev_meta.get("commit_count"))
-                            or _optional_int(cur_meta.get("commit_count")),
+                            or _optional_int(cur_meta.get("work_commit_count"))
+                            or (
+                                _optional_int(cur_meta.get("commit_count"))
+                                if cur_meta.get("merge_commit_count") is None
+                                else None
+                            ),
                         )
 
                     commit_ts_by_event: dict[str, list[datetime]] = {}
                     raw_commits_by_event: dict[str, list[tuple[str, str | None, int | None]]] = {}
                     commit_subjects_by_event: dict[str, list[str]] = {}
                     commit_count_by_event: dict[str, int] = {}
+                    merge_commit_count_by_event: dict[str, int] = {}
                     issue_count_by_event: dict[str, int] = {}
                     obj_ids_by_event: dict[str, set[str]] = {
                         str(r[0]): {str(r[4])} for r in filtered_rows
@@ -906,6 +920,7 @@ class EventSummaryBackfillEnricher:
                         )
                         all_shas = [entry[0] for entry in commit_entries if entry[0]]
                         non_merge_cnt = 0
+                        merge_cnt = 0
                         for c_sha, subj, c_parent_count in commit_entries:
                             if is_redundant_pr_merge_commit(
                                 commit_sha=c_sha,
@@ -916,6 +931,7 @@ class EventSummaryBackfillEnricher:
                                 commit_parent_count=c_parent_count,
                                 reported_pr_commit_count=reported_commits,
                             ):
+                                merge_cnt += 1
                                 continue
                             non_merge_cnt += 1
                             if subj:
@@ -923,6 +939,7 @@ class EventSummaryBackfillEnricher:
                                 if subj not in sub_list and len(sub_list) < 5:
                                     sub_list.append(subj)
                         commit_count_by_event[ev_str] = non_merge_cnt
+                        merge_commit_count_by_event[ev_str] = merge_cnt
 
                     # Load any content_units anchor file_paths for these source objects
                     unit_paths_by_obj: dict[str, list[str]] = {}
@@ -973,6 +990,7 @@ class EventSummaryBackfillEnricher:
                                 linked_issue_count=issue_count_by_event.get(ev_id, 0),
                                 unit_file_paths=tuple(sorted(set(paths))),
                                 commit_subjects=tuple(commit_subjects_by_event.get(ev_id, ())),
+                                merge_commit_count=merge_commit_count_by_event.get(ev_id, 0),
                             )
                         )
                     return out

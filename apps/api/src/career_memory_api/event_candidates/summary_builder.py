@@ -256,6 +256,7 @@ def build_deterministic_summary_line(
     default_branch: str | None = None,
     base_ref: str | None = None,
     commit_count: int | None = None,
+    merge_commit_count: int = 0,
     changed_files: int | None = None,
     additions: int | None = None,
     deletions: int | None = None,
@@ -269,7 +270,15 @@ def build_deterministic_summary_line(
     if activity_kind == "PULL_REQUEST":
         parts.append(f"PR #{pr_number}" if pr_number is not None else "PR")
         if commit_count is not None and commit_count > 0:
-            parts.append(f"커밋 {commit_count}개")
+            clean_merge = max(0, int(merge_commit_count))
+            if clean_merge > 0:
+                work_commits = max(0, commit_count - clean_merge)
+                if work_commits > 0:
+                    parts.append(f"커밋 {commit_count}개 (작업 {work_commits} + 머지 {clean_merge})")
+                else:
+                    parts.append(f"커밋 {commit_count}개 (머지 {clean_merge})")
+            else:
+                parts.append(f"커밋 {commit_count}개")
     else:
         short_sha = (abbreviated_sha or "")[:7]
         branch = (default_branch or "").strip()
@@ -320,6 +329,7 @@ def build_pr_summary_metadata(
     linked_issue_count: int,
     commit_timestamps: Sequence[datetime],
     matched_commit_count: int,
+    merge_commit_count: int = 0,
     raw_file_paths: Sequence[str] = (),
     commit_subjects: Sequence[str] = (),
     include_summary_version: bool = True,
@@ -332,9 +342,23 @@ def build_pr_summary_metadata(
     first_commit_at = _format_utc_iso(min(commit_timestamps)) if commit_timestamps else None
     last_commit_at = _format_utc_iso(max(commit_timestamps)) if commit_timestamps else None
 
-    commit_count = _optional_non_neg_int(pr_metadata.get("commit_count"))
-    if commit_count is None and matched_commit_count > 0:
-        commit_count = matched_commit_count
+    reported_work_commits = _optional_non_neg_int(pr_metadata.get("commit_count"))
+    work_commit_count: int | None
+    if reported_work_commits is not None and reported_work_commits > 0:
+        work_commit_count = max(reported_work_commits, matched_commit_count)
+    elif matched_commit_count > 0:
+        work_commit_count = matched_commit_count
+    else:
+        work_commit_count = reported_work_commits
+
+    clean_merge_commits = max(0, int(merge_commit_count))
+    commit_count: int | None
+    if work_commit_count is not None:
+        commit_count = work_commit_count + clean_merge_commits
+    elif clean_merge_commits > 0:
+        commit_count = clean_merge_commits
+    else:
+        commit_count = None
 
     changed_files = _optional_non_neg_int(
         pr_metadata.get("changed_files")
@@ -378,6 +402,10 @@ def build_pr_summary_metadata(
         meta["last_commit_at"] = last_commit_at
     if commit_count is not None:
         meta["commit_count"] = commit_count
+    if clean_merge_commits > 0:
+        meta["merge_commit_count"] = clean_merge_commits
+        if work_commit_count is not None:
+            meta["work_commit_count"] = work_commit_count
     if changed_files is not None:
         meta["changed_files"] = changed_files
         meta["changed_files_count"] = changed_files
@@ -436,6 +464,7 @@ def build_pr_summary_metadata(
         default_branch=default_branch,
         base_ref=str(pr_metadata["base_ref"]) if isinstance(pr_metadata.get("base_ref"), str) else None,
         commit_count=commit_count,
+        merge_commit_count=clean_merge_commits,
         changed_files=changed_files,
         additions=additions,
         deletions=deletions,

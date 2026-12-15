@@ -221,7 +221,7 @@ def _resolve_read_time_event_projection(
     fallback_rule_title: str | None = None,
     fallback_rule_meta: dict[str, Any] | None = None,
     matched_commit_count: int | None = None,
-    has_redundant_merge_commit: bool = False,
+    merge_commit_count: int = 0,
     total_commit_members: int = 0,
 ) -> tuple[str, Any]:
     """Heal placeholder RULE titles and missing C1 summaries on read from stored metadata/history."""
@@ -299,6 +299,7 @@ def _resolve_read_time_event_projection(
                     if matched_commit_count is not None
                     else int(primary_meta.get("commit_count") or len(commit_subjects))
                 ),
+                merge_commit_count=merge_commit_count,
                 include_summary_version=False,
             )
             for k, v in rebuilt.items():
@@ -336,60 +337,82 @@ def _resolve_read_time_event_projection(
                 if not summary_metadata.get("summary_line") and rebuilt.get("summary_line"):
                     merged_meta["summary_line"] = rebuilt["summary_line"]
 
-    # Heal unenriched PR fallback commit_count that previously counted GitHub merge commit wrappers
-    if (
-        anchor_mode is WorkEventAnchorMode.PR
-        and has_redundant_merge_commit
-        and matched_commit_count is not None
-        and matched_commit_count > 0
-        and summary_metadata.get("summary_version") is None
-        and _optional_int(primary_meta.get("commit_count")) is None
-        and _optional_int(merged_meta.get("commit_count")) == total_commit_members
-        and matched_commit_count != total_commit_members
-    ):
-        merged_meta["commit_count"] = matched_commit_count
-        pr_num_heal = (
-            _optional_int(merged_meta.get("pr_number"))
-            or _optional_int(primary_meta.get("provider_number"))
-            or _optional_int(primary_pid)
+    # Ensure PR top-line commit count & summary_line accurately include linked merge commits
+    # (e.g. "PR #7 · 커밋 2개 (작업 1 + 머지 1)") for both new and already-persisted rows.
+    clean_merge_cnt = max(0, int(merge_commit_count))
+    if anchor_mode is WorkEventAnchorMode.PR and clean_merge_cnt > 0:
+        live_work = matched_commit_count if matched_commit_count is not None else 0
+        reported_primary_work = _optional_int(primary_meta.get("commit_count"))
+        stored_work = _optional_int(merged_meta.get("work_commit_count"))
+        legacy_enriched_work = (
+            _optional_int(merged_meta.get("commit_count"))
+            if (
+                merged_meta.get("summary_version") is not None
+                and merged_meta.get("merge_commit_count") is None
+            )
+            else None
         )
-        merged_meta["summary_line"] = build_deterministic_summary_line(
-            activity_kind="PULL_REQUEST",
-            pr_number=pr_num_heal,
-            pr_state=(
-                str(merged_meta["pr_state"])
-                if isinstance(merged_meta.get("pr_state"), str)
-                else None
-            ),
-            default_branch=(
-                str(merged_meta["default_branch"])
-                if isinstance(merged_meta.get("default_branch"), str)
-                else None
-            ),
-            base_ref=(
-                str(merged_meta["base_ref"])
-                if isinstance(merged_meta.get("base_ref"), str)
-                else None
-            ),
-            commit_count=matched_commit_count,
-            changed_files=_optional_int(merged_meta.get("changed_files")),
-            additions=_optional_int(merged_meta.get("additions")),
-            deletions=_optional_int(merged_meta.get("deletions")),
-            top_paths=_as_str_list(merged_meta.get("top_paths")),
-            labels=_as_str_list(merged_meta.get("labels")),
-            author_login=(
-                str(merged_meta["author_login"])
-                if isinstance(merged_meta.get("author_login"), str)
-                else None
-            ),
+        work_commits = max(
+            live_work,
+            reported_primary_work or 0,
+            stored_work or 0,
+            legacy_enriched_work or 0,
         )
+        desired_total_commits = work_commits + clean_merge_cnt
+        current_summary_line = str(merged_meta.get("summary_line") or "")
+        if (
+            _optional_int(merged_meta.get("commit_count")) != desired_total_commits
+            or "머지 " not in current_summary_line
+        ):
+            merged_meta["commit_count"] = desired_total_commits
+            merged_meta["work_commit_count"] = work_commits
+            merged_meta["merge_commit_count"] = clean_merge_cnt
+            pr_num_heal = (
+                _optional_int(merged_meta.get("pr_number"))
+                or _optional_int(primary_meta.get("provider_number"))
+                or _optional_int(primary_pid)
+            )
+            merged_meta["summary_line"] = build_deterministic_summary_line(
+                activity_kind="PULL_REQUEST",
+                pr_number=pr_num_heal,
+                pr_state=(
+                    str(merged_meta["pr_state"])
+                    if isinstance(merged_meta.get("pr_state"), str)
+                    else None
+                ),
+                default_branch=(
+                    str(merged_meta["default_branch"])
+                    if isinstance(merged_meta.get("default_branch"), str)
+                    else None
+                ),
+                base_ref=(
+                    str(merged_meta["base_ref"])
+                    if isinstance(merged_meta.get("base_ref"), str)
+                    else None
+                ),
+                commit_count=desired_total_commits,
+                merge_commit_count=clean_merge_cnt,
+                changed_files=_optional_int(merged_meta.get("changed_files")),
+                additions=_optional_int(merged_meta.get("additions")),
+                deletions=_optional_int(merged_meta.get("deletions")),
+                top_paths=_as_str_list(merged_meta.get("top_paths")),
+                labels=_as_str_list(merged_meta.get("labels")),
+                author_login=(
+                    str(merged_meta["author_login"])
+                    if isinstance(merged_meta.get("author_login"), str)
+                    else None
+                ),
+            )
     elif (
         anchor_mode is WorkEventAnchorMode.PR_SEGMENT
         and merged_meta.get("commit_count") is None
-        and matched_commit_count is not None
-        and matched_commit_count > 0
+        and (total_commit_members > 0 or (matched_commit_count is not None and matched_commit_count > 0))
     ):
-        merged_meta["commit_count"] = matched_commit_count
+        merged_meta["commit_count"] = (
+            total_commit_members
+            if total_commit_members > 0
+            else int(matched_commit_count or 0)
+        )
 
     activity_summary = extract_activity_summary(
         merged_meta,
@@ -1122,8 +1145,14 @@ class PostgresWorkEventsReadService:
         pr_head_sha = normalize_commit_sha_for_match(
             pa_rev_meta.get("head_sha") or summary_metadata.get("head_sha")
         )
-        reported_pr_commits = _optional_int(pa_rev_meta.get("commit_count")) or _optional_int(
-            summary_metadata.get("commit_count")
+        reported_pr_commits = (
+            _optional_int(pa_rev_meta.get("commit_count"))
+            or _optional_int(summary_metadata.get("work_commit_count"))
+            or (
+                _optional_int(summary_metadata.get("commit_count"))
+                if summary_metadata.get("merge_commit_count") is None
+                else None
+            )
         )
         all_must_link_commit_shas: list[str] = []
         for m in memberships_raw:
@@ -1507,7 +1536,7 @@ class PostgresWorkEventsReadService:
             fallback_rule_title=detail_hist_rule_title,
             fallback_rule_meta=detail_hist_rule_meta or None,
             matched_commit_count=detail_non_merge_commit_count,
-            has_redundant_merge_commit=(detail_merge_commit_count > 0),
+            merge_commit_count=detail_merge_commit_count,
             total_commit_members=len(all_must_link_commit_shas),
         )
 
@@ -1818,7 +1847,12 @@ class PostgresWorkEventsReadService:
                     p_meta.get("head_sha") or s_meta.get("head_sha")
                 ),
                 _optional_int(p_meta.get("commit_count"))
-                or _optional_int(s_meta.get("commit_count")),
+                or _optional_int(s_meta.get("work_commit_count"))
+                or (
+                    _optional_int(s_meta.get("commit_count"))
+                    if s_meta.get("merge_commit_count") is None
+                    else None
+                ),
             )
 
         must_link_res_sets: dict[str, set[str]] = {}
@@ -2200,7 +2234,7 @@ class PostgresWorkEventsReadService:
                 fallback_rule_title=hist_t,
                 fallback_rule_meta=hist_m or None,
                 matched_commit_count=non_merge_commit_count_by_event.get(event_id),
-                has_redundant_merge_commit=(merge_commit_count_by_event.get(event_id, 0) > 0),
+                merge_commit_count=merge_commit_count_by_event.get(event_id, 0),
                 total_commit_members=total_commit_count_by_event.get(event_id, 0),
             )
 

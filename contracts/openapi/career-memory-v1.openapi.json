@@ -2600,6 +2600,22 @@
             "default": null,
             "title": "Content Unit Id"
           },
+          "content_unit_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 12,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Content Unit Ids"
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",

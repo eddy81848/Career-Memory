@@ -733,7 +733,7 @@ class PostgresWorkEventsReadService:
                     em.id AS sort_id,
                     rev.normalized_metadata AS rev_meta,
                     to_char(rev.provider_updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS rev_updated_at,
-                    cu_pick.id::text AS content_unit_id
+                    cu_pick.unit_ids AS content_unit_ids
                 FROM public.event_memberships em
                 INNER JOIN public.source_objects so
                     ON so.workspace_id = em.workspace_id
@@ -748,24 +748,37 @@ class PostgresWorkEventsReadService:
                     LIMIT 1
                 ) rev ON true
                 LEFT JOIN LATERAL (
-                    SELECT cu.id
-                    FROM public.content_units cu
-                    WHERE rev.id IS NOT NULL
-                      AND cu.workspace_id = so.workspace_id
-                      AND cu.source_object_revision_id = rev.id
-                      AND cu.policy_state = 'ACTIVE'
-                    ORDER BY
-                        CASE cu.unit_type
-                            WHEN 'PR_BODY_SECTION' THEN 0
-                            WHEN 'COMMIT_MESSAGE' THEN 1
-                            WHEN 'DIFF_HUNK' THEN 2
-                            WHEN 'REVIEW_COMMENT' THEN 3
-                            WHEN 'COMMENT' THEN 4
-                            WHEN 'PR_TITLE' THEN 5
-                            ELSE 6
-                        END ASC,
-                        cu.id ASC
-                    LIMIT 1
+                    WITH ranked_units AS (
+                        SELECT
+                            cu.id,
+                            cu.ordinal,
+                            CASE cu.unit_type
+                                WHEN 'PR_BODY_SECTION' THEN 0
+                                WHEN 'COMMIT_MESSAGE' THEN 1
+                                WHEN 'DIFF_HUNK' THEN 2
+                                WHEN 'REVIEW_COMMENT' THEN 3
+                                WHEN 'COMMENT' THEN 4
+                                WHEN 'PR_TITLE' THEN 5
+                                ELSE 6
+                            END AS type_rank
+                        FROM public.content_units cu
+                        WHERE rev.id IS NOT NULL
+                          AND cu.workspace_id = so.workspace_id
+                          AND cu.source_object_revision_id = rev.id
+                          AND cu.policy_state = 'ACTIVE'
+                    ),
+                    best_rank AS (
+                        SELECT MIN(type_rank) AS min_rank FROM ranked_units
+                    )
+                    SELECT jsonb_agg(sub.id::text ORDER BY sub.ordinal ASC, sub.id ASC) AS unit_ids
+                    FROM (
+                        SELECT ru.id, ru.ordinal
+                        FROM ranked_units ru
+                        CROSS JOIN best_rank br
+                        WHERE ru.type_rank = br.min_rank
+                        ORDER BY ru.ordinal ASC, ru.id ASC
+                        LIMIT 12
+                    ) sub
                 ) cu_pick ON true
                 WHERE em.workspace_id = %s::uuid
                   AND em.event_id = %s::uuid
@@ -818,7 +831,7 @@ class PostgresWorkEventsReadService:
                                 'created_at', am.created_at,
                                 'rev_meta', am.rev_meta,
                                 'rev_updated_at', am.rev_updated_at,
-                                'content_unit_id', am.content_unit_id
+                                'content_unit_ids', am.content_unit_ids
                             )
                             ORDER BY
                                 CASE WHEN am.relation_type = 'PRIMARY_ANCHOR' THEN 0 ELSE 1 END ASC,
@@ -1056,6 +1069,12 @@ class PostgresWorkEventsReadService:
                 rev_meta=rev_meta_dict,
                 rev_updated_at=rev_upd_dt,
             )
+            raw_cu_ids = m.get("content_unit_ids")
+            cu_ids = (
+                [str(cid) for cid in raw_cu_ids if isinstance(cid, str) and cid.strip()][:12]
+                if isinstance(raw_cu_ids, list)
+                else []
+            )
             item = EventSourceRelationItem(
                 relation_id=str(m["relation_id"]),
                 source_object_id=str(m["source_object_id"]),
@@ -1074,9 +1093,8 @@ class PostgresWorkEventsReadService:
                 deletions=disp["deletions"],
                 author_login=disp["author_login"],
                 occurred_at=disp["occurred_at"],
-                content_unit_id=(
-                    str(m["content_unit_id"]) if m.get("content_unit_id") is not None else None
-                ),
+                content_unit_id=cu_ids[0] if cu_ids else None,
+                content_unit_ids=cu_ids or None,
             )
             if rel_class == "MUST_LINK":
                 evidence_memberships.append(item)
@@ -1377,6 +1395,29 @@ class PostgresWorkEventsReadService:
             fallback_rule_title=detail_hist_rule_title,
             fallback_rule_meta=detail_hist_rule_meta or None,
         )
+
+        # Backfill missing legacy revision title/html_url on the PRIMARY_ANCHOR relation
+        # from the resolved event title & activity_summary so Step 2 detail/drawer show real titles.
+        if effective_title and not _is_placeholder_title(effective_title):
+            fallback_url = (
+                effective_activity_summary.html_url
+                if effective_activity_summary is not None
+                else None
+            )
+            evidence_memberships = [
+                (
+                    em.model_copy(
+                        update={
+                            "title": em.title or effective_title[:200],
+                            "html_url": em.html_url or fallback_url,
+                        }
+                    )
+                    if em.relation_type == "PRIMARY_ANCHOR"
+                    and (em.title is None or em.html_url is None)
+                    else em
+                )
+                for em in evidence_memberships
+            ]
 
         return WorkEventDetailResponse(
             event_id=event_id,

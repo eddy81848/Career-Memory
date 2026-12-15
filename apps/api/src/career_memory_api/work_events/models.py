@@ -510,6 +510,7 @@ class EventSourceRelationItem(BaseModel):
     author_login: str | None = Field(default=None, max_length=100)
     occurred_at: datetime | None = None
     content_unit_id: str | None = None
+    content_unit_ids: list[str] | None = Field(default=None, max_length=12)
 
 
 class PairwiseEventConstraintItem(BaseModel):

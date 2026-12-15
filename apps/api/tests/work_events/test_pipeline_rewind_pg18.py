@@ -461,6 +461,7 @@ def test_step1_rewind_preserves_enriched_title_summary_and_surfaces_commit_subje
     pr_rev_id = str(uuid.uuid4())
     commit_rev_id = str(uuid.uuid4())
     pr_cu_id = str(uuid.uuid4())
+    pr_cu_id_2 = str(uuid.uuid4())
     commit_cu_id = str(uuid.uuid4())
     pr_ev_id = str(uuid.uuid4())
 
@@ -524,7 +525,7 @@ def test_step1_rewind_preserves_enriched_title_summary_and_surfaces_commit_subje
                         ),
                     ),
                 )
-                # 2. Insert active content_units for Plan C on-demand viewing
+                # 2. Insert active multi-section PR_BODY_SECTION (ordinal 0 & 1) & COMMIT_MESSAGE content_units
                 cur.execute(
                     """
                     INSERT INTO public.content_units (
@@ -535,13 +536,19 @@ def test_step1_rewind_preserves_enriched_title_summary_and_surfaces_commit_subje
                     )
                     VALUES
                         (%s::uuid, %s::uuid, %s::uuid, 'PR_BODY_SECTION', '{"parser_version":"cm-parser-v1","locator_version":"cm-locator-v1"}'::jsonb, NULL, NULL, %s, 'cm-canon-v1', 'NONE', NULL, 0, 'ACTIVE', %s),
+                        (%s::uuid, %s::uuid, %s::uuid, 'PR_BODY_SECTION', '{"parser_version":"cm-parser-v1","locator_version":"cm-locator-v1"}'::jsonb, NULL, NULL, %s, 'cm-canon-v1', 'NONE', NULL, 1, 'ACTIVE', %s),
                         (%s::uuid, %s::uuid, %s::uuid, 'COMMIT_MESSAGE', '{"parser_version":"cm-parser-v1","locator_version":"cm-locator-v1"}'::jsonb, NULL, NULL, %s, 'cm-canon-v1', 'NONE', NULL, 0, 'ACTIVE', %s)
                     """,
                     (
                         pr_cu_id,
                         ws_id,
                         pr_rev_id,
-                        "sha256:" + hashlib.sha256(b"pr-cu").hexdigest(),
+                        "sha256:" + hashlib.sha256(b"pr-cu-0").hexdigest(),
+                        now,
+                        pr_cu_id_2,
+                        ws_id,
+                        pr_rev_id,
+                        "sha256:" + hashlib.sha256(b"pr-cu-1").hexdigest(),
                         now,
                         commit_cu_id,
                         ws_id,
@@ -673,14 +680,23 @@ def test_step1_rewind_preserves_enriched_title_summary_and_surfaces_commit_subje
     assert item.activity_summary.summary_line == enriched_summary_line
     assert item.activity_summary.commit_subjects == [commit_subject]
 
-    # Detail API surfaces commit message subject, stats, html_url, and Plan C content_unit_id
+    # Detail API surfaces PR title/html_url fallback + ordered multi-section content_unit_ids
+    # AND commit message subject, stats, html_url, and Plan C content_unit_id
     detail = read_svc.get_work_event_detail(access, event_id=pr_ev_id)
     assert detail.title == enriched_title
     assert detail.activity_summary is not None
     assert detail.activity_summary.commit_subjects == [commit_subject]
+    pr_rel = next(
+        m for m in detail.evidence_memberships if m.object_type is SourceObjectType.PR
+    )
+    assert pr_rel.title == enriched_title
+    assert pr_rel.html_url == "https://github.com/eddy81848/Career-Memory/pull/86"
+    assert pr_rel.content_unit_id == pr_cu_id
+    assert pr_rel.content_unit_ids == [pr_cu_id, pr_cu_id_2]
     commit_rel = next(
         m for m in detail.evidence_memberships if m.object_type is SourceObjectType.COMMIT
     )
+    assert commit_rel.content_unit_ids == [commit_cu_id]
     assert commit_rel.title == commit_subject
     assert commit_rel.changed_files == 4
     assert commit_rel.additions == 18

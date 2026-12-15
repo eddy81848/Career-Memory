@@ -302,6 +302,9 @@ function normalizeEvidenceMembership(raw: unknown): EvidenceMembershipItem {
       typeof obj.hunk_range === "string" ? obj.hunk_range : null,
     content_unit_id:
       typeof obj.content_unit_id === "string" ? obj.content_unit_id : null,
+    content_unit_ids: Array.isArray(obj.content_unit_ids)
+      ? asStringArray(obj.content_unit_ids)
+      : null,
     occurred_at:
       typeof obj.occurred_at === "string"
         ? obj.occurred_at
@@ -359,6 +362,9 @@ function normalizeContextRelation(raw: unknown): ContextRelationItem {
         : null,
     content_unit_id:
       typeof obj.content_unit_id === "string" ? obj.content_unit_id : null,
+    content_unit_ids: Array.isArray(obj.content_unit_ids)
+      ? asStringArray(obj.content_unit_ids)
+      : null,
     rationale:
       typeof obj.rationale === "string" && obj.rationale.trim()
         ? obj.rationale

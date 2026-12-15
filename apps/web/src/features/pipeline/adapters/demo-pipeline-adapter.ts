@@ -934,6 +934,7 @@ export class DemoPipelineAdapter implements PipelineAdapter {
                 html_url: ev.activity_summary?.html_url ?? null,
                 file_paths: ["apps/api/src/core.py"],
                 content_unit_id: `cu_${ev.event_id}_1`,
+                content_unit_ids: [`cu_${ev.event_id}_1`, `cu_${ev.event_id}_1b`],
                 occurred_at: ev.occurred_start_at,
               },
               {
@@ -1992,6 +1993,7 @@ export class DemoPipelineAdapter implements PipelineAdapter {
 
   public async fetchContentUnitEvidence(input: {
     contentUnitId: string;
+    contentUnitIds?: string[];
     title: string;
     anchorRef?: string | null;
     sourceUrl?: string | null;
